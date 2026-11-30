@@ -653,10 +653,8 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
         RadarWorkItem.state == 'needs_review')).all()
     for window in review_windows:
         if window.reason == 'official_corporate_action_in_window':
-            from ai_stock_sentinel.daily_radar.rights_price_replay import reopen_mixed_issue, resume_parked_price_wait
-            reopen_mixed_issue(db, window, now)
-            if window.state == 'needs_review' and window.lane == 'signal_close':
-                resume_parked_price_wait(db, window, now)
+            from ai_stock_sentinel.daily_radar.rights_price_replay import reopen_reviewed_action
+            reopen_reviewed_action(db, window, now)
             continue
         observations = (window.result or {}).get('source_observations') or []
         if not observations or window.reason not in {'conflicting_price_records', 'research_basis_mismatch', 'price_basis_mismatch'}:
@@ -667,8 +665,17 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
             run_date=window.run_date, scope={'window_id': window.id, 'observations': observations},
             input_revision=fingerprint(identity), retry_at=now, priority=21)
         member(db, job, check, required=False)
-        if check.state == 'ready' and (check.result or {}).get('changed'):
-            window.state, window.reason, window.retry_at = 'pending', 'source_revision_changed', now
+        if check.state == 'ready' and (check.result or {}).get('changed') and not check.scope.get('window_reopened'):
+            locked = db.scalar(select(RadarWorkItem).where(
+                RadarWorkItem.id == window.id, RadarWorkItem.state == 'needs_review',
+                RadarWorkItem.reason == window.reason, RadarWorkItem.attempt_count == window.attempt_count,
+            ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+            if locked is not None:
+                locked.state, locked.reason, locked.retry_at = 'pending', 'source_revision_changed', now
+                check.scope = check.scope | {'window_reopened': True}
+    # Production sessions disable autoflush. Persist review transitions in this
+    # transaction before populate_existing reloads the same work items.
+    db.flush()
     members = list(db.execute(select(RadarWorkItem, RadarJobWork.required).join(RadarJobWork).where(
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True)).execution_options(populate_existing=True)).all())
     members = attach_shared_dependencies(db, job, members)
