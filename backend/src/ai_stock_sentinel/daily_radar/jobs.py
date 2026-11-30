@@ -217,11 +217,14 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
     rescan = bool(completed_plan.get('complete') and scope.get('window_plan') == completed_plan.get('revision') == plan)
     progress_key = 'window_result_audit' if rescan else 'window_planning'
     if rescan:
+        if 'closing_audit' in scope:
+            return
         last = scope.get('window_inventory_audited_at')
         if progress_key not in scope and last and now - aware(datetime.fromisoformat(last)) < timedelta(minutes=50):
             return
     else:
         scope.pop('window_result_audit', None)
+        scope.pop('closing_audit', None)
     progress = deepcopy(scope.get(progress_key) or {})
     if progress.get('revision') != plan or progress.get('complete') or progress.get('state') != 'planning':
         if not rescan:
@@ -525,8 +528,9 @@ def job_successors(db, job):
     return {child.scope['scheduler_owner']: child.id for child in children}
 
 
-def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=False):
-    now = database_now(db, now)
+def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=False, defer_validation_audit=False):
+    clock_override = now
+    now = database_now(db, clock_override)
     day = db.scalar(select(RadarJob.run_date).where(RadarJob.id == job_id))
     if day is None:
         raise ValueError('radar_job_not_found')
@@ -646,17 +650,17 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
                 RadarWorkItem.not_before == (early if deferred else late),
             ).values(not_before=allowed))
         if finished_result_audit and not radar:
-            audit = True
+            scope['closing_audit'] = {'processed_candidates': 0}
+            scope['intent_complete'] = False
+            audit = not defer_validation_audit
     db.flush()
     review_windows = db.scalars(select(RadarWorkItem).join(RadarJobWork).where(
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True), RadarWorkItem.stage == 'window',
         RadarWorkItem.state == 'needs_review')).all()
     for window in review_windows:
         if window.reason == 'official_corporate_action_in_window':
-            from ai_stock_sentinel.daily_radar.rights_price_replay import reopen_mixed_issue, resume_parked_price_wait
-            reopen_mixed_issue(db, window, now)
-            if window.state == 'needs_review' and window.lane == 'signal_close':
-                resume_parked_price_wait(db, window, now)
+            from ai_stock_sentinel.daily_radar.rights_price_replay import reopen_reviewed_action
+            reopen_reviewed_action(db, window, now)
             continue
         observations = (window.result or {}).get('source_observations') or []
         if not observations or window.reason not in {'conflicting_price_records', 'research_basis_mismatch', 'price_basis_mismatch'}:
@@ -667,8 +671,17 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
             run_date=window.run_date, scope={'window_id': window.id, 'observations': observations},
             input_revision=fingerprint(identity), retry_at=now, priority=21)
         member(db, job, check, required=False)
-        if check.state == 'ready' and (check.result or {}).get('changed'):
-            window.state, window.reason, window.retry_at = 'pending', 'source_revision_changed', now
+        if check.state == 'ready' and (check.result or {}).get('changed') and not check.scope.get('window_reopened'):
+            locked = db.scalar(select(RadarWorkItem).where(
+                RadarWorkItem.id == window.id, RadarWorkItem.state == 'needs_review',
+                RadarWorkItem.reason == window.reason, RadarWorkItem.attempt_count == window.attempt_count,
+            ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+            if locked is not None:
+                locked.state, locked.reason, locked.retry_at = 'pending', 'source_revision_changed', now
+                check.scope = check.scope | {'window_reopened': True}
+    # Production sessions disable autoflush. Persist review transitions in this
+    # transaction before populate_existing reloads the same work items.
+    db.flush()
     members = list(db.execute(select(RadarWorkItem, RadarJobWork.required).join(RadarJobWork).where(
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True)).execution_options(populate_existing=True)).all())
     members = attach_shared_dependencies(db, job, members)
@@ -683,19 +696,10 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     required_done = bool(plan_complete and all(w.state in {'ready', 'terminal'} for w, required in members if required))
     audit_completed_score = not recheck_publication and any(
         w.stage == 'scoring' and w.state == 'ready' for w, _ in members)
-    if audit and required_done and not radar:
-        from ai_stock_sentinel.daily_radar.readiness import read_readiness
-        after = scope.get('window_due_after')
-        report = read_readiness(db, run_date=job.run_date, scope='validation', settle_later_results=True, **({'due_after': after} if after else {}))
-        lanes = [report['validation'][lane] for lane in job.lanes]
-        ready = (all(lane['calendar_ready'] and lane['due_interval']['unresolved_count'] == 0 for lane in lanes)
-                 if after else all(lane['ready'] for lane in lanes))
-        scope.update(audit={'observed_at': now.isoformat(), 'data_ready': None, 'validation': report['validation']},
-                     intent_complete=ready, audit_ready=None)
-        if ready:
-            scope['window_inventory_audited_at'] = now.isoformat()
-        else:
-            scope['window_result_audit'] = {'state': 'planning', 'complete': False}
+    closing = audit and required_done and not radar
+    if closing:
+        scope.setdefault('closing_audit', {'processed_candidates': 0, 'reuse': bool(scope.get('intent_complete'))})
+        scope.update(intent_complete=False, audit_ready=None)
     elif audit and required_done:
         from ai_stock_sentinel.daily_radar.readiness import read_readiness
         report = read_readiness(db, run_date=job.run_date,
@@ -720,6 +724,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
                     if not report['publication']['output_complete'] or not manifest.get('matches_current_inputs'):
                         work.state, work.retry_at = 'pending', now
     elif not required_done:
+        scope.pop('closing_audit', None)
         scope['audit_ready'] = False
         scope['intent_complete'] = False
     # Downstream failure must not suppress prerequisite repair. This cheaper
@@ -741,7 +746,11 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
                  else 'needs_review' if counts['needs_review'] else 'pending')
     due = [max(aware(w.retry_at), aware(w.not_before)) for w, _ in members if w.state in {'pending', 'waiting_provider'} and w.retry_at]
     due += [aware(w.lease_expires_at) for w, _ in members if w.state == 'running']
-    if planning_remaining(job, scope):
+    if 'closing_audit' in scope:
+        checkpoint = scope['closing_audit']
+        checkpoint['next_work_at'] = min(due).isoformat() if due else None
+        due.append(aware(datetime.fromisoformat(checkpoint['retry_at'])) if checkpoint.get('retry_at') else now)
+    elif planning_remaining(job, scope):
         due.append(now)
     elif audit and required_done and not scope.get('intent_complete') and any(
             lane in job.lanes and report_lane.get('reasons', {}).get('validation_result_locked')
@@ -750,14 +759,22 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     job.next_attempt_at = min(due) if due else now + timedelta(hours=1)
     job.last_advanced_at = now
     db.commit()
+    if closing:
+        from ai_stock_sentinel.daily_radar.closing_audit import advance_closing_job
+        return advance_closing_job(db, job_id, clock_override)
     return job
 
 
 def job_status(db, job_id, *, include_observation=False):
-    job = db.get(RadarJob, job_id)
-    if job is None:
+    # The scope and observation must come from the same statement snapshot.
+    pg = db.get_bind().dialect.name == 'postgresql'
+    clock = func.statement_timestamp() if pg else func.strftime('%Y-%m-%d %H:%M:%f', 'now')
+    row = db.execute(select(RadarJob, clock).where(RadarJob.id == job_id)
+                     .execution_options(populate_existing=True)).first()
+    if row is None:
         raise ValueError('radar_job_not_found')
-    now = database_now(db)
+    job, observed = row
+    now = aware(observed if pg else datetime.fromisoformat(observed))
     members = db.execute(select(
         RadarWorkItem.lane, RadarWorkItem.stage, RadarWorkItem.state, RadarWorkItem.reason,
         RadarWorkItem.retry_at, RadarWorkItem.not_before, RadarWorkItem.lease_expires_at,
@@ -778,7 +795,11 @@ def job_status(db, job_id, *, include_observation=False):
         or (w.state == 'running' and aware(w.lease_expires_at) <= now) for w in members)
     successors = job_successors(db, job)
     retired = bool(successors)
-    runnable = not retired and (runnable or planning_remaining(job, scope) or scope.get('inherit_cursor') is not None)
+    closing = scope.get('closing_audit')
+    closing_due = closing is not None and (
+        not closing.get('retry_at') or aware(datetime.fromisoformat(closing['retry_at'])) <= now)
+    runnable = not retired and (runnable or planning_remaining(job, scope) or closing_due
+                               or scope.get('inherit_cursor') is not None)
     return {'job_id': job.id, 'requested_run_date': str(job.run_date), 'effective_run_date': str(job.run_date),
         'run_date': str(job.run_date), 'state': 'split' if retired else job.state, 'data_ready': not retired and bool(scope.get('audit_ready')),
         'intent_complete': not retired and bool(scope.get('intent_complete')),
@@ -788,6 +809,8 @@ def job_status(db, job_id, *, include_observation=False):
             for k in ('state', 'complete', 'processed_candidates')},
         'result_audit': {k: (scope.get('window_result_audit') or {}).get(k)
             for k in ('state', 'processed_candidates')} if 'window_result_audit' in scope else None,
+        'closing_audit': ({'processed_candidates': scope['closing_audit']['processed_candidates']}
+                          if 'closing_audit' in scope else None),
         'runnable_now': runnable,
         **({'observed_at': now.isoformat()} if include_observation else {}),
         'next_attempt_at': job.next_attempt_at.isoformat() if job.next_attempt_at else None,

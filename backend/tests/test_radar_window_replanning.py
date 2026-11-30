@@ -20,7 +20,7 @@ DAY = date(2026, 6, 8)
 NOW = datetime(2026, 6, 9, 2, tzinfo=timezone.utc)
 
 
-def setup(db, *, diagnostic_gap=False, lane="signal_close"):
+def setup(db, *, diagnostic_gap=False, lane="signal_close", owner=None):
     candidate = add_candidate(db, add_run(db))
     candidate.input_snapshot = dict(candidate.input_snapshot) | {
         'ohlcv': {'close': 100}, 'indicators': {'support_level': 96, 'resistance_level': 104}}
@@ -29,7 +29,7 @@ def setup(db, *, diagnostic_gap=False, lane="signal_close"):
     db.add(DailyRadarPreparedRun(run_date=DAY, market='TW', selected_symbols=[], universe=[],
         symbol_count=0, step_statuses={'validation-calendar': calendar(DAY-timedelta(days=364), DAY).payload()}))
     db.commit()
-    job = create_job(db, run_date=DAY, lanes=[lane], now=NOW)
+    job = create_job(db, run_date=DAY, lanes=[lane], owner=owner, now=NOW)
     for w in db.scalars(select(RadarWorkItem)):
         if w.stage != 'window': w.state = 'ready'
     db.commit()
@@ -206,7 +206,7 @@ def test_another_job_attaches_unresolved_existing_window_conflict(db, monkeypatc
     assert second.id != job.id
     assert [(row.id, row.state) for row in active(db, second)] == [(work.id, 'needs_review')]
 
-@pytest.mark.parametrize(("lane", "source", "params", "paid", "expect_retry", "capture_state"), [
+@pytest.mark.parametrize(("lane", "source", "params", "paid", "expect_retry", "capture_case"), [
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "waiting_provider"),
     ("signal_close", "MI_5MINS_HIST", {"date": "20260601"}, True, True, "waiting_provider"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2890"}, True, False, "waiting_provider"),
@@ -217,12 +217,15 @@ def test_another_job_attaches_unresolved_existing_window_conflict(db, monkeypatc
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "ready"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "expired"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "legacy"),
+    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "mixed_issue"),
+    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, True, "mixed_issue"),
+    ("next_open", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, True, "mixed_issue"),
 ])
-def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, params, paid, expect_retry, capture_state):
+def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, params, paid, expect_retry, capture_case):
     from ai_stock_sentinel.daily_radar.work_queue import aware, claim_work, ensure_work, finish_work
 
     db = replay_db
-    _, job = setup(db, lane=lane)
+    _, job = setup(db, lane=lane, owner="validation")
     window, = active(db, job)
     section = "indicesReport" if source == "MI_5MINS_HIST" else "exchangeReport"
     request = {"provider": "twse", "parser_version": "radar-source-capture-v1",
@@ -232,18 +235,18 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     reason = "official_corporate_action_in_window"
     cooldown = NOW + timedelta(minutes=2)
     window.state, window.reason, window.retry_at = "needs_review", reason, None
-    captured.state = {"expired": "ready", "legacy": "pending"}.get(capture_state, capture_state)
+    captured.state = {"expired": "ready", "legacy": "pending", "mixed_issue": "waiting_provider"}.get(capture_case, capture_case)
     captured.retry_at = cooldown + timedelta(minutes=3)
-    expected_retry = NOW if capture_state == "ready" else captured.retry_at
+    expected_retry = NOW if capture_case == "ready" else captured.retry_at
     from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore
-    if capture_state in {"ready", "expired", "legacy"}:
+    if capture_case in {"ready", "expired", "legacy"}:
         gate = ensure_work(db, identity={"kind": "provider_gate", "provider": "twse"}, stage="provider-gate",
             lane="source", run_date=None, scope={"provider": "twse"}, input_revision="b" * 64, retry_at=NOW)
         gate.state, gate.retry_at = "waiting_provider", NOW + timedelta(minutes=10)
-        expected_retry = NOW if capture_state == "ready" else gate.retry_at
-        if capture_state != "legacy":
+        expected_retry = NOW if capture_case == "ready" else gate.retry_at
+        if capture_case != "legacy":
             captured.dependencies = [gate.work_key]
-            captured_at = NOW if capture_state == "ready" else NOW - timedelta(hours=1)
+            captured_at = NOW if capture_case == "ready" else NOW - timedelta(hours=1)
             SourceSnapshotStore(db.get_bind(), clock=lambda: captured_at).record(request, {"stat": "OK"}, db=db)
     from ai_stock_sentinel.calibration.twse_rights_recovery import TWSE, RIGHTS_DETAIL
     from test_signal_mixed_distribution import CASH, FREE, BONUS, ISSUE
@@ -253,30 +256,48 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
               "stat": "OK", "data": [["2330", "0 元／股", "0 股" if paid else "100 股", "0 股",
                                       "1000 股" if paid else "0 股", "35 元／股" if paid else "0 元／股",
                                       "34 股" if paid else "0 股"]]}
+    notice = "權"
+    if capture_case == "mixed_issue":
+        notice = "權息"
+        detail["data"][0][1] = "2 元／股"
+        detail["fields"].extend(["a. 公開承銷", "b. 員工認購", "c. 原股東認購"])
+        detail["data"][0].extend(["0 股", "0 股", "1000 股" if paid else "0 股"])
     _, proof = SourceSnapshotStore(db.get_bind()).record(
         {"provider": "twse", "url": TWSE + RIGHTS_DETAIL, "parser_version": PARSER_VERSION,
          "params": {"response": "json", "STK_NO": "2330", "T1": event_day.strftime("%Y%m%d")}}, detail, db=db)
     unrelated = ensure_work(db, identity={"unrelated": True}, stage="source-capture", lane="source",
         run_date=None, scope={"request": {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU",
                                          "params": {"stockNo": "2330"}}}, input_revision="c" * 64, retry_at=NOW)
-    review = {"events": [{"family": "rights", "notice": "權", "effective_date": str(event_day)}]}
+    review = {"events": [{"family": "rights", "notice": notice, "effective_date": str(event_day)}]}
     window.result = {
         "after": [{"outcome": {"official_event_review": review}}],
         "source_dependencies": {captured.work_key: cooldown.isoformat(),
                                 unrelated.work_key: (cooldown + timedelta(hours=1)).isoformat()},
         "source_observations": [proof],
     }
-    if capture_state == "legacy":
+    if capture_case == "legacy":
         window.result = window.result | {"source_dependencies": window.result["source_dependencies"] | {gate.work_key: cooldown.isoformat()}}
     db.commit()
+    db.autoflush = False  # Match the production session during reconciliation.
 
     if expect_retry and db.get_bind().dialect.name == "postgresql":
-        from sqlalchemy import text
+        from sqlalchemy import event, text
         from sqlalchemy.orm import Session
         with Session(db.get_bind()) as owner:
             owner.scalar(select(RadarWorkItem.id).where(RadarWorkItem.id == window.id).with_for_update())
             db.execute(text("SET LOCAL lock_timeout = '1s'"))
-            reconcile_job(db, job.id, now=NOW)
+
+            def release_after_lock_miss(conn, cursor, statement, parameters, context, executemany):
+                if "FOR UPDATE SKIP LOCKED" in statement and "radar_work_items" in statement and cursor.rowcount == 0:
+                    owner.rollback()
+
+            connection = db.connection()
+            event.listen(connection, "after_cursor_execute", release_after_lock_miss)
+            try:
+                reconcile_job(db, job.id, now=NOW)
+            finally:
+                event.remove(connection, "after_cursor_execute", release_after_lock_miss)
+            assert not owner.in_transaction()
             db.refresh(window)
             assert window.state == "needs_review"
     reconcile_job(db, job.id, now=NOW)
@@ -284,9 +305,9 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     if expect_retry:
         assert window.state == "waiting_provider" and aware(window.retry_at) == expected_retry
         if expected_retry > NOW:
-            assert claim_work(db, work_id=window.id, now=NOW) is None
-        claim = claim_work(db, work_id=window.id, now=expected_retry)
-        assert claim is not None
+            assert claim_work(db, job_id=job.id, owner="validation", slot="window", now=NOW) is None
+        claim = claim_work(db, job_id=job.id, owner="validation", slot="window", now=expected_retry)
+        assert claim is not None and claim.work_id == window.id
         # Even an inconclusive replay of the same work must stay parked.
         finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=expected_retry)
         db.commit()
@@ -334,9 +355,12 @@ def test_parked_twse_mixed_issue_is_reopened_once(replay_db, lane, ordinary_divi
     window.result = {'source_observations': [{'request_hash': 'a' * 64, 'snapshot_sha256': 'b' * 64}],
         'after': [{'outcome': {'official_event_review': {'events': events}}}]}
     db.commit()
+    db.autoflush = False
     reconcile_job(db, job.id, now=NOW)
+    db.refresh(window)
     assert window.state == 'pending' and window.scope.get('mixed_issue_policy')
     window.state, window.reason, window.retry_at = 'needs_review', reason, None
     db.commit()
     reconcile_job(db, job.id, now=NOW)
-    assert window.state == 'needs_review'
+    db.refresh(window)
+    assert window.state == 'needs_review' and window.retry_at is None

@@ -224,3 +224,21 @@ def test_http_failure_records_status_without_transferring_response_stream(tmp_pa
         invoke('https://example.invalid')
     except Exception as exc:
         assert type(pickle.loads(pickle.dumps(exc))) is type(exc)
+
+
+def test_newer_idle_window_observation_keeps_normal_closing_page_runnable(tmp_path):
+    window = Event()
+    normal = []
+    def write(url, token, payload, **kwargs):
+        if '?' in url:
+            window.set()
+            return status(url, runnable_now=False, observed_at='2026-11-18T09:04:15+00:00')
+        normal.append(url)
+        if len(normal) == 1:
+            assert window.wait(2)
+            sleep(.05)
+            return status(url, runnable_now=True, closing_audit={'processed_candidates': 200},
+                          observed_at='2026-11-18T09:04:14+00:00')
+        return status(url, runnable_now=False, intent_complete=True, observed_at='2026-11-18T09:04:16+00:00')
+    exercise(tmp_path, write, limit=4)
+    assert len(normal) == 2

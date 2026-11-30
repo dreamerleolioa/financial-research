@@ -92,7 +92,8 @@ def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner
             'advanced_count': 0, 'handoff_advanced': not window_only, 'blocked_by_handoff': window_only,
             'advance_slot_busy': not window_only and observation['normal_slot_busy']}
     if not window_only:
-        reconcile_job(db, job_id, now=now)
+        # Finish any validation audit page after the claim decision, once per advance.
+        reconcile_job(db, job_id, now=now, defer_validation_audit=True)
     slot = 'window' if window_only else 'normal'
     claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner)
     db.commit()

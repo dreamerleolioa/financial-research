@@ -171,6 +171,11 @@ def save_calendar(session, calendar):
 
 
 def stored_calendars(session, *, as_of_date=None):
+    return [calendar for _, calendar in stored_calendar_evidence(session, as_of_date=as_of_date)]
+
+
+def stored_calendar_evidence(session, *, as_of_date=None):
+    """Include the source date that controls visibility at each evaluation cutoff."""
     if not inspect(session.connection()).has_table(DailyRadarPreparedRun.__tablename__):
         return []
     query = select(DailyRadarPreparedRun.run_date, DailyRadarPreparedRun.step_statuses[CALENDAR_STEP].as_json()).where(DailyRadarPreparedRun.market == "TW")
@@ -186,7 +191,7 @@ def stored_calendars(session, *, as_of_date=None):
         except (ValueError, KeyError, TypeError):
             continue
         if calendar.through <= source_date and (as_of_date is None or calendar.through <= as_of_date):
-            evidence.append(calendar)
+            evidence.append((source_date, calendar))
     from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
     if durable_enabled():
         from ai_stock_sentinel.db.models import RadarWorkItem
@@ -199,7 +204,7 @@ def stored_calendars(session, *, as_of_date=None):
                 try:
                     calendar = TradingCalendar.parse(result['calendar'])
                     if source_date is not None and calendar.through <= source_date and (as_of_date is None or calendar.through <= as_of_date):
-                        evidence.append(calendar)
+                        evidence.append((source_date, calendar))
                 except (ValueError, TypeError, KeyError):
                     continue
     return evidence

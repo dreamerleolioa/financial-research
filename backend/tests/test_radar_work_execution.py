@@ -6,6 +6,8 @@ from ai_stock_sentinel.db.models import RadarWorkItem, RadarWorkAttempt, DailyRa
 from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job
 from ai_stock_sentinel.daily_radar.work_executor import advance_job
 from ai_stock_sentinel.daily_radar.work_handlers import Collected
+from test_next_open_history_repair import db as replay_db
+from test_radar_job_postgres import pg_engine
 from test_radar_jobs import db, NOW
 
 
@@ -133,39 +135,73 @@ def test_source_lease_loss_does_not_permanently_supersede_domain_work(db):
     assert work.state=='waiting_provider' and work.retry_at is not None
 
 
-@pytest.mark.parametrize('changed',[False,True])
-def test_conflict_rechecks_only_sources_and_wakes_window_only_on_changed_content(db,monkeypatch,changed):
-    from datetime import datetime,timezone
+@pytest.mark.parametrize('changed', [False, True])
+@pytest.mark.parametrize('lane', ['signal_close', 'next_open'])
+def test_conflict_rechecks_only_sources_and_wakes_window_only_on_changed_content(replay_db, monkeypatch, changed, lane):
+    from datetime import datetime, timezone
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
     from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
-    from ai_stock_sentinel.daily_radar.jobs import member
-    from ai_stock_sentinel.daily_radar.work_queue import ensure_work,claim_work,finish_work
+    from ai_stock_sentinel.daily_radar.work_queue import claim_work, finish_work
     from ai_stock_sentinel.daily_radar.work_handlers import WorkHandlers
     from ai_stock_sentinel.calibration.price_provider import YFinanceResearchPriceProvider
+    from test_radar_window_replanning import NOW as now, active, setup
+    db = replay_db
     monkeypatch.setenv('DAILY_RADAR_DURABLE_EXECUTION_ENABLED','true')
     store=SourceSnapshotStore(db.get_bind(),clock=lambda:datetime(2026,1,1,tzinfo=timezone.utc))
     params={'symbol':'2330.TW','start_date':'2026-06-01','end_date':'2026-06-08','auto_adjust':False,'actions':True}
     request=store._sdk_request('research-unadjusted-history',params)
     _,proof=store.record(request,{'rows':[{'date':'2026-06-01','close':100}]})
-    job=create_job(db,run_date=date(2026,11,6),lanes=['publication'],now=NOW)
-    window=ensure_work(db,identity={'conflict':changed},stage='window',lane='next_open',run_date=job.run_date,
-        scope={},input_revision='a'*64,state='needs_review',retry_at=NOW)
-    window.reason='conflicting_price_records';window.result={'source_observations':[proof]};member(db,job,window);db.commit()
-    reconcile_job(db,job.id,now=NOW)
-    check=db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage=='source-recheck'))
-    claim=claim_work(db,work_id=check.id,now=NOW);db.commit()
+    _, job = setup(db, lane=lane, owner='validation')
+    window, = active(db, job)
+    reason = 'conflicting_price_records'
+    window.state, window.reason, window.retry_at = 'needs_review', reason, None
+    original = {'source_observations': [proof]}
+    window.result = original
+    db.commit()
+    db.autoflush = False
+    reconcile_job(db, job.id, now=now)
+    check_claim = claim_work(db, job_id=job.id, owner='validation', slot='normal', now=now)
+    assert check_claim.stage == 'source-recheck'
+    db.commit()
     calls=[]
     def fetch(self,symbols,**kwargs):
         assert not db.in_transaction();calls.append(symbols)
         return {'2330.TW':[{'date':'2026-06-01','close':101 if changed else 100}]}
     monkeypatch.setattr(YFinanceResearchPriceProvider,'fetch',fetch)
     handler=WorkHandlers(db)
-    collected=handler.collect_source_recheck(claim);db.rollback()
+    collected=handler.collect_source_recheck(check_claim);db.rollback()
     result=collected.apply(db)
-    finish_work(db,claim,state=result['state'],result=result['result'],reason=result['reason'],retry_at=result['retry_at'],now=NOW)
-    db.commit();reconcile_job(db,job.id,now=NOW)
+    finish_work(db,check_claim,state=result['state'],result=result['result'],reason=result['reason'],retry_at=result['retry_at'],now=now)
+    db.commit()
+    if changed and db.get_bind().dialect.name == 'postgresql':
+        with Session(db.get_bind()) as owner:
+            owner.scalar(select(RadarWorkItem.id).where(RadarWorkItem.id == window.id).with_for_update())
+            db.execute(text("SET LOCAL lock_timeout = '1s'"))
+            reconcile_job(db, job.id, now=now)
+            db.refresh(window)
+            assert window.state == 'needs_review'
+    reconcile_job(db,job.id,now=now)
     db.refresh(window)
     assert len(calls)==1
-    assert window.state==('pending' if changed else 'needs_review')
+    assert window.state == ('pending' if changed else 'needs_review')
+    retry = claim_work(db, job_id=job.id, owner='validation', slot='window', now=now)
+    if changed:
+        assert retry is not None and retry.work_id == window.id
+        finish_work(db, retry, state='needs_review', reason=reason, result=original, now=now)
+        db.commit()
+        reconcile_job(db, job.id, now=now)
+        assert claim_work(db, job_id=job.id, owner='validation', slot='window', now=now) is None
+        db.refresh(window)
+        assert window.state == 'needs_review'
+        # A new observation has its own recheck even after the first one was consumed.
+        window.result = {'source_observations': [handler.store.seen[proof['request_hash']]]}
+        db.commit()
+        reconcile_job(db, job.id, now=now)
+        next_check = claim_work(db, job_id=job.id, owner='validation', slot='normal', now=now)
+        assert next_check.stage == 'source-recheck' and next_check.work_id != check_claim.work_id
+    else:
+        assert retry is None
 
 
 @pytest.mark.parametrize("face_value_evidence", [False, True])

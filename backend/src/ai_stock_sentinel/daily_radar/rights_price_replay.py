@@ -1,4 +1,4 @@
-"""Recover legacy signal-close reviews that recorded an outstanding official price request."""
+"""Reopen eligible corporate-action reviews while respecting recorded price dependencies."""
 from calendar import monthrange
 from datetime import date
 
@@ -54,15 +54,11 @@ def _recorded_cash_issue(db, result, symbol, signal, target):
 MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
 
 
-def reopen_mixed_issue(db, window, now):
-    """Give older reviews one evaluation with the new same-day issue rules."""
-    scope, result = window.scope, window.result or {}
+def _mixed_issue_replay_due(db, scope, result):
     if (scope.get("mixed_issue_policy") == MIXED_ISSUE_POLICY or result.get("mixed_issue_policy") == MIXED_ISSUE_POLICY
             or not scope.get("symbol", "").endswith(".TW") or not result.get("source_observations")):
-        return
+        return False
     signal, target = scope.get("signal_date"), scope.get("expected_target_date")
-    if not signal or not target:
-        return
     for row in result.get("after", []):
         events = (row.get("outcome", {}).get("official_event_review") or {}).get("events") or []
         inside = [e for e in events if signal < e.get("effective_date", "") <= target]
@@ -75,31 +71,15 @@ def reopen_mixed_issue(db, window, now):
         if all(e.get("family") == "rights" and (e.get("notice") == "權息" or
                (e.get("notice") in {"息", "除息"} and isinstance(e.get("cash_dividend"), (int, float))
                 and e["cash_dividend"] > 0)) for e in inside):
-            break
+            return True
         if _recorded_cash_issue(db, result | {"after": [row]}, scope["symbol"], date.fromisoformat(signal), date.fromisoformat(target)):
-            break
-    else:
-        return
-    locked = db.scalar(select(RadarWorkItem).where(
-        RadarWorkItem.id == window.id, RadarWorkItem.state == "needs_review",
-        RadarWorkItem.reason == "official_corporate_action_in_window", RadarWorkItem.attempt_count == window.attempt_count,
-        RadarWorkItem.scope["mixed_issue_policy"].as_string().is_distinct_from(MIXED_ISSUE_POLICY),
-    ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
-    if locked is not None:
-        locked.scope = locked.scope | {"mixed_issue_policy": MIXED_ISSUE_POLICY}
-        locked.state, locked.reason, locked.retry_at = "pending", None, now
+            return True
+    return False
 
 
-def resume_parked_price_wait(db, window, now):
-    scope = window.scope
-    result = window.result or {}
-    waits = result.get('source_dependencies') or {}
-    if not waits or scope.get('rights_price_wait_replayed'):
-        return
-    if not all(scope.get(k) for k in ('signal_date', 'expected_target_date', 'symbol')):
-        return
-    signal, target = map(date.fromisoformat, (scope['signal_date'], scope['expected_target_date']))
-    symbol = scope['symbol']
+def _price_retry_at(db, waits, symbol, signal, target, now):
+    if not waits:
+        return None
     first_month, last_month = signal.strftime('%Y%m'), target.strftime('%Y%m')
     captures = db.scalars(select(RadarWorkItem).where(
         RadarWorkItem.stage == 'source-capture', RadarWorkItem.work_key.in_(waits)))
@@ -123,8 +103,8 @@ def resume_parked_price_wait(db, window, now):
             retry_times.append(aware(deadline) if deadline else now)
             # Older captures can predate the persisted gate dependency.
             gates.add(fingerprint(provider_gate_identity(request)))
-    if not retry_times or not _recorded_cash_issue(db, result, symbol, signal, target):
-        return
+    if not retry_times:
+        return None
     # A cache miss is still subject to a live provider-wide cooldown.
     if gates:
         for gate in db.scalars(select(RadarWorkItem).where(RadarWorkItem.work_key.in_(gates),
@@ -132,12 +112,37 @@ def resume_parked_price_wait(db, window, now):
             deadline = gate.lease_expires_at if gate.state == 'running' else gate.retry_at
             if deadline is not None:
                 retry_times.append(aware(deadline))
+    return max(now, *retry_times)
+
+
+def reopen_reviewed_action(db, window, now):
+    scope, result = window.scope, window.result or {}
+    if not all(scope.get(k) for k in ('symbol', 'signal_date', 'expected_target_date')):
+        return
+    waits = result.get('source_dependencies') or {}
+    mixed_issue = _mixed_issue_replay_due(db, scope, result)
+    price_wait = window.lane == 'signal_close' and bool(waits) and not scope.get('rights_price_wait_replayed')
+    if not mixed_issue and not price_wait:
+        return
+    symbol = scope['symbol']
+    signal, target = map(date.fromisoformat, (scope['signal_date'], scope['expected_target_date']))
+    retry_at = _price_retry_at(db, waits, symbol, signal, target, now)
+    if not mixed_issue and (retry_at is None or not _recorded_cash_issue(db, result, symbol, signal, target)):
+        return
+
+    # Decide the retry time before taking one lock. A busy review stays parked.
+    unconsumed = (RadarWorkItem.scope['mixed_issue_policy'].as_string().is_distinct_from(MIXED_ISSUE_POLICY)
+                  if mixed_issue else RadarWorkItem.scope['rights_price_wait_replayed'].as_boolean().is_(None))
     locked = db.scalar(select(RadarWorkItem).where(
-        RadarWorkItem.id == window.id, RadarWorkItem.state == 'needs_review', RadarWorkItem.reason == window.reason,
-        RadarWorkItem.attempt_count == window.attempt_count,
-        RadarWorkItem.scope['rights_price_wait_replayed'].as_boolean().is_(None),
+        RadarWorkItem.id == window.id, RadarWorkItem.state == 'needs_review',
+        RadarWorkItem.reason == 'official_corporate_action_in_window',
+        RadarWorkItem.attempt_count == window.attempt_count, unconsumed,
     ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
-    if locked is not None:
+    if locked is None:
+        return
+    locked.scope = locked.scope | {'mixed_issue_policy': MIXED_ISSUE_POLICY}
+    if retry_at is None:
+        locked.state, locked.reason, locked.retry_at = 'pending', None, now
+    else:
         locked.scope = locked.scope | {'rights_price_wait_replayed': True}
-        locked.state, locked.reason = 'waiting_provider', 'validation_price_source_unavailable'
-        locked.retry_at = max(now, *retry_times)
+        locked.state, locked.reason, locked.retry_at = 'waiting_provider', 'validation_price_source_unavailable', retry_at
