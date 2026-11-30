@@ -390,6 +390,12 @@ def forward_validation_snapshot_columns(*, compact=False):
     return columns
 
 
+def validation_candidate_order():
+    # Use the same stable sample order for full reports and resumable audits.
+    return (DailyRadarRun.run_date.asc(), DailyRadarRun.created_at.desc(), DailyRadarRun.id.desc(),
+            DailyRadarCandidate.observation_score.desc(), DailyRadarCandidate.symbol.asc(), DailyRadarCandidate.id.asc())
+
+
 def forward_validation_candidates_from_runs(
     session: Session,
     *,
@@ -420,13 +426,7 @@ def forward_validation_candidates_from_runs(
         query = query.where(or_(DailyRadarCandidate.selection_status == 'selected', and_(
             DailyRadarCandidate.selection_status == 'shadow', DailyRadarCandidate.shadow_cohort == 'comparable')))
     rows = session.execute(
-        query.order_by(
-            DailyRadarRun.run_date.asc(),
-            DailyRadarRun.created_at.desc(),
-            DailyRadarRun.id.desc(),
-            DailyRadarCandidate.observation_score.desc(),
-            DailyRadarCandidate.symbol.asc(),
-        ).execution_options(yield_per=128)
+        query.order_by(*validation_candidate_order()).execution_options(yield_per=128)
     ).mappings()
     snapshots = [_candidate_snapshot(row) for row in rows]
     if market.upper() == "TW":

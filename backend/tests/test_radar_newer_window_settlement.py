@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text
@@ -337,3 +337,54 @@ def test_signal_alone_proves_an_immediate_observation(db, price, status):
     candidate, = forward_validation_candidates_from_runs(db, market='TW', start_date=signal, end_date=signal)
     candidate['input_snapshot'] = candidate['input_snapshot'] | {'ohlcv': {'close': price}}
     assert complete_window_diagnostic(candidate, {'status': status}, [DAY])
+
+
+def test_final_audit_rechecks_lock_on_evidence_from_an_earlier_page(pg_engine, monkeypatch):
+    from sqlalchemy.orm import Session
+    from ai_stock_sentinel.db.models import Base
+    from ai_stock_sentinel.daily_radar import readiness
+    from ai_stock_sentinel.daily_radar.work_executor import advance_job
+    from test_daily_radar_validation_read import add_candidate, add_run
+
+    Base.metadata.create_all(pg_engine)
+    monkeypatch.setattr(readiness, 'VALIDATION_AUDIT_CANDIDATES', 1)
+    with Session(pg_engine) as db, Session(pg_engine) as writer:
+        job, _, row = later_result(db)
+        add_candidate(db, add_run(db, DAY), '2233.TW')
+        db.commit()
+        later = NOW + timedelta(minutes=51)
+        first = advance_job(db, job.id, now=later)
+        assert first['closing_audit']['processed_candidates'] == 1
+        writer.scalar(select(DailyRadarForwardValidationResult.id).where(
+            DailyRadarForwardValidationResult.id == row.id).with_for_update())
+        held = advance_job(db, job.id, now=later)
+        assert held['runnable_now'] and not held['intent_complete'] and held['last_audit'] is None
+        assert held['closing_audit']['processed_candidates'] == 2
+        assert datetime.fromisoformat(held['next_attempt_at']) == later + timedelta(seconds=15)
+        writer.rollback()
+        early = advance_job(db, job.id, now=later + timedelta(seconds=1))
+        assert early['last_audit'] is None and early['closing_audit'] == held['closing_audit']
+        released = advance_job(db, job.id, now=later + timedelta(seconds=16))
+        assert released['intent_complete'] and released['closing_audit'] is None
+        assert released['last_audit']['validation'] == readiness.validation_inventory(
+            db, as_of_date=DAY, settle_later_results=True)
+
+
+def test_lock_on_an_immature_later_result_does_not_block_closing(pg_engine):
+    from sqlalchemy.orm import Session
+    from ai_stock_sentinel.db.models import Base
+    from test_daily_radar_validation_read import add_candidate, add_run
+
+    Base.metadata.create_all(pg_engine)
+    with Session(pg_engine) as db, Session(pg_engine) as writer:
+        job, _, _ = later_result(db)
+        candidate = add_candidate(db, add_run(db, DAY), '2233.TW')
+        add_result(db, candidate)
+        row = db.scalar(select(DailyRadarForwardValidationResult).where(
+            DailyRadarForwardValidationResult.candidate_id == candidate.id))
+        row.evaluation_as_of_date = DAY + timedelta(days=2)
+        db.commit()
+        writer.scalar(select(DailyRadarForwardValidationResult.id).where(
+            DailyRadarForwardValidationResult.id == row.id).with_for_update())
+        reconcile_job(db, job.id, now=NOW+timedelta(minutes=51), audit=True)
+        assert job.scope['intent_complete']

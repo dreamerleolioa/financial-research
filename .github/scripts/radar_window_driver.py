@@ -40,6 +40,7 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
     running = {}
     paused = set()
     transferring = set()
+    closing = set()
     busy_normal = {}
     latest = {}
     lease_observations = {}
@@ -154,6 +155,11 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                             due.remove(job)
                     elif not occupied:
                         busy_normal.pop(key, None)
+                if slot == 'normal':
+                    if status.get('closing_audit') and status.get('runnable_now'):
+                        closing.add(key)
+                    else:
+                        closing.discard(key)
                 if slot == 'normal' and status.get('handoff_advanced'):
                     if status.get('handoff_pending'):
                         transferring.add(key)
@@ -175,7 +181,7 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                                     for other, other_slot in running.values())
                 # Window-only responses carry the previous reconciliation's completion flag.
                 verified_complete = slot == 'normal' and effective is status and status.get('intent_complete')
-                needs_normal = key in unvisited or (effective.get('advanced_count') and not verified_complete)
+                needs_normal = key in closing or key in unvisited or (effective.get('advanced_count') and not verified_complete)
                 if key in transferring and not normal_active:
                     # Paging copies queue membership and can run beside a live lease.
                     enqueue(job)
