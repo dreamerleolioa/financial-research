@@ -99,6 +99,8 @@ Migration `ef6a7b8c9d0e` 為 candidates 增加精簡 validation projection 與�
 
 評分歷史摘要依交易日遞減、同日 symbol 遞增固定排序；實體列順序或 query plan 改變不能改變 scoring input manifest。同日原本沒有排序的舊 manifest，若排列不同，首次核對可能需要重新發布目前 canonical run；原 manifest 與歷史結果不覆寫。
 
+歷史驗證的最後一批規劃完成後，同一份全年結案核對可跨多次正常 `advance` 請求。每次最多核對 200 個候選，`closing_audit.processed_candidates` 顯示已保存的進度，`last_audit` 保留最近完成的報告。每批在固定資料快照上核對，資料版本改變時重新開始。提交報告前會短暫鎖定來源並確認版本，遇到寫入競爭會保留完成進度，15 秒後可再次嘗試。兩種報酬口徑的全年統計都核對完成後，才依工作的到期區間更新結案狀態。
+
 Driver 每次請求後原子保存 `jobs.json`，保留 job ID、日期、已完成請求、工作摘要與錯誤型別。工作剩餘預算不足一個正常請求時停止並標記 `time_budget`，留待續跑；實際請求 timeout 仍是失敗。最終 readiness 另有 180 秒預算，失敗保留先前進度並非零退出。發布排程負責 publication 與 auxiliary，deadline 檢查發布。驗證排程負責兩種報酬口徑與其日曆，deadline 盤點窗口與已審閱缺口。一般續跑最多 150 次 advance，deadline 最多 2,000 次，工作時間上限均為 1,200 秒。
 
 近正式規模的隔離驗證使用 `RADAR_SCALE_CANDIDATES=15500` 與 `RADAR_TEST_POSTGRES_DSN` 執行 `uv run pytest tests/test_radar_scale_workflow.py -q -s`。從已完成必要 refresh 的資料開始，涵蓋 migration 回填、15,500 個歷史候選／155,000 個窗口、當日 230 檔來源與實際評分、1,088 個缺口、提前分批續跑與同一輪 deadline、兩種 validation 落庫、完整 readiness 及冪等續跑。外部行情以固定證據替身提供，DB、HTTP router、driver、domain handler 與接受交易使用實際實作；不代表正式 provider 或部署已驗證。

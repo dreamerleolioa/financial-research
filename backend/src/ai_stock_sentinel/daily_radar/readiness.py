@@ -112,7 +112,7 @@ def classify_window(candidate, row, *, basis, window, as_of_date, calendar, requ
 
 
 def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=None, include_gap_revision=False,
-                    settle_later_results=False, lock_later_results=False):
+                    settle_later_results=False, lock_later_results=False, calendar_start=None):
     """Yield every expected window, including absent outcomes and diagnostics.
 
     Scope is explicit. No price-derived fallback can prove a missing window is
@@ -122,7 +122,7 @@ def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=Non
     candidates = forward_validation_candidates_from_runs(
         session, market="TW", start_date=start, end_date=as_of_date, candidate_ids=candidate_ids)
     first = min((date.fromisoformat(c["record_date"]) for c in candidates), default=as_of_date)
-    calendar = load_calendar(session, start_date=first, as_of_date=as_of_date)
+    calendar = load_calendar(session, start_date=calendar_start or first, as_of_date=as_of_date)
     calendar_ready = calendar is not None and calendar.through >= as_of_date
     versions = {"signal_close": FORWARD_VALIDATION_VERSION, "next_open": RESEARCH_VALIDATION_VERSION}
 
@@ -183,22 +183,39 @@ def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=Non
 def validation_inventory(session, *, as_of_date, lookback_days=365, sample_limit=100, known_hashes=None, due_after=None,
                          settle_later_results=False):
     calendar = load_calendar(session, start_date=as_of_date, as_of_date=as_of_date)
+    reports = _empty_inventory(as_of_date, due_after, known_hashes)
+    items = inventory_items(session, as_of_date=as_of_date, lookback_days=lookback_days,
+                            include_gap_revision=sample_limit is None or known_hashes is not None,
+                            settle_later_results=settle_later_results, lock_later_results=settle_later_results)
+    _count_inventory(reports, items, as_of_date, sample_limit, known_hashes, due_after)
+    return _finish_inventory(reports, calendar, as_of_date)
+
+
+def _empty_inventory(as_of_date, due_after, known_hashes=None):
     reports = {basis: {"validation_version": version, "counts": Counter(), "reasons": Counter(), "gaps": [],
                        "flow": {"matured_on_run_date": 0, "settled_from_that_date": 0, "oldest_unresolved_target": None}}
         for basis, version in (("signal_close", FORWARD_VALIDATION_VERSION), ("next_open", RESEARCH_VALIDATION_VERSION))}
-    from ai_stock_sentinel.daily_radar.planning_inventory import due_in_interval
     if due_after is not None:
         for report in reports.values():
             report['due_interval'] = {'after': due_after, 'through': str(as_of_date), 'unresolved_count': 0}
     for report in reports.values():
         report["flow"]["pending_by_action"] = Counter()
-    seen_windows = set()
     if known_hashes is not None:
         for report in reports.values():
             report['comparison'] = {'known': 0, 'new': 0}
-    for item in inventory_items(session, as_of_date=as_of_date, lookback_days=lookback_days,
-                                include_gap_revision=sample_limit is None or known_hashes is not None,
-                                settle_later_results=settle_later_results, lock_later_results=settle_later_results):
+    return reports
+
+
+def _count_inventory(reports, items, as_of_date, sample_limit, known_hashes, due_after):
+    from ai_stock_sentinel.daily_radar.planning_inventory import due_in_interval
+
+    # Persisted page counters round-trip through JSON as plain dictionaries.
+    for report in reports.values():
+        report['counts'] = Counter(report['counts'])
+        report['reasons'] = Counter(report['reasons'])
+        report['flow']['pending_by_action'] = Counter(report['flow']['pending_by_action'])
+    seen_windows = set()
+    for item in items:
         report = reports[item["return_basis"]]
         report["counts"][item["state"]] += 1
         flow = report["flow"]
@@ -225,6 +242,9 @@ def validation_inventory(session, *, as_of_date, lookback_days=365, sample_limit
                     continue  # The compact report samples new gaps only.
             if sample_limit is None or len(report["gaps"]) < sample_limit:
                 report["gaps"].append(item)
+
+
+def _finish_inventory(reports, calendar, as_of_date):
     for report in reports.values():
         counts = report.pop("counts")
         for name in ("validated", "terminal", "immature", "unknown_maturity", "invalid_window",
@@ -242,6 +262,46 @@ def validation_inventory(session, *, as_of_date, lookback_days=365, sample_limit
         if not report["calendar_ready"]:
             report["flow"].update(matured_on_run_date=None, settled_from_that_date=None)
     return reports
+
+
+VALIDATION_AUDIT_CANDIDATES = 200
+
+
+def read_validation_page(db, job, scope, now):
+    """Accumulate one ordered page in the caller's consistent snapshot."""
+    from ai_stock_sentinel.daily_radar.planning_inventory import audit_candidate_page, audit_revision
+
+    day = job.run_date
+    after = scope.get('window_due_after')
+    progress = scope.get('closing_audit') or {}
+    revision = audit_revision(db, day)
+    if progress.get('reuse') and scope.get('closing_revision') == revision:
+        progress.update(revision=revision, first=scope['closing_calendar_start'], final=scope['audit'], ready=True)
+        return
+    if progress.get('revision') != revision:
+        progress = {'revision': revision, 'processed_candidates': 0, 'reports': _empty_inventory(day, after)}
+    scope['closing_audit'] = progress
+    rows = audit_candidate_page(db, day, progress.get('cursor'), VALIDATION_AUDIT_CANDIDATES)
+    page = rows[:VALIDATION_AUDIT_CANDIDATES]
+    if not progress['processed_candidates']:
+        progress['calendar_start'] = str(page[0].run_date if page else day)
+    items = inventory_items(db, as_of_date=day, candidate_ids=[row.id for row in page],
+                            calendar_start=date.fromisoformat(progress['calendar_start']), settle_later_results=True)
+    reports = progress['reports']
+    _count_inventory(reports, items, day, 100, None, after)
+    progress['processed_candidates'] += len(page)
+    if len(rows) > len(page):
+        last = page[-1]
+        progress['cursor'] = [str(last.run_date), last.sort_score, last.symbol]
+        return
+    calendar = load_calendar(db, start_date=day, as_of_date=day)
+    _finish_inventory(reports, calendar, day)
+    lanes = [reports[lane] for lane in job.lanes]
+    ready = (all(lane['calendar_ready'] and lane['due_interval']['unresolved_count'] == 0 for lane in lanes)
+             if after else all(lane['ready'] for lane in lanes))
+    progress.pop('reports')
+    progress.update(first=progress['calendar_start'], ready=ready,
+                    final={'observed_at': now.isoformat(), 'data_ready': None, 'validation': reports})
 
 
 def scoring_prerequisite_inputs(session, *, run_date, include_all_contexts=False, signal_anchors=None):
