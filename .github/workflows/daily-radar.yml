@@ -903,6 +903,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Register intent or resume stored dates
         env:
+          RADAR_PUBLICATION_SCHEDULING: ${{ vars.RADAR_PUBLICATION_SCHEDULING }}
           ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}

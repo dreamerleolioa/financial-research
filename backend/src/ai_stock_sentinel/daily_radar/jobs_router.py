@@ -9,7 +9,7 @@ from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
 from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
 from ai_stock_sentinel.daily_radar.jobs import create_job, job_status, due_jobs, resume_jobs
 from ai_stock_sentinel.daily_radar.schemas import JobRequest
-from ai_stock_sentinel.daily_radar.work_executor import advance_job, MAX_VALIDATION_WINDOWS
+from ai_stock_sentinel.daily_radar.work_executor import advance_job, MAX_VALIDATION_WINDOWS, MAX_PUBLICATION_ITEMS
 
 router = APIRouter(prefix='/internal/daily-radar', dependencies=[Depends(require_daily_radar_internal_auth)])
 
@@ -21,7 +21,8 @@ def capabilities(db):
     migrated = {'radar_jobs', 'radar_work_items', 'radar_job_work', 'radar_work_attempts',
                 'radar_source_snapshots', 'radar_input_manifests', 'radar_run_inputs'} <= tables
     return {'version': 'radar-durable-v1', 'enabled': durable_enabled() and snapshots_enabled() and migrated,
-            'scoped_resume': True, 'parallel_window_advance': True, 'validation_window_batch': True, 'validation_gap_comparison': True,
+            'scoped_resume': True,
+            'publication_scheduling': True, 'parallel_window_advance': True, 'validation_window_batch': True, 'validation_gap_comparison': True,
             'durable_execution': durable_enabled(), 'source_snapshots': snapshots_enabled(), 'migrated': migrated}
 
 
@@ -57,10 +58,10 @@ def read_due_jobs(limit: int = Query(20, ge=1, le=100), db: Session = Depends(ge
 
 
 @router.post('/jobs/resume')
-def resume(owner: Literal['radar', 'validation'], limit: int = Query(20, ge=1, le=100),
+def resume(owner: Literal['radar', 'validation'], publication_schedule: bool = False, limit: int = Query(20, ge=1, le=100),
            db: Session = Depends(get_db)):
     require_enabled(db)
-    return {'jobs': resume_jobs(db, owner=owner, limit=limit)}
+    return {'jobs': resume_jobs(db, owner=owner, limit=limit, publication_schedule=publication_schedule)}
 
 
 @router.get('/jobs/{job_id}')
@@ -75,9 +76,14 @@ def read_job(job_id: int, db: Session = Depends(get_db)):
 @router.post('/jobs/{job_id}/advance')
 def advance(job_id: int, db: Session = Depends(get_db), window_only: bool = False,
             owner: Literal['radar', 'validation'] | None = None,
+            max_publication: Annotated[int, Query(ge=1, le=MAX_PUBLICATION_ITEMS)] = 1,
             max_windows: Annotated[int, Query(ge=1, le=MAX_VALIDATION_WINDOWS)] = 1):
     require_enabled(db)
     try:
+        if max_publication > 1:
+            if owner != 'radar' or window_only or max_windows > 1:
+                raise HTTPException(422, detail={'code': 'radar_publication_batch_scope_invalid'})
+            return advance_job(db, job_id, owner=owner, max_publication=max_publication)
         if max_windows > 1:
             if owner != 'validation':
                 raise HTTPException(422, detail={'code': 'radar_window_batch_scope_invalid'})

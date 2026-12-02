@@ -100,8 +100,11 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         raise ValueError('radar_durable_execution_not_ready')
     if owner and capability.get('scoped_resume') is not True:
         raise ValueError('radar_scoped_resume_unavailable')
+    publication_batch = (owner == 'radar' and capability.get('publication_scheduling') is True
+                         and os.environ.get('RADAR_PUBLICATION_SCHEDULING', '').lower() != 'false')
     if resume:
-        jobs = (call(write, '/jobs/resume?owner=' + owner, {}) if owner else call(read, '/jobs/due'))['jobs']
+        scope = '&publication_schedule=true' if publication_batch else ''
+        jobs = (call(write, '/jobs/resume?owner=' + owner + scope, {}) if owner else call(read, '/jobs/due'))['jobs']
     else:
         intent = {'run_date': run_date, 'market': 'TW'}
         if owner or require_lanes:
@@ -114,6 +117,7 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         if registered.get('effective_run_date') != run_date or registered.get('requested_run_date') != run_date:
             raise ValueError('radar_job_date_mismatch')
         jobs = [{'job_id': registered['job_id'], 'run_date': run_date}]
+    date_service = {}
     advanced, settled_windows, summaries, errors = 0, 0, {}, []
     validation_flow = {}
     in_flight = {}
@@ -134,11 +138,15 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                 for job in summaries.values() for lane in job.get('lanes', {}).values())
             interrupted = previous.get('interrupted_requests', []) + previous.get('in_flight', [])
     # Round-robin prevents an older provider outage from starving newer dates.
-    pending = list(jobs)
+    from radar_publication_driver import PublicationSchedule
+    schedule = PublicationSchedule(jobs) if resume and publication_batch else None
+    pending = schedule if schedule is not None else list(jobs)
     budget_exhausted = False
     def checkpoint(*, status='in_progress', deadline_passed=None, alerts=None):
         result = {'run_date': run_date, 'resume': resume, 'owner': owner, 'advanced_requests': advanced,
                   'settled_windows': settled_windows, 'validation_flow': validation_flow,
+                  'publication_service_seconds': dict(schedule.seconds) if schedule is not None else {},
+                  'radar_service_by_date': date_service,
                   'job_refs': [{'job_id': job['job_id'], 'run_date': job['run_date']} for job in jobs],
                   'jobs': list(summaries.values()), 'errors': errors, 'in_flight': list(in_flight.values()),
                   'interrupted_requests': interrupted, 'internal_failure_seen': internal_failure_seen,
@@ -192,19 +200,34 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
             if deadline - clock() < work_request_seconds:
                 budget_exhausted = True
                 break
-            job = pending.pop(0)
+            job = schedule.take() if schedule is not None else pending.pop(0)
+            started = clock()
             submitted(job, 'normal')
             try:
                 path = f"/jobs/{job['job_id']}/advance"
-                status = call(write, path + ('?owner=' + owner if owner else ''), {}, request_limit=work_request_seconds)
+                path += '?owner=' + owner if owner else ''
+                if publication_batch:
+                    path += '&max_publication=8'
+                status = call(write, path, {}, request_limit=work_request_seconds)
                 if status.get('effective_run_date') != job['run_date'] or status.get('requested_run_date') != job['run_date']:
                     raise ValueError('radar_job_date_mismatch')
             except Exception as exc:
                 record(job, 'normal', None, exc)
+                if schedule is not None:
+                    schedule.finish(job, clock() - started, again=False)
                 continue
+            if publication_batch:
+                service = date_service.setdefault(job['run_date'], {'requests': 0, 'items': 0, 'seconds': 0})
+                service['requests'] += 1
+                service['items'] += status.get('advanced_count', 0)
+                service['seconds'] += clock() - started
             record(job, 'normal', status, None)
-            if (status.get('advanced_count') or (status.get('handoff_advanced') and status.get('handoff_pending'))
-                    or (status.get('runnable_now') and not status.get('advance_slot_busy'))):
+            again = (status.get('advanced_count') or (status.get('handoff_advanced') and status.get('handoff_pending'))
+                     or (status.get('runnable_now') and not status.get('advance_slot_busy')))
+            if schedule is not None:
+                category = 'publication' if status.get('publication_runnable') else 'maintenance'
+                schedule.finish(job, clock() - started, again=status.get('runnable_now') and again, service_class=category)
+            elif again:
                 pending.append(job)
     checkpoint()
     failed = bool(errors) or internal_failure_seen
