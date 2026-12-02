@@ -70,13 +70,17 @@ def _reason(exc):
     return 'radar_provider_unavailable'
 
 
+MAX_PUBLICATION_ITEMS = 8
 MAX_VALIDATION_WINDOWS = 8
 BATCH_ADMISSION_SECONDS = 45
 
 
-def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner=None, max_windows=1):
+def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner=None, max_windows=1, max_publication=1):
     if not 1 <= max_windows <= MAX_VALIDATION_WINDOWS or (max_windows > 1 and owner != 'validation'):
         raise ValueError('radar_window_batch_scope_invalid')
+    if not 1 <= max_publication <= MAX_PUBLICATION_ITEMS or (max_publication > 1 and
+            (owner != 'radar' or window_only or max_windows != 1)):
+        raise ValueError('radar_publication_batch_scope_invalid')
     deadline = monotonic() + BATCH_ADMISSION_SECONDS
     job = db.get(RadarJob, job_id)
     if job is None:
@@ -108,10 +112,16 @@ def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner
         state = _execute_claim(db, claim, handlers, now)
         advanced += 1
         settled += int(claim.stage == 'window' and state in {'ready', 'terminal'})
-        if (advanced >= max_windows or claim.stage != 'window' or state in (None, 'failed_internal', 'superseded')
-                or monotonic() >= deadline):
+        if state in (None, 'failed_internal', 'superseded') or monotonic() >= deadline:
             break
-        claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner, windows_only=True)
+        if claim.stage == 'window' and advanced < max_windows:
+            claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner, windows_only=True)
+        elif (advanced < max_publication and state in ('ready', 'terminal')
+                and claim.stage in ('ohlcv', 'lending', 'full-margin') and claim.scope.get('generation')):
+            claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner,
+                               publication_batch=(claim.stage, claim.scope['generation']))
+        else:
+            break
         if claim is not None and monotonic() >= deadline:
             db.rollback()
             break

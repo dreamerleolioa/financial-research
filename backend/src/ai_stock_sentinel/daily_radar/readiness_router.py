@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ai_stock_sentinel.daily_radar.auth import require_daily_radar_internal_auth
 from ai_stock_sentinel.daily_radar.readiness import read_readiness, validation_inventory
 from ai_stock_sentinel.daily_radar.schemas import ValidationGapBaseline
-from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION, baseline_digest
+from .gap_reports import acknowledge, advance, comparison_report, pending, register, resume_reports
 from ai_stock_sentinel.db.session import get_db
 
 router = APIRouter()
@@ -32,12 +32,30 @@ def compare_validation_gaps(run_date: date, baseline: ValidationGapBaseline, db:
         db.connection(execution_options={'isolation_level': 'REPEATABLE READ', 'postgresql_readonly': True})
     with db.no_autoflush:
         validation = validation_inventory(db, as_of_date=run_date, sample_limit=5, known_hashes=hashes)
-    for lane in validation.values():
-        reasons = lane['reasons']
-        if len(reasons) > 32:
-            top = sorted(reasons, key=lambda reason: (-reasons[reason], reason))[:32]
-            lane['reasons'] = {reason: reasons[reason] for reason in top}
-            lane['other_reason_count'] = lane['unresolved_count'] - sum(lane['reasons'].values())
-    return {'version': COMPARISON_VERSION, 'market': 'TW', 'scope': 'validation',
-            'requested_run_date': str(run_date), 'effective_run_date': str(run_date),
-            'baseline_digest': baseline_digest(str(baseline.as_of_date), hashes), 'validation': validation}
+    return comparison_report(run_date, str(baseline.as_of_date), hashes, validation)
+
+
+@router.post('/internal/daily-radar/gap-reports', dependencies=[Depends(require_daily_radar_internal_auth)])
+def register_gap_report(run_date: date, baseline: ValidationGapBaseline, applicable: bool = True,
+                        db: Session = Depends(get_db)):
+    return register(db, run_date, baseline, applicable=applicable)
+
+
+@router.get('/internal/daily-radar/gap-reports/due', dependencies=[Depends(require_daily_radar_internal_auth)])
+def due_gap_reports(db: Session = Depends(get_db)):
+    return {'reports': pending(db)}
+
+
+@router.post('/internal/daily-radar/gap-reports/resume', dependencies=[Depends(require_daily_radar_internal_auth)])
+def resume_gap_reports(db: Session = Depends(get_db)):
+    return {'reports': resume_reports(db)}
+
+
+@router.post('/internal/daily-radar/gap-reports/{key}/advance', dependencies=[Depends(require_daily_radar_internal_auth)])
+def advance_gap_report(key: str, step: int = Query(ge=0), db: Session = Depends(get_db)):
+    return advance(db, key, expected_step=step)
+
+
+@router.post('/internal/daily-radar/gap-reports/{key}/ack', dependencies=[Depends(require_daily_radar_internal_auth)])
+def acknowledge_gap_report(key: str, step: int = Query(ge=0), db: Session = Depends(get_db)):
+    return acknowledge(db, key, step)

@@ -613,15 +613,17 @@ __all__ = [
 ]
 
 
+class ValidationGapBaseline(BaseModel):
+    version: Literal['radar-gap-comparison-v1']
+    as_of_date: date
+    hashes: list[Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{64}$')]] = Field(max_length=50_000)
+
+
 class JobRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     run_date: date
     market: Literal['TW'] = 'TW'
     recheck_publication: bool = False
     lanes: list[Literal['publication', 'signal_close', 'next_open', 'auxiliary']] = Field(default_factory=lambda: ['publication', 'signal_close', 'next_open', 'auxiliary'], min_length=1, max_length=4)
-
-
-class ValidationGapBaseline(BaseModel):
-    version: Literal['radar-gap-comparison-v1']
-    as_of_date: date
-    hashes: list[Annotated[str, StringConstraints(pattern=r'^[0-9a-f]{64}$')]] = Field(max_length=50_000)
+    gap_baseline: ValidationGapBaseline | None = None
+    baseline_applicable: bool = True

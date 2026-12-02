@@ -73,7 +73,7 @@ def ensure_work(db, *, identity, stage, lane, run_date, scope, input_revision,
     return db.scalar(select(RadarWorkItem).where(RadarWorkItem.work_key == values["work_key"]))
 
 
-def _occupied_slot_query(job_id, slot, now):
+def occupied_slot_query(job_id, slot, now):
     """The attempt owns its slot even if its work is shared across dates."""
     owner = func.coalesce(RadarWorkAttempt.scope['slot_job_id'].as_integer(),
                           RadarWorkAttempt.scope['advance_job_id'].as_integer())
@@ -83,7 +83,8 @@ def _occupied_slot_query(job_id, slot, now):
                     func.coalesce(RadarWorkAttempt.scope['advance_slot'].as_string(), 'normal') == slot,
                     or_(owner == job_id, and_(owner.is_(None),
                         select(RadarJobWork.work_id).where(RadarJobWork.work_id == RadarWorkItem.id,
-                            RadarJobWork.job_id == job_id, RadarJobWork.active.is_(True)).exists()))))
+                            RadarJobWork.job_id == job_id, RadarJobWork.active.is_(True))
+                        .correlate(RadarWorkItem, RadarJob).exists()))))
     return query.order_by(RadarWorkItem.lease_expires_at).limit(1)
 
 
@@ -100,19 +101,19 @@ def unsplit_job(db):
 
 
 def occupied_slot(db, job_id, slot, now):
-    return db.scalar(_occupied_slot_query(job_id, slot, now))
+    return db.scalar(occupied_slot_query(job_id, slot, now))
 
 
 def observe_normal_slot(db, job_id, now=None):
     # The lease and its timestamp are from the same statement snapshot.
     observed_at = (func.statement_timestamp() if db.get_bind().dialect.name == 'postgresql'
                    else type_coerce(func.strftime('%Y-%m-%d %H:%M:%f', 'now'), DateTime()))
-    deadline = _occupied_slot_query(job_id, 'normal', aware(now) if now else observed_at).scalar_subquery()
+    deadline = occupied_slot_query(job_id, 'normal', aware(now) if now else observed_at).scalar_subquery()
     observed, occupied = db.execute(select(observed_at, deadline)).one()
     return {'normal_slot_busy': occupied is not None, 'normal_observed_at': aware(observed).isoformat()}
 
 
-def claim_work(db, *, job_id=None, work_id=None, now=None, lease_seconds=240, slot=None, owner=None, windows_only=False):
+def claim_work(db, *, job_id=None, work_id=None, now=None, lease_seconds=240, slot=None, owner=None, windows_only=False, publication_batch=None):
     now = database_now(db, now)
     due = or_(and_(RadarWorkItem.state.in_(CLAIMABLE), RadarWorkItem.retry_at <= now),
               and_(RadarWorkItem.state == "running", RadarWorkItem.lease_expires_at <= now))
@@ -139,6 +140,10 @@ def claim_work(db, *, job_id=None, work_id=None, now=None, lease_seconds=240, sl
             return None
         if slot == 'window' or windows_only:
             query = query.where(RadarWorkItem.stage == 'window')
+    if publication_batch is not None:
+        stage, generation = publication_batch
+        query = query.where(RadarWorkItem.stage == stage, RadarWorkItem.lane == 'publication',
+                            RadarWorkItem.scope['generation'].as_string() == generation)
     if job_id is not None:
         eligible_job = select(RadarJob.id).where(RadarJob.id == job_id,
             unsplit_job(db), RadarJob.scope['inherit_cursor'].as_integer().is_(None))

@@ -3,10 +3,10 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import String, cast, and_, func, select, update, or_, text, tuple_
+from sqlalchemy import String, cast, and_, case, func, select, update, or_, text, tuple_
 from ai_stock_sentinel.db.models import RadarJob, RadarWorkItem, RadarJobWork, RadarWorkAttempt, DailyRadarPreparedRun
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
-from ai_stock_sentinel.daily_radar.work_queue import ensure_work, insert, database_now, aware, work_insert_values, unsplit_job
+from ai_stock_sentinel.daily_radar.work_queue import ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
 
 POLICY = 'radar-durable-v1'
 LANES = ('publication', 'signal_close', 'next_open', 'auxiliary')
@@ -27,7 +27,7 @@ def prepared_generation(prepared):
         'prepare': (prepared.step_statuses or {}).get('prepare-universe')}) if prepared else None
 
 
-def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False, owner=None):
+def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False, owner=None, defer_validation_audit=False):
     if not isinstance(run_date, date) or not lanes or set(lanes) - set(LANES):
         raise ValueError('radar_job_scope_invalid')
     now, lanes = database_now(db, now), sorted(set(lanes))
@@ -75,7 +75,8 @@ def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False
         job.scope = scope
         db.flush()
     recheck_publication = recheck_publication and 'publication' in lanes
-    reconcile_job(db, job.id, now=now, audit=recheck_publication, recheck_publication=recheck_publication)
+    reconcile_job(db, job.id, now=now, audit=recheck_publication, recheck_publication=recheck_publication,
+                  defer_validation_audit=defer_validation_audit)
     return job
 
 
@@ -759,7 +760,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     job.next_attempt_at = min(due) if due else now + timedelta(hours=1)
     job.last_advanced_at = now
     db.commit()
-    if closing:
+    if closing and not defer_validation_audit:
         from ai_stock_sentinel.daily_radar.closing_audit import advance_closing_job
         return advance_closing_job(db, job_id, clock_override)
     return job
@@ -790,9 +791,14 @@ def job_status(db, job_id, *, include_observation=False):
             lane['reasons'][work.reason] += 1
     closed = any(w.stage == 'market-session' and w.state == 'terminal' and w.market_status == 'closed' for w in members)
     scope = job.scope or {}
-    runnable = any((w.state in {'pending', 'waiting_provider'} and w.retry_at is not None
-        and aware(w.retry_at) <= now and aware(w.not_before) <= now)
-        or (w.state == 'running' and aware(w.lease_expires_at) <= now) for w in members)
+    def work_due(w):
+        if w.state == 'running':
+            return aware(w.lease_expires_at) <= now
+        return (w.state in {'pending', 'waiting_provider'} and w.retry_at is not None
+                and aware(w.retry_at) <= now and aware(w.not_before) <= now)
+
+    runnable = any(work_due(w) for w in members)
+    publication_due = any(w.required and w.lane == 'publication' and work_due(w) for w in members)
     successors = job_successors(db, job)
     retired = bool(successors)
     closing = scope.get('closing_audit')
@@ -811,7 +817,7 @@ def job_status(db, job_id, *, include_observation=False):
             for k in ('state', 'processed_candidates')} if 'window_result_audit' in scope else None,
         'closing_audit': ({'processed_candidates': scope['closing_audit']['processed_candidates']}
                           if 'closing_audit' in scope else None),
-        'runnable_now': runnable,
+        'runnable_now': runnable, 'publication_runnable': bool(not retired and publication_due),
         **({'observed_at': now.isoformat()} if include_observation else {}),
         'next_attempt_at': job.next_attempt_at.isoformat() if job.next_attempt_at else None,
         'publication': {'state': 'closed' if closed else (scope.get('audit') or {}).get('publication', {}).get('state', 'pending')},
@@ -933,7 +939,33 @@ def _register_archived_validation_day(db, now):
             reconcile_job(db, exists, now=now)
 
 
-def resume_jobs(db, *, owner, now=None, limit=20):
+def _publication_dates(db, query, now, limit):
+    """Classify all due jobs before limiting, with a single representative per date."""
+    due_work = or_(and_(RadarWorkItem.state.in_(('pending', 'waiting_provider')),
+                         RadarWorkItem.retry_at <= now),
+                   and_(RadarWorkItem.state == 'running', RadarWorkItem.lease_expires_at <= now))
+    actionable = select(RadarJobWork.work_id).join(RadarWorkItem).where(
+        RadarJobWork.job_id == RadarJob.id, RadarJobWork.active.is_(True),
+        RadarJobWork.required.is_(True), RadarWorkItem.lane == 'publication',
+        RadarWorkItem.not_before <= now, due_work).exists()
+    available = ~occupied_slot_query(RadarJob.id, 'normal', now).correlate(RadarJob).exists()
+    priority = case((actionable, 0), else_=1)
+    # The most recently served sibling represents service to the entire date.
+    dates = query.add_columns(priority.label('priority'),
+        func.max(RadarJob.last_advanced_at).over(partition_by=RadarJob.run_date).label('served'),
+        available.label('available'),
+        func.row_number().over(partition_by=RadarJob.run_date, order_by=(
+            available.desc(), priority, RadarJob.last_advanced_at.asc().nulls_first(), RadarJob.id)).label('representative')).subquery()
+    def bucket(priority, count):
+        return db.execute(select(dates.c.id, dates.c.lanes, dates.c.run_date).where(
+            dates.c.available, dates.c.priority == priority, dates.c.representative == 1).order_by(
+            dates.c.served.asc().nulls_first(), dates.c.run_date, dates.c.id).limit(count)).all()
+    urgent, background = bucket(0, limit), bucket(1, limit)
+    take = min(len(urgent), max(1, limit - 1) if background else limit)
+    return urgent[:take] + background[:limit - take], {row.id for row in urgent}
+
+
+def resume_jobs(db, *, owner, now=None, limit=20, publication_schedule=False):
     allowed = OWNER_LANES[owner]
     now = database_now(db, now)
     if owner == 'validation':
@@ -944,6 +976,9 @@ def resume_jobs(db, *, owner, now=None, limit=20):
                                        for i in range(len(LANES)))))
     query = query.with_only_columns(RadarJob.id, RadarJob.lanes, RadarJob.run_date)
     rows = []
+    priority_ids = set()
+    if publication_schedule and owner == 'radar':
+        rows, priority_ids = _publication_dates(db, query, now, limit)
     if owner == 'validation' and limit > 1:
         newest = db.execute(query.where(RadarJob.scope['dated_registration'].as_boolean().is_(True))
                             .order_by(RadarJob.run_date.desc(), RadarJob.next_attempt_at, RadarJob.id).limit(1)).first()
@@ -967,9 +1002,11 @@ def resume_jobs(db, *, owner, now=None, limit=20):
                 .limit(limit - len(rows))).all()
             rows.extend(representatives)
             query = query.where(RadarJob.id.not_in([row.id for row in representatives]))
-    rows.extend(db.execute(query.order_by(RadarJob.next_attempt_at, RadarJob.id).limit(limit-len(rows))).all())
+    if not publication_schedule or owner != 'radar':
+        rows.extend(db.execute(query.order_by(RadarJob.next_attempt_at, RadarJob.id).limit(limit-len(rows))).all())
     result = []
     for job_id, lanes, run_date in rows:
+        priority = job_id in priority_ids
         lock_date(db, run_date)
         if set(lanes).difference(allowed):
             job_id = _split_due_job(db, job_id, now=now)[owner]
@@ -980,5 +1017,8 @@ def resume_jobs(db, *, owner, now=None, limit=20):
             if not row.scope.get('scheduler_owner'):
                 row.scope = {**row.scope, 'scheduler_owner': owner}
             db.commit()
-        result.append({'job_id': job_id, 'run_date': str(run_date)})
+        ref = {'job_id': job_id, 'run_date': str(run_date)}
+        if publication_schedule and owner == 'radar':
+            ref['service_class'] = 'publication' if priority else 'maintenance'
+        result.append(ref)
     return result

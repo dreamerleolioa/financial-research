@@ -22,7 +22,7 @@ def readiness_error(exc):
         exc.close()
     elif isinstance(exc, ValueError) and str(exc) in (
         'evidence_response_too_large', 'radar_readiness_date_mismatch',
-        'invalid_validation_gap_comparison', 'incomplete_validation_gap_comparison',
+        'invalid_validation_gap_comparison', 'incomplete_validation_gap_comparison', 'gap_report_pending',
     ):
         error['code'] = str(exc)
     return error
@@ -100,8 +100,18 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         raise ValueError('radar_durable_execution_not_ready')
     if owner and capability.get('scoped_resume') is not True:
         raise ValueError('radar_scoped_resume_unavailable')
+    publication_batch = (owner == 'radar' and capability.get('publication_scheduling') is True
+                         and os.environ.get('RADAR_PUBLICATION_SCHEDULING', '').lower() != 'false')
+    paged = (owner == 'validation' and capability.get('gap_report_delivery_v1') is True
+             and os.environ.get('RADAR_GAP_REPORT_PAGES', '').lower() != 'false')
+    report_refs = []
+    report_progress = {}
+    date_service = {}
     if resume:
-        jobs = (call(write, '/jobs/resume?owner=' + owner, {}) if owner else call(read, '/jobs/due'))['jobs']
+        scope = '&publication_schedule=true' if publication_batch else ''
+        jobs = (call(write, '/jobs/resume?owner=' + owner + scope, {}) if owner else call(read, '/jobs/due'))['jobs']
+        if paged:
+            report_refs = call(write, '/gap-reports/resume', {})['reports']
     else:
         intent = {'run_date': run_date, 'market': 'TW'}
         if owner or require_lanes:
@@ -110,10 +120,20 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
             intent['lanes'] = list(require_lanes) if require_lanes else owners[owner]
         if recheck_publication:
             intent['recheck_publication'] = True
+        if paged and known is not None and require_lanes:
+            from radar_gap_driver import dated_baseline, dated_receipt
+            intent.update(dated_baseline(run_date, known))
         registered = call(write, '/jobs' + ('?owner=' + owner if owner else ''), intent)
         if registered.get('effective_run_date') != run_date or registered.get('requested_run_date') != run_date:
             raise ValueError('radar_job_date_mismatch')
         jobs = [{'job_id': registered['job_id'], 'run_date': run_date}]
+        if 'gap_baseline' in intent:
+            report_refs = [dated_receipt(registered, intent)]
+    for ref in report_refs:
+        report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
+    overall_deadline = deadline
+    if report_refs:
+        deadline -= min(240, max_seconds / 3)
     advanced, settled_windows, summaries, errors = 0, 0, {}, []
     validation_flow = {}
     in_flight = {}
@@ -134,11 +154,15 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                 for job in summaries.values() for lane in job.get('lanes', {}).values())
             interrupted = previous.get('interrupted_requests', []) + previous.get('in_flight', [])
     # Round-robin prevents an older provider outage from starving newer dates.
-    pending = list(jobs)
+    from radar_publication_driver import PublicationSchedule
+    schedule = PublicationSchedule(jobs) if resume and publication_batch else None
+    pending = schedule if schedule is not None else list(jobs)
     budget_exhausted = False
     def checkpoint(*, status='in_progress', deadline_passed=None, alerts=None):
         result = {'run_date': run_date, 'resume': resume, 'owner': owner, 'advanced_requests': advanced,
                   'settled_windows': settled_windows, 'validation_flow': validation_flow,
+                  'publication_service_seconds': dict(schedule.seconds) if schedule is not None else {},
+                  'gap_reports': report_progress, 'radar_service_by_date': date_service,
                   'job_refs': [{'job_id': job['job_id'], 'run_date': job['run_date']} for job in jobs],
                   'jobs': list(summaries.values()), 'errors': errors, 'in_flight': list(in_flight.values()),
                   'interrupted_requests': interrupted, 'internal_failure_seen': internal_failure_seen,
@@ -192,24 +216,71 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
             if deadline - clock() < work_request_seconds:
                 budget_exhausted = True
                 break
-            job = pending.pop(0)
+            job = schedule.take() if schedule is not None else pending.pop(0)
+            started = clock()
             submitted(job, 'normal')
             try:
                 path = f"/jobs/{job['job_id']}/advance"
-                status = call(write, path + ('?owner=' + owner if owner else ''), {}, request_limit=work_request_seconds)
+                path += '?owner=' + owner if owner else ''
+                if publication_batch:
+                    path += '&max_publication=8'
+                status = call(write, path, {}, request_limit=work_request_seconds)
                 if status.get('effective_run_date') != job['run_date'] or status.get('requested_run_date') != job['run_date']:
                     raise ValueError('radar_job_date_mismatch')
             except Exception as exc:
                 record(job, 'normal', None, exc)
+                if schedule is not None:
+                    schedule.finish(job, clock() - started, again=False)
                 continue
+            if publication_batch:
+                service = date_service.setdefault(job['run_date'], {'requests': 0, 'items': 0, 'seconds': 0})
+                service['requests'] += 1
+                service['items'] += status.get('advanced_count', 0)
+                service['seconds'] += clock() - started
             record(job, 'normal', status, None)
-            if (status.get('advanced_count') or (status.get('handoff_advanced') and status.get('handoff_pending'))
-                    or (status.get('runnable_now') and not status.get('advance_slot_busy'))):
+            again = (status.get('advanced_count') or (status.get('handoff_advanced') and status.get('handoff_pending'))
+                     or (status.get('runnable_now') and not status.get('advance_slot_busy')))
+            if schedule is not None:
+                category = 'publication' if status.get('publication_runnable') else 'maintenance'
+                schedule.finish(job, clock() - started, again=status.get('runnable_now') and again, service_class=category)
+            elif again:
                 pending.append(job)
     checkpoint()
     failed = bool(errors) or internal_failure_seen
     deadline_passed = not failed
     validation_alerts = {}
+    completed_reports = {}
+    if report_refs:
+        from radar_gap_driver import run_reports
+
+        def save_report(ref, alerts):
+            report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
+            if ref.get('last_change'):
+                report_progress[ref['id']]['last_change'] = ref['last_change']
+            if alerts is not None:
+                report_progress[ref['id']]['alerts'] = alerts
+            checkpoint()
+
+        def report_error(ref, exc):
+            details = readiness_error(exc)
+            saved = report_progress[ref['id']]
+            saved['error'] = details
+            if ref.get('delivery_snapshot') and set(require_lanes or ('signal_close','next_open')) == {'signal_close','next_open'}:
+                saved['delivery_snapshot'] = True
+            errors.append(details | {'report_id': ref['id'], 'run_date': ref['run_date']})
+            checkpoint()
+
+        try:
+            completed_reports = run_reports(refs=report_refs, call=call, write=write,
+                until=overall_deadline, clock=clock, out=out, token=token, compare=comparison_alert, save=save_report,
+                lanes=require_lanes or ('signal_close','next_open'), on_error=report_error)
+        except Exception as exc:
+            errors.append(readiness_error(exc))
+            failed = True
+        failed |= bool(errors)
+        failed |= any(alert['new'] != 0 for saved in report_progress.values()
+                      for alert in saved.get('alerts', {}).values())
+        deadline_passed = not failed
     if require_lanes:
         if resume:
             raise ValueError('deadline_check_requires_exact_date')
@@ -225,7 +296,13 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
             # Final verification has its own budget, even after failed work.
             compact = (known is not None and capability.get('validation_gap_comparison') is True
                        and set(require_lanes) <= {'signal_close', 'next_open'})
-            if compact:
+            if report_refs:
+                report = completed_reports.get(report_refs[0]['id'])
+                if report is None:
+                    raise ValueError('gap_report_pending')
+                compact = True
+                baseline_applicable = report_refs[0]['baseline_applicable']
+            elif compact:
                 baseline_applicable = known['as_of_date'] <= run_date
                 as_of = min(known['as_of_date'], run_date)
                 hashes = sorted(digest(key) for key in known['keys']) if baseline_applicable else []
@@ -272,6 +349,7 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--run-date')
     group.add_argument('--resume', action='store_true')
+    group.add_argument('--ack-uploaded', action='store_true')
     parser.add_argument('--output-dir', required=True)
     parser.add_argument('--max-work', type=int, default=100)
     parser.add_argument('--max-seconds', type=int, default=900)
@@ -281,6 +359,10 @@ def main():
     parser.add_argument('--known-validation-gaps', type=Path)
     args = parser.parse_args()
     try:
+        if args.ack_uploaded:
+            from radar_gap_driver import acknowledge_uploaded
+            acknowledge_uploaded(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'], args.output_dir)
+            return 0
         result = run(endpoint=os.environ['ZEABUR_BACKEND_URL'], token=os.environ['DAILY_RADAR_INTERNAL_TOKEN'],
             output_dir=args.output_dir, run_date=args.run_date, resume=args.resume, max_work=args.max_work,
             max_seconds=args.max_seconds, owner=args.owner, require_lanes=tuple(x for x in args.require_lanes.split(',') if x),

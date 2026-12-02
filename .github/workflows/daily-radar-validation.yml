@@ -90,6 +90,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Register intent or resume stored dates
         env:
+          RADAR_GAP_REPORT_PAGES: ${{ vars.RADAR_GAP_REPORT_PAGES }}
           ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
@@ -105,9 +106,16 @@ jobs:
           fi
           python .github/scripts/run_daily_radar_jobs.py "${args[@]}"
       - name: Upload validation evidence
+        id: upload_validation
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: radar-durable-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/radar-validation/
           if-no-files-found: warn
+      - name: Acknowledge uploaded gap reports
+        if: ${{ always() && steps.upload_validation.outcome == 'success' && steps.upload_validation.outputs.artifact-id != '' }}
+        env:
+          ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
+          DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
+        run: python .github/scripts/run_daily_radar_jobs.py --ack-uploaded --output-dir "$RUNNER_TEMP/radar-validation"

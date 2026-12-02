@@ -32,6 +32,8 @@ public.radar_jobs
 public.radar_work_items
 public.radar_job_work
 public.radar_work_attempts
+public.radar_gap_reports
+public.radar_gap_report_pages
 public.taiwan_daily_bars
 public.taiwan_institutional_flows
 public.taiwan_institutional_report_snapshots
