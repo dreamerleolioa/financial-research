@@ -27,7 +27,7 @@ def prepared_generation(prepared):
         'prepare': (prepared.step_statuses or {}).get('prepare-universe')}) if prepared else None
 
 
-def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False, owner=None):
+def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False, owner=None, defer_validation_audit=False):
     if not isinstance(run_date, date) or not lanes or set(lanes) - set(LANES):
         raise ValueError('radar_job_scope_invalid')
     now, lanes = database_now(db, now), sorted(set(lanes))
@@ -75,7 +75,8 @@ def create_job(db, *, run_date, lanes=LANES, now=None, recheck_publication=False
         job.scope = scope
         db.flush()
     recheck_publication = recheck_publication and 'publication' in lanes
-    reconcile_job(db, job.id, now=now, audit=recheck_publication, recheck_publication=recheck_publication)
+    reconcile_job(db, job.id, now=now, audit=recheck_publication, recheck_publication=recheck_publication,
+                  defer_validation_audit=defer_validation_audit)
     return job
 
 
@@ -759,7 +760,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     job.next_attempt_at = min(due) if due else now + timedelta(hours=1)
     job.last_advanced_at = now
     db.commit()
-    if closing:
+    if closing and not defer_validation_audit:
         from ai_stock_sentinel.daily_radar.closing_audit import advance_closing_job
         return advance_closing_job(db, job_id, clock_override)
     return job

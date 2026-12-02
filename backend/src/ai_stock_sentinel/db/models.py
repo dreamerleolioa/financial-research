@@ -1299,6 +1299,31 @@ class RadarRunInput(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class RadarGapReport(Base):
+    __tablename__ = 'radar_gap_reports'
+    __table_args__ = (Index('idx_radar_gap_report_pending', 'state', 'updated_at'),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_date: Mapped[date] = mapped_column(Date, nullable=False)
+    baseline: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    applicable: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    calendar_revision: Mapped[str | None] = mapped_column(String(64))
+    last_change: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    step: Mapped[int] = mapped_column(Integer, nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RadarGapReportPage(Base):
+    __tablename__ = 'radar_gap_report_pages'
+    report_id: Mapped[str] = mapped_column(ForeignKey('radar_gap_reports.id', ondelete='CASCADE'), primary_key=True)
+    signal_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    page_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    candidate_ids: Mapped[list] = mapped_column(JSONB, nullable=False)
+    revision: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    summary: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
 class RadarJob(Base):
     __tablename__ = "radar_jobs"
     __table_args__ = (UniqueConstraint("job_key", name="uq_radar_job_key"),

@@ -21,7 +21,7 @@ def capabilities(db):
     migrated = {'radar_jobs', 'radar_work_items', 'radar_job_work', 'radar_work_attempts',
                 'radar_source_snapshots', 'radar_input_manifests', 'radar_run_inputs'} <= tables
     return {'version': 'radar-durable-v1', 'enabled': durable_enabled() and snapshots_enabled() and migrated,
-            'scoped_resume': True,
+            'scoped_resume': True, 'gap_report_delivery_v1': {'radar_gap_reports', 'radar_gap_report_pages'} <= tables,
             'publication_scheduling': True, 'parallel_window_advance': True, 'validation_window_batch': True, 'validation_gap_comparison': True,
             'durable_execution': durable_enabled(), 'source_snapshots': snapshots_enabled(), 'migrated': migrated}
 
@@ -39,16 +39,33 @@ def read_capabilities(db: Session = Depends(get_db)):
 @router.post('/jobs', status_code=202)
 def register_job(request: JobRequest, db: Session = Depends(get_db), owner: Literal['radar', 'validation'] | None = None):
     require_enabled(db)
+    if request.gap_baseline is not None:
+        from .gap_reports import report_transaction
+        return report_transaction(db, lambda: _register_job(request, db, owner), repeatable=False)
+    return _register_job(request, db, owner)
+
+
+def _register_job(request, db, owner):
+    header = None
+    if request.gap_baseline is not None:
+        if owner != 'validation' or set(request.lanes) - {'signal_close', 'next_open'}:
+            raise HTTPException(422, detail='invalid_validation_gap_scope')
+        from .gap_reports import register_intent, receipt
+        header = register_intent(db, request.run_date, request.gap_baseline, request.baseline_applicable)
     try:
         job = create_job(db, run_date=request.run_date, lanes=request.lanes,
-                         recheck_publication=request.recheck_publication, owner=owner)
+                         recheck_publication=request.recheck_publication, owner=owner,
+                         defer_validation_audit=header is not None)
     except ValueError as exc:
         if str(exc) != 'radar_job_owner_mismatch':
             raise
         raise HTTPException(status_code=409, detail={'code': str(exc)}) from exc
     if job.state == 'split':
         raise HTTPException(status_code=409, detail={'code': 'radar_job_split', 'successors': job.scope['successors']})
-    return job_status(db, job.id) | {'accepted': True}
+    result = job_status(db, job.id) | {'accepted': True}
+    if header is not None:
+        result['gap_report'] = receipt(header)
+    return result
 
 
 @router.get('/jobs/due')
