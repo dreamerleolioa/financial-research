@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar import jobs, work_executor
+from ai_stock_sentinel.daily_radar.work_queue import ensure_work
 from ai_stock_sentinel.db.models import Base, RadarJob, RadarWorkAttempt, RadarWorkItem
 from test_radar_job_postgres import pg_engine
 from test_radar_bounded_planning import DAY, NOW, active, finish_plan, seed
@@ -57,6 +58,52 @@ def test_batch_commits_each_window_and_leaves_provider_failure_retryable(db):
     assert db.get(RadarWorkItem, seen[1]).state == 'waiting_provider'
     assert all(db.get(RadarWorkItem, key).state == 'ready' for key in (seen[0], *seen[2:]))
     assert db.query(RadarWorkAttempt).count() == 4
+
+
+@pytest.mark.parametrize(('stage', 'state', 'seconds', 'expected_count'), [
+    ('provider-gate', 'waiting_provider', 60, 1),
+    ('provider-gate', 'running', 60, 1),
+    ('provider-gate', 'waiting_provider', 0, 4),
+    ('provider-gate', 'running', 0, 4),
+    ('source-capture', 'waiting_provider', 60, 4),
+])
+def test_window_batch_stops_when_provider_gate_is_in_cooldown(db, stage, state, seconds, expected_count):
+    seed(db, 1)
+    job = jobs.create_job(db, run_date=DAY, lanes=['signal_close'], now=NOW, owner='validation')
+    finish_plan(db, job)
+    windows = active(db, job)
+    windows[0].state = 'ready'
+    pending = [w.id for w in windows if w.state == 'pending']
+    assert len(pending) == 4
+    deadline = NOW + timedelta(seconds=seconds)
+    dependency = ensure_work(db, identity={'kind': stage}, stage=stage, lane='source', run_date=None,
+                             scope={}, input_revision='a' * 64, retry_at=deadline)
+    dependency.state = state
+    if state == 'running':
+        dependency.lease_token = 'test-lease'
+        dependency.lease_expires_at = deadline
+    key = dependency.work_key
+    ensure_work(db, identity={'kind': 'unrelated_gate'}, stage='provider-gate', lane='source', run_date=None,
+                scope={}, input_revision='b' * 64, state='waiting_provider', retry_at=NOW + timedelta(hours=1))
+    db.commit()
+    seen = []
+    store = SimpleNamespace(dependencies={}, seen={}, captured_count=0)
+
+    def collect(claim):
+        seen.append(claim.work_id)
+        if len(seen) == 1:
+            store.dependencies[key] = deadline.isoformat()
+            return SimpleNamespace(apply=lambda db: {'state': 'waiting_provider'})
+        store.dependencies.clear()
+        return SimpleNamespace(apply=lambda db: {'state': 'ready'})
+
+    result = work_executor.advance_job(db, job.id, now=NOW, window_only=True, owner='validation',
+                                       max_windows=4, handlers=SimpleNamespace(collect=collect, store=store))
+    assert result['advanced_count'] == len(seen) == expected_count
+    first = db.get(RadarWorkItem, seen[0])
+    assert first.state == 'waiting_provider' and first.result['source_dependencies'] == {key: deadline.isoformat()}
+    assert [db.get(RadarWorkItem, wid).state for wid in pending if wid != first.id] == [
+        'pending' if expected_count == 1 else 'ready'] * 3
 
 
 def test_resume_reserves_capacity_for_newest_oldest_and_intermediate_dates(tmp_path):

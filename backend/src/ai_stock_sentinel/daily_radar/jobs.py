@@ -697,13 +697,14 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     required_done = bool(plan_complete and all(w.state in {'ready', 'terminal'} for w, required in members if required))
     audit_completed_score = not recheck_publication and any(
         w.stage == 'scoring' and w.state == 'ready' for w, _ in members)
+    publication_to_recheck = None
     closing = audit and required_done and not radar
     if closing:
         scope.setdefault('closing_audit', {'processed_candidates': 0, 'reuse': bool(scope.get('intent_complete'))})
         scope.update(intent_complete=False, audit_ready=None)
     elif audit and required_done:
         from ai_stock_sentinel.daily_radar.readiness import read_readiness
-        report = read_readiness(db, run_date=job.run_date,
+        report = read_readiness(db, run_date=job.run_date, include_optional_avwap=recheck_publication,
             audit_completed_score=audit_completed_score, settle_later_results=True, **(
             {'scope': 'publication'} if not set(job.lanes) & {'signal_close', 'next_open'} else {}))
         scope['audit'] = {'observed_at': now.isoformat(), 'data_ready': report['data_ready'],
@@ -719,11 +720,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
             scope.pop('window_plan', None)
             invalidate_prerequisites(db, members, steps=report['scoring']['steps'],
                 blockers=report['scoring']['blockers'], now=now)
-            for work, _ in members:
-                if work.stage == 'scoring' and work.state == 'ready':
-                    manifest = report['publication'].get('input_manifest') or {}
-                    if not report['publication']['output_complete'] or not manifest.get('matches_current_inputs'):
-                        work.state, work.retry_at = 'pending', now
+            publication_to_recheck = publication
     elif not required_done:
         scope.pop('closing_audit', None)
         scope['audit_ready'] = False
@@ -734,12 +731,23 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
             and w.state in {'ready', 'pending', 'waiting_dependency', 'waiting_provider', 'needs_review', 'failed_internal'}
             for w, _ in members):
         from ai_stock_sentinel.daily_radar.readiness import scoring_prerequisite_inputs
-        _, steps, blockers, _, _ = scoring_prerequisite_inputs(db, run_date=job.run_date)
-        if audit_completed_score and any(b.get('step') == 'refresh-full-margin' for b in blockers):
+        if recheck_publication and any(w.stage == 'scoring' and w.state == 'ready' for w, _ in members):
             from ai_stock_sentinel.daily_radar.readiness import read_readiness
-            report = read_readiness(db, run_date=job.run_date, scope='publication', audit_completed_score=True)
+            report = read_readiness(db, run_date=job.run_date, scope='publication', include_optional_avwap=True)
             steps, blockers = report['scoring']['steps'], report['scoring']['blockers']
+            publication_to_recheck = report['publication']
+        else:
+            _, steps, blockers, _, _ = scoring_prerequisite_inputs(db, run_date=job.run_date)
+            if audit_completed_score and any(b.get('step') == 'refresh-full-margin' for b in blockers):
+                from ai_stock_sentinel.daily_radar.readiness import read_readiness
+                report = read_readiness(db, run_date=job.run_date, scope='publication', audit_completed_score=True)
+                steps, blockers = report['scoring']['steps'], report['scoring']['blockers']
         invalidate_prerequisites(db, members, steps=steps, blockers=blockers, now=now)
+    if publication_to_recheck is not None and (not publication_to_recheck['output_complete']
+            or not (publication_to_recheck.get('input_manifest') or {}).get('matches_current_inputs')):
+        for work, _ in members:
+            if work.stage == 'scoring' and work.state == 'ready':
+                work.state, work.retry_at = 'pending', now
     sync_dependencies(db, members)
     job.scope = scope
     counts = Counter(w.state for w, _ in members)

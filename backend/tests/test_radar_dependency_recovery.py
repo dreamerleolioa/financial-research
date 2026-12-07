@@ -1,11 +1,11 @@
 from datetime import date, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ai_stock_sentinel.db.models import DailyRadarPreparedRun, RadarWorkItem, TaiwanInstitutionalReportSnapshot
 from ai_stock_sentinel.daily_radar.repository import upsert_shared_background_context
-from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job
+from ai_stock_sentinel.daily_radar.jobs import create_job, job_status, reconcile_job, resume_jobs
 from test_radar_jobs import db, NOW
 from test_radar_job_postgres import pg_engine
 
@@ -394,7 +394,8 @@ def test_automatic_audit_preserves_an_unchanged_frozen_margin_proof(db, monkeypa
     from ai_stock_sentinel.daily_radar.readiness import read_readiness
     from ai_stock_sentinel.daily_radar.run_router import execute_prepared_scoring
     from ai_stock_sentinel.daily_radar.schemas import DailyRadarRefreshStepRequest
-    from ai_stock_sentinel.db.models import DailyRadarRun, StockRawData
+    from ai_stock_sentinel.daily_radar.signal_quote import capture_quote
+    from ai_stock_sentinel.db.models import DailyRadarRun, Phase1AvwapSnapshot, StockRawData
     from test_daily_radar_api import _completed_segmented_step_statuses, _market_context, _technical_payload
     from test_daily_radar_validation_read import add_run, add_candidate
 
@@ -439,6 +440,15 @@ def test_automatic_audit_preserves_an_unchanged_frozen_margin_proof(db, monkeypa
     assert rejected.value.status_code == 409
     assert rejected.value.detail['missing_symbols_by_step'] == {'refresh-full-margin':[symbol]}
 
+    # A legacy publication can gain both a signal quote and optional AVWAP after scoring.
+    raw.technical = raw.technical | {'signal_quote': capture_quote(symbol=symbol, trade_date=day,
+        ohlcv=raw.technical['ohlcv'], provider='twse', basis='raw', captured_at=NOW.isoformat())}
+    db.add(Phase1AvwapSnapshot(symbol=symbol, data_date=day, payload={}))
+    db.commit()
+    audit = read_readiness(db, run_date=day, scope='publication', audit_completed_score=True)
+    assert audit['scoring']['ready'] is True
+    assert audit['publication']['input_manifest']['matches_current_inputs'] is True
+
     if not other_work_pending:
         create_job(db, run_date=day, lanes=['publication'], now=NOW, recheck_publication=True)
         assert work_states()['full-margin'] == 'pending'
@@ -450,3 +460,135 @@ def test_automatic_audit_preserves_an_unchanged_frozen_margin_proof(db, monkeypa
     reconcile_job(db, job.id, now=NOW, audit=True)
     assert work_states()['full-margin'] == 'pending'
     assert work_states()['scoring'] == 'waiting_dependency'
+
+
+@pytest.fixture
+def publication_with_late_avwap(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar.run_router import execute_prepared_scoring
+    from ai_stock_sentinel.daily_radar.schemas import DailyRadarRefreshStepRequest
+    from ai_stock_sentinel.db.models import Phase1AvwapSnapshot, TaiwanDailyBar
+    from test_daily_radar_api import (_completed_segmented_step_statuses, _market_context, _persist_raw_data,
+        _persist_required_institutional_archive, _seed_current_margin, _technical_payload)
+
+    monkeypatch.setenv('DAILY_RADAR_DURABLE_EXECUTION_ENABLED', 'true')
+    monkeypatch.setenv('DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED', 'true')
+    day, symbol = NOW.date() - timedelta(days=1), '2330.TW'
+    technical = _technical_payload(symbol, day)
+    technical['ohlcv']['avg_volume_20'] = 4_000_000
+    raw = _persist_raw_data(db, symbol=symbol, record_date=day, technical=technical)
+    raw.institutional = {'institutional_flow': {'three_party_net_shares': 1_000_000,
+        'consecutive_positive_days': 3, 'flow_state': 'buying', 'net_flow_to_avg_volume': 0.5},
+        'data_dates': {'institutional_flow': str(day)}}
+    quote = raw.technical['ohlcv']
+    db.add(TaiwanDailyBar(symbol=symbol, market='TW', trade_date=day, name=symbol,
+        **{k: quote[k] for k in ('open', 'high', 'low', 'close', 'volume')}, amount=424_000_000,
+        dataset='taiwan_market_daily_ohlcv', adjustment_mode='unadjusted', source_provider='twse', source_dataset='fixture'))
+    market_context = _market_context()
+    market_context.update(record_date=str(day), data_dates={'market_index': str(day)})
+    market_context['market']['data_date'] = str(day)
+    db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=[symbol], symbol_count=1,
+        universe=[], market_context=market_context, step_statuses=_completed_segmented_step_statuses(day)))
+    _seed_current_margin(db, day, {'latest_margin_balance': 400, 'margin_balance_delta_pct': 1})
+    upsert_shared_background_context(db, symbol=symbol, context_type='lending', applicable_consumers=['daily_radar'],
+        source={'provider': 'fixture'}, as_of_date=day, freshness='fresh', payload={'lending_balance': 20})
+    _persist_required_institutional_archive(db, run_date=day, include_market_bars=False)
+    run = execute_prepared_scoring(db, payload=DailyRadarRefreshStepRequest(run_date=day))
+    assert run.status == 'completed', run.errors
+    db.add(Phase1AvwapSnapshot(symbol=symbol, data_date=day, payload={}))
+    db.commit()
+    return run, raw
+
+
+def test_late_avwap_preserves_publication_until_explicit_recheck(db, publication_with_late_avwap):
+    from ai_stock_sentinel.daily_radar.readiness import read_readiness
+    from ai_stock_sentinel.daily_radar.run_router import execute_prepared_scoring
+    from ai_stock_sentinel.daily_radar.schemas import DailyRadarRefreshStepRequest
+    from ai_stock_sentinel.db.models import DailyRadarRun
+
+    published, _ = publication_with_late_avwap
+    day = published.run_date
+    for options in ({}, {'audit_completed_score': True}):
+        report = read_readiness(db, run_date=day, scope='publication', **options)
+        assert report['publication']['input_manifest']['state'] == 'recorded'
+        assert report['publication']['input_manifest']['matches_current_inputs'] is True
+        assert report['scoring']['ready'] is True
+
+    job = create_job(db, run_date=day, lanes=['publication', 'auxiliary'], owner='radar', now=NOW)
+    db.execute(update(RadarWorkItem).where(RadarWorkItem.lane == 'publication').values(state='ready'))
+    db.commit()
+    scoring = db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'scoring'))
+    reconcile_job(db, job.id, now=NOW, audit=True)
+    assert scoring.state == 'ready'
+    assert job_status(db, job.id)['publication_runnable'] is False
+    assert resume_jobs(db, owner='radar', now=NOW, publication_schedule=True) == [
+        {'job_id': job.id, 'run_date': str(day), 'service_class': 'maintenance'}]
+    assert db.scalars(select(DailyRadarRun.id)).all() == [published.run_id]
+
+    strict = read_readiness(db, run_date=day, scope='publication', include_optional_avwap=True)
+    assert strict['publication']['input_manifest']['matches_current_inputs'] is False
+    create_job(db, run_date=day, lanes=['publication'], owner='radar', now=NOW, recheck_publication=True)
+    assert scoring.state == 'pending'
+    revised = execute_prepared_scoring(db, payload=DailyRadarRefreshStepRequest(run_date=day))
+    assert revised.status == 'completed' and revised.run_id != published.run_id
+    strict = read_readiness(db, run_date=day, scope='publication', include_optional_avwap=True)
+    assert strict['publication']['input_manifest']['matches_current_inputs'] is True
+
+
+def test_explicit_avwap_recheck_does_not_wait_for_unfinished_validation(db, publication_with_late_avwap):
+    published, _ = publication_with_late_avwap
+    lanes = ['publication', 'next_open']
+    job = create_job(db, run_date=published.run_date, lanes=lanes, now=NOW)
+    db.execute(update(RadarWorkItem).where(RadarWorkItem.lane == 'publication').values(state='ready'))
+    db.commit()
+    assert db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'calendar')).state != 'ready'
+
+    create_job(db, run_date=job.run_date, lanes=lanes, now=NOW, recheck_publication=True)
+    assert db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'scoring')).state == 'pending'
+
+
+@pytest.mark.parametrize('changed_input', ['technical', 'background'])
+def test_late_avwap_does_not_hide_changed_required_inputs(db, publication_with_late_avwap, changed_input):
+    from ai_stock_sentinel.daily_radar.readiness import read_readiness
+    from ai_stock_sentinel.db.models import SharedBackgroundContext
+
+    published, raw = publication_with_late_avwap
+    if changed_input == 'technical':
+        raw.technical = raw.technical | {'indicators': raw.technical['indicators'] | {'rsi14': 42}}
+    else:
+        lending = db.scalar(select(SharedBackgroundContext).where(SharedBackgroundContext.context_type == 'lending'))
+        lending.payload = {'lending_balance': 21}
+    db.commit()
+    for audit in (False, True):
+        report = read_readiness(db, run_date=published.run_date, scope='publication', audit_completed_score=audit)
+        assert report['scoring']['ready'] is True
+        assert report['publication']['input_manifest']['matches_current_inputs'] is False
+
+
+@pytest.mark.parametrize('invalid_field', [
+    'missing_manifest', 'missing_contexts', 'invalid_contexts', 'missing_symbol', 'symbol', 'data_date', 'freshness'])
+def test_late_avwap_requires_valid_recorded_contexts(db, publication_with_late_avwap, invalid_field):
+    from ai_stock_sentinel.daily_radar.readiness import read_readiness
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from ai_stock_sentinel.db.models import RadarInputManifest, RadarRunInput
+
+    published, raw = publication_with_late_avwap
+    link = db.get(RadarRunInput, published.run_id)
+    manifest = db.get(RadarInputManifest, link.manifest_id)
+    if invalid_field == 'missing_manifest':
+        db.delete(manifest)
+    else:
+        inputs = dict(manifest.payload['inputs'])
+        if invalid_field == 'missing_contexts':
+            del inputs['phase1_contexts']
+        elif invalid_field == 'invalid_contexts':
+            inputs['phase1_contexts'] = []
+        elif invalid_field == 'missing_symbol':
+            inputs['phase1_contexts'] = {}
+        else:
+            context = inputs['phase1_contexts'][raw.symbol]
+            inputs['phase1_contexts'] = {raw.symbol: context | {invalid_field: 'invalid'}}
+        manifest.payload = manifest.payload | {'inputs': inputs}
+        manifest.fingerprint = fingerprint(manifest.payload)
+    db.commit()
+    report = read_readiness(db, run_date=published.run_date, scope='publication')
+    assert report['publication']['input_manifest']['matches_current_inputs'] is False
