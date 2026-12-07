@@ -1,6 +1,7 @@
 from datetime import timedelta
 
-from sqlalchemy import update
+import pytest
+from sqlalchemy import select, update
 
 from ai_stock_sentinel.daily_radar import jobs
 from ai_stock_sentinel.db.models import RadarJob, RadarWorkItem
@@ -80,6 +81,72 @@ def test_dated_batch_commits_each_independent_symbol_and_stops_on_provider_wait(
     remaining = advance_job(db, job.id, now=NOW, owner='radar', max_publication=8, handlers=SimpleNamespace(collect=collect))
     assert remaining['advanced_count'] == 8
     assert len(set(observed)) == 14
+
+
+@pytest.mark.parametrize('stage', ['avwap', 'managed-raw'])
+def test_auxiliary_batch_commits_eight_then_stops_at_first_provider_wait(db, monkeypatch, stage):
+    from types import SimpleNamespace
+    from ai_stock_sentinel.db.models import DailyRadarPreparedRun, RadarWorkAttempt
+    from ai_stock_sentinel.daily_radar.work_executor import advance_job
+    from ai_stock_sentinel.daily_radar.work_handlers import Collected
+    from test_daily_radar_managed_raw_data import _analysis
+
+    day = NOW.date() - timedelta(days=1)
+    symbols = [f'{i}.TW' for i in range(1200, 1213)]
+    db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=symbols, universe=[],
+                                symbol_count=len(symbols)))
+    db.add_all([_analysis(symbol, record_date=day) for symbol in symbols])
+    db.commit()
+    job = jobs.create_job(db, run_date=day, lanes=['auxiliary'], owner='radar', now=NOW)
+    db.execute(update(RadarWorkItem).where(RadarWorkItem.stage != stage).values(state='ready'))
+    db.commit()
+    generation = job.scope['generation']
+    observed = []
+
+    def collect(claim):
+        observed.append((claim.stage, claim.scope['generation'], claim.lane, claim.scope['symbol']))
+        state = 'waiting_provider' if len(observed) == 11 else 'ready'
+        return Collected(lambda db: {'state': state})
+
+    handlers = SimpleNamespace(collect=collect)
+    first = advance_job(db, job.id, now=NOW, owner='radar', max_publication=8, handlers=handlers)
+    assert first['advanced_count'] == 8
+    assert first['publication_runnable'] is False
+    second = advance_job(db, job.id, now=NOW, owner='radar', max_publication=8, handlers=handlers)
+    assert second['advanced_count'] == 3
+    assert observed == [(stage, generation, 'auxiliary', symbol) for symbol in symbols[:11]]
+    attempts = db.scalars(select(RadarWorkAttempt.state).order_by(RadarWorkAttempt.id)).all()
+    assert attempts == ['ready'] * 10 + ['waiting_provider']
+    states = select(RadarWorkItem.state).where(RadarWorkItem.stage == stage).order_by(RadarWorkItem.id)
+    assert db.scalars(states).all() == ['ready'] * 10 + ['waiting_provider', 'pending', 'pending']
+
+    # The next symbol consumes the full 45-second admission budget.
+    monkeypatch.setattr('ai_stock_sentinel.daily_radar.work_executor.monotonic',
+                        lambda: 45 if len(observed) >= 12 else 0)
+    last = advance_job(db, job.id, now=NOW, owner='radar', max_publication=8, handlers=handlers)
+    assert last['advanced_count'] == 1
+    assert db.scalars(states).all() == ['ready'] * 10 + ['waiting_provider', 'ready', 'pending']
+
+
+def test_claim_batch_filters_stage_generation_and_lane_with_publication_pair_default(db):
+    from ai_stock_sentinel.daily_radar.work_queue import claim_work
+
+    day = NOW.date() - timedelta(days=1)
+    job = jobs.create_job(db, run_date=day, lanes=['publication', 'auxiliary'], owner='radar', now=NOW)
+    for symbol, (stage, generation, lane) in enumerate([
+        ('managed-raw', 'current', 'auxiliary'), ('avwap', 'older', 'auxiliary'),
+        ('avwap', 'current', 'publication'), ('avwap', 'current', 'auxiliary'),
+    ]):
+        jobs.unit(db, job, stage, scope={'symbol': str(symbol)}, generation=generation,
+                  lane=lane, required=lane == 'publication', now=NOW)
+    db.commit()
+    claim = claim_work(db, job_id=job.id, owner='radar', now=NOW,
+                       publication_batch=('avwap', 'current', 'auxiliary'))
+    assert (claim.stage, claim.scope['generation'], claim.lane) == ('avwap', 'current', 'auxiliary')
+    db.rollback()  # Leave the matching auxiliary item available to the legacy two-field selector.
+    claim = claim_work(db, job_id=job.id, owner='radar', now=NOW, publication_batch=('avwap', 'current'))
+    assert (claim.stage, claim.scope['generation'], claim.lane) == ('avwap', 'current', 'publication')
+    assert claim_work(db, job_id=job.id, owner='radar', now=NOW, publication_batch=('avwap', 'current')) is None
 
 
 def test_resume_consumes_remaining_date_work_on_the_normal_driver_entry(tmp_path):

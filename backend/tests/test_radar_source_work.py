@@ -7,16 +7,196 @@ import pytest
 from sqlalchemy import select, func, update
 from sqlalchemy.orm import Session
 
+from test_radar_jobs import db as sqlite_db
 from test_radar_job_postgres import pg_engine
 from test_radar_work_postgres import setup_queue
 from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
 from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
-from ai_stock_sentinel.daily_radar.work_queue import LostLease, database_now
+from ai_stock_sentinel.daily_radar.work_queue import LostLease, aware, database_now
 from ai_stock_sentinel.db.models import RadarSourceSnapshot, RadarWorkItem
 
 
 def enable(monkeypatch):
     monkeypatch.setenv('DAILY_RADAR_DURABLE_EXECUTION_ENABLED', 'true')
+
+
+@pytest.fixture(params=['postgresql', 'sqlite'])
+def source_engine(request):
+    if request.param == 'sqlite':
+        return request.getfixturevalue('sqlite_db').get_bind()
+    engine = request.getfixturevalue('pg_engine')
+    setup_queue(engine)
+    return engine
+
+
+def test_different_requests_on_same_provider_run_concurrently_without_gate_contention(source_engine, monkeypatch):
+    enable(monkeypatch)
+    entered, release = Event(), Event()
+    common = dict(provider='twse', url='https://www.twse.com.tw/report')
+
+    def fetch_first():
+        assert source_engine.pool.checkedout() == 0
+        entered.set()
+        assert release.wait(timeout=10)
+        return {'price': 100}
+
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(SourceSnapshotStore(source_engine).capture, **common,
+                            params={'symbol': '2330.TW'}, fetch=fetch_first)
+        try:
+            assert entered.wait(timeout=10)
+            second = SourceSnapshotStore(source_engine).capture(**common, params={'symbol': '6505.TW'},
+                                                               fetch=lambda: {'price': 50})
+            assert second[0] == {'price': 50}
+            with pytest.raises(SourceDependencyBusy) as busy:
+                SourceSnapshotStore(source_engine).capture(**common, params={'symbol': '2330.TW'},
+                                                          fetch=lambda: pytest.fail('duplicate fetch'))
+            with Session(source_engine) as db:
+                source = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'source-capture',
+                                                               RadarWorkItem.state == 'running')).one()
+                assert busy.value.keys == [source.work_key]
+        finally:
+            release.set()
+        assert first.result(timeout=10)[0] == {'price': 100}
+
+    with Session(source_engine) as db:
+        snapshots = db.scalars(select(RadarSourceSnapshot)).all()
+        assert len(snapshots) == 2
+        assert {s.request['params']['symbol']: s.payload for s in snapshots} == {
+            '2330.TW': {'price': 100}, '6505.TW': {'price': 50}}
+        gate = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'provider-gate')).one()
+        assert gate.state == 'ready' and gate.attempt_count == 0
+
+
+def test_source_capture_backoff_resets_after_success_despite_high_attempt_count(source_engine, monkeypatch):
+    enable(monkeypatch)
+    from ai_stock_sentinel.daily_radar import source_work, work_queue
+    with Session(source_engine) as db:
+        now = database_now(db)
+    monkeypatch.setattr(source_work, 'database_now', lambda db: now)
+    monkeypatch.setattr(work_queue, 'database_now', lambda db, override=None: override or now)
+    store = SourceSnapshotStore(source_engine, clock=lambda: now)
+    common = dict(provider='twse', url='https://www.twse.com.tw/report', params={})
+    source_query = select(RadarWorkItem).where(RadarWorkItem.stage == 'source-capture')
+
+    def succeed():
+        nonlocal now
+        store.capture(**common, fetch=lambda: {'price': 100})
+        now += store.ttl
+
+    def fail():
+        raise TimeoutError('one request')
+
+    def check_failure(count, seconds):
+        nonlocal now
+        with pytest.raises(TimeoutError):
+            store.capture(**common, fetch=fail)
+        with Session(source_engine) as db:
+            source = db.scalars(source_query).one()
+            delay = (aware(source.retry_at) - aware(source.updated_at)).total_seconds()
+            assert delay == pytest.approx(seconds, abs=1)
+            assert source.result == {'consecutive_failures': count}
+            now = aware(source.retry_at)
+
+    for _ in range(10):
+        succeed()
+    with Session(source_engine) as db:
+        assert db.scalars(source_query).one().attempt_count == 10
+    check_failure(1, 60)
+    check_failure(2, 120)
+    succeed()
+    with Session(source_engine) as db:
+        assert db.scalars(source_query).one().result['consecutive_failures'] == 0
+    check_failure(1, 60)
+
+
+def test_live_legacy_gate_lease_blocks_until_expiry(source_engine, monkeypatch):
+    enable(monkeypatch)
+    common = dict(provider='twse', url='https://www.twse.com.tw/report')
+    store = SourceSnapshotStore(source_engine)
+    store.capture(**common, params={'symbol': '2330.TW'}, fetch=lambda: {'price': 100})
+    gate_query = select(RadarWorkItem).where(RadarWorkItem.stage == 'provider-gate')
+    with Session(source_engine) as db, db.begin():
+        gate = db.scalars(gate_query).one()
+        expires = database_now(db) + timedelta(minutes=2)
+        gate.state, gate.lease_token, gate.lease_expires_at = 'running', 'legacy', expires
+    with pytest.raises(SourceDependencyBusy) as busy:
+        store.capture(**common, params={'symbol': '6505.TW'}, fetch=lambda: pytest.fail('legacy lease ignored'))
+    with Session(source_engine) as db, db.begin():
+        gate = db.scalars(gate_query).one()
+        source = db.scalars(select(RadarWorkItem).where(
+            RadarWorkItem.stage == 'source-capture',
+            RadarWorkItem.scope['request']['params']['symbol'].as_string() == '6505.TW')).one()
+        assert busy.value.keys == [gate.work_key, source.work_key]
+        assert busy.value.retry_at == expires
+        gate.lease_expires_at = database_now(db) - timedelta(seconds=1)
+    store.capture(**common, params={'symbol': '6505.TW'}, fetch=lambda: {'price': 50})
+    with Session(source_engine) as db:
+        gate = db.scalars(gate_query).one()
+        assert gate.state == 'ready' and gate.lease_token is None and gate.lease_expires_at is None
+
+
+def test_expired_source_failure_cannot_close_provider_gate(source_engine, monkeypatch):
+    enable(monkeypatch)
+    common = dict(provider='twse', url='https://www.twse.com.tw/report', params={})
+
+    def stale_fetch():
+        with Session(source_engine) as db, db.begin():
+            db.execute(update(RadarWorkItem).where(RadarWorkItem.stage == 'source-capture').values(
+                lease_expires_at=database_now(db) - timedelta(seconds=1)))
+        raise HTTPError(common['url'], 429, 'limited', {'Retry-After': '900'}, None)
+
+    with pytest.raises(LostLease):
+        SourceSnapshotStore(source_engine).capture(**common, fetch=stale_fetch)
+    with Session(source_engine) as db:
+        gate = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'provider-gate')).one()
+        assert gate.state == 'ready' and gate.reason is None
+        assert aware(gate.retry_at) <= database_now(db)
+
+
+@pytest.mark.parametrize('late_result', ['success', 'timeout', 'shorter_limit'])
+def test_inflight_result_preserves_longer_provider_cooldown(source_engine, monkeypatch, late_result):
+    enable(monkeypatch)
+    url = 'https://www.twse.com.tw/report'
+    gate_query = select(RadarWorkItem).where(RadarWorkItem.stage == 'provider-gate')
+
+    def capture(symbol, fetch):
+        return SourceSnapshotStore(source_engine).capture(provider='twse', url=url,
+                                                          params={'symbol': symbol}, fetch=fetch)
+
+    def long_limit():
+        raise HTTPError(url, 429, 'limited', {'Retry-After': '900'}, None)
+
+    def late_fetch():
+        nonlocal cooldown
+        with pytest.raises(HTTPError):
+            capture('6505.TW', long_limit)
+        with Session(source_engine) as db:
+            gate = db.scalars(gate_query).one()
+            cooldown = aware(gate.retry_at)
+            assert gate.state == 'waiting_provider'
+        if late_result == 'timeout':
+            raise TimeoutError('one request')
+        if late_result == 'shorter_limit':
+            raise HTTPError(url, 429, 'limited', {'Retry-After': '60'}, None)
+        return {'price': 100}
+
+    cooldown = None
+    if late_result == 'success':
+        assert capture('2330.TW', late_fetch)[0] == {'price': 100}
+    else:
+        with pytest.raises(TimeoutError if late_result == 'timeout' else HTTPError):
+            capture('2330.TW', late_fetch)
+    with pytest.raises(SourceDependencyBusy) as busy:
+        capture('1101.TW', lambda: pytest.fail('cooldown ignored'))
+    with Session(source_engine) as db:
+        gate = db.scalars(gate_query).one()
+        assert gate.state == 'waiting_provider'
+        source = db.scalars(select(RadarWorkItem).where(
+            RadarWorkItem.stage == 'source-capture',
+            RadarWorkItem.scope['request']['params']['symbol'].as_string() == '1101.TW')).one()
+        assert busy.value.keys == [gate.work_key, source.work_key]
+        assert busy.value.retry_at == aware(gate.retry_at) == cooldown
 
 
 def test_shared_source_has_one_fetch_and_no_checked_out_connection(pg_engine, monkeypatch):

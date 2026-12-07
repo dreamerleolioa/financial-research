@@ -141,8 +141,10 @@ def claim_work(db, *, job_id=None, work_id=None, now=None, lease_seconds=240, sl
         if slot == 'window' or windows_only:
             query = query.where(RadarWorkItem.stage == 'window')
     if publication_batch is not None:
-        stage, generation = publication_batch
-        query = query.where(RadarWorkItem.stage == stage, RadarWorkItem.lane == 'publication',
+        if len(publication_batch) == 2:
+            publication_batch = (*publication_batch, 'publication')
+        stage, generation, lane = publication_batch
+        query = query.where(RadarWorkItem.stage == stage, RadarWorkItem.lane == lane,
                             RadarWorkItem.scope['generation'].as_string() == generation)
     if job_id is not None:
         eligible_job = select(RadarJob.id).where(RadarJob.id == job_id,

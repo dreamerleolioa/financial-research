@@ -32,7 +32,7 @@ from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_m
 from ai_stock_sentinel.daily_radar.validation_inputs import (
     validation_candidate_revision, validation_inputs_match, UNVERIFIED,
 )
-from ai_stock_sentinel.db.models import DailyRadarRun, DailyRadarCandidate
+from ai_stock_sentinel.db.models import DailyRadarRun, DailyRadarCandidate, RadarInputManifest
 from ai_stock_sentinel.radar_gap_contract import digest, validation_gap_key
 
 
@@ -367,8 +367,56 @@ def _live_margin_blocker(blocker):
     return blocker.get("step") == "refresh-full-margin" and blocker.get("reason") == "same_day_context_incomplete"
 
 
+def _scoring_input_fingerprint(session, *, run_date, inputs, input_summary, include_optional_avwap,
+                               frozen_audit, cache_rows):
+    from ai_stock_sentinel.daily_radar.input_manifests import manifest_envelope
+
+    def input_digest(payload):
+        return fingerprint(manifest_envelope(run_date=run_date, market="TW", payload=payload))
+
+    live_digest = input_digest(inputs)
+    if not input_summary or input_summary["state"] != "recorded" or live_digest == input_summary["fingerprint"]:
+        return live_digest
+    expected = input_summary["fingerprint"]
+    if not include_optional_avwap:
+        manifest = session.get(RadarInputManifest, input_summary["manifest_id"])
+        if manifest is None or not isinstance(manifest.payload, dict):
+            return live_digest
+        recorded_inputs = manifest.payload.get("inputs")
+        recorded_avwap = recorded_inputs.get("phase1_contexts") if isinstance(recorded_inputs, dict) else None
+        if not isinstance(recorded_avwap, dict) or recorded_avwap.keys() != inputs["phase1_contexts"].keys():
+            return live_digest
+        if not all(isinstance(ctx, dict) and ctx.get("symbol") == symbol
+                   and ctx.get("data_date") == run_date.isoformat() and ctx.get("freshness") in ("fresh", "missing")
+                   for symbol, ctx in recorded_avwap.items()):
+            return live_digest
+        # Only the optional attachment comes from the publication. All required inputs stay live.
+        inputs = inputs | {"phase1_contexts": recorded_avwap}
+        if "official_signal_anchors" in recorded_inputs:
+            return expected if input_digest(inputs) == expected else live_digest
+
+    # Pre-anchor publications can also predate signal quotes on otherwise identical raw candles.
+    legacy_inputs = {k: v for k, v in inputs.items() if k != "official_signal_anchors"}
+
+    def matches_legacy(records):
+        if input_digest(legacy_inputs | {"records": records}) == expected:
+            return True
+        without_quotes = [{k: v for k, v in row.items() if k != "signal_quote"} for row in records]
+        return input_digest(legacy_inputs | {"records": without_quotes}) == expected
+
+    if matches_legacy(inputs["records"]):
+        return expected
+    if frozen_audit:
+        # Older publications also predate the same-day margin projection.
+        from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_cache_records
+        if matches_legacy(load_daily_radar_cache_records(cache_rows)):
+            return expected
+    return live_digest
+
+
 def read_readiness(session, *, run_date: date, lookback_days=365, include_all_validation_gaps=False,
-                   scope='all', audit_completed_score=False, due_after=None, settle_later_results=False):
+                   scope='all', audit_completed_score=False, due_after=None, settle_later_results=False,
+                   include_optional_avwap=False):
     """Caller holds a read-only/no-autoflush session; never fetches providers."""
     if scope == 'validation':
         return {'version': 'radar-readiness-v1', 'scope': scope, 'market': 'TW',
@@ -403,32 +451,14 @@ def read_readiness(session, *, run_date: date, lookback_days=365, include_all_va
     current_digest = None
     if snapshots_enabled() and prepared is not None and (
             not blockers or (frozen_audit and all(_live_margin_blocker(b) for b in blockers))):
-        from ai_stock_sentinel.daily_radar.input_manifests import (
-            collect_execution_inputs, prepared_input_context, manifest_envelope,
-        )
+        from ai_stock_sentinel.daily_radar.input_manifests import collect_execution_inputs, prepared_input_context
         from ai_stock_sentinel.daily_radar.integrity import prepared_scoring_records
-        from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
         current_inputs = collect_execution_inputs(session, run_date=run_date, market="TW",
             records=prepared_scoring_records(cache_rows, contexts), market_context=prepared.market_context,
             background_contexts=contexts, input_context=prepared_input_context(prepared, cache_rows), signal_anchors=anchors)
-        current_digest = fingerprint(manifest_envelope(run_date=run_date, market="TW", payload=current_inputs))
-        if input_summary and input_summary.get("state") == "recorded" and current_digest != input_summary["fingerprint"]:
-            # Pre-anchor publications remain auditable against their complete original inputs.
-            legacy_inputs = {key: value for key, value in current_inputs.items() if key != 'official_signal_anchors'}
-            def recorded_digest(records):
-                # New evidence can be attached to a legacy raw candle without changing its values.
-                for projected in (records, [{k:v for k,v in r.items() if k != 'signal_quote'} for r in records]):
-                    digest = fingerprint(manifest_envelope(run_date=run_date, market="TW",
-                        payload=legacy_inputs | {'records': projected}))
-                    if digest == input_summary['fingerprint']:
-                        return digest
-                return None
-            compatible = recorded_digest(legacy_inputs['records'])
-            if compatible is None and frozen_audit:
-                # Older publications also predate the same-day margin projection.
-                from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_cache_records
-                compatible = recorded_digest(load_daily_radar_cache_records(cache_rows))
-            current_digest = compatible or current_digest
+        current_digest = _scoring_input_fingerprint(session, run_date=run_date, inputs=current_inputs,
+            input_summary=input_summary, include_optional_avwap=include_optional_avwap,
+            frozen_audit=frozen_audit, cache_rows=cache_rows)
         if frozen_audit and current_digest == input_summary["fingerprint"]:
             blockers = [b for b in blockers if not _live_margin_blocker(b)]
     if input_summary is not None:

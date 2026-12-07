@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from copy import deepcopy
 from time import monotonic
 import re
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 from ai_stock_sentinel.daily_radar.collection_transactions import read_only_collection, CollectionMutationError
 from ai_stock_sentinel.db.models import RadarJob, RadarWorkItem, RadarSourceSnapshot
@@ -75,6 +75,18 @@ MAX_VALIDATION_WINDOWS = 8
 BATCH_ADMISSION_SECONDS = 45
 
 
+def _window_blocked_by_provider_gate(db, work_id, now):
+    result = db.scalar(select(RadarWorkItem.result).where(RadarWorkItem.id == work_id))
+    dependencies = (result or {}).get('source_dependencies')
+    if not dependencies:
+        return False
+    current = database_now(db, now)
+    return db.scalar(select(RadarWorkItem.id).where(
+        RadarWorkItem.stage == 'provider-gate', RadarWorkItem.work_key.in_(dependencies),
+        or_(and_(RadarWorkItem.state == 'waiting_provider', RadarWorkItem.retry_at > current),
+            and_(RadarWorkItem.state == 'running', RadarWorkItem.lease_expires_at > current))).limit(1)) is not None
+
+
 def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner=None, max_windows=1, max_publication=1):
     if not 1 <= max_windows <= MAX_VALIDATION_WINDOWS or (max_windows > 1 and owner != 'validation'):
         raise ValueError('radar_window_batch_scope_invalid')
@@ -115,11 +127,14 @@ def advance_job(db, job_id, *, handlers=None, now=None, window_only=False, owner
         if state in (None, 'failed_internal', 'superseded') or monotonic() >= deadline:
             break
         if claim.stage == 'window' and advanced < max_windows:
+            if state == 'waiting_provider' and _window_blocked_by_provider_gate(db, claim.work_id, now):
+                break
             claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner, windows_only=True)
         elif (advanced < max_publication and state in ('ready', 'terminal')
-                and claim.stage in ('ohlcv', 'lending', 'full-margin') and claim.scope.get('generation')):
+                and claim.stage in ('ohlcv', 'lending', 'full-margin', 'avwap', 'managed-raw')
+                and claim.scope.get('generation')):
             claim = claim_work(db, job_id=job_id, now=now, slot=slot, owner=owner,
-                               publication_batch=(claim.stage, claim.scope['generation']))
+                               publication_batch=(claim.stage, claim.scope['generation'], claim.lane))
         else:
             break
         if claim is not None and monotonic() >= deadline:
