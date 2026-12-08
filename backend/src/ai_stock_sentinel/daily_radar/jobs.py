@@ -5,8 +5,9 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import String, cast, and_, case, func, select, update, or_, text, tuple_
 from ai_stock_sentinel.db.models import RadarJob, RadarWorkItem, RadarJobWork, RadarWorkAttempt, DailyRadarPreparedRun
+from ai_stock_sentinel.daily_radar.rights_price_replay import REVIEW_RULES_POLICY, REVIEW_RULES_REASONS, reopen_reviewed_action
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
-from ai_stock_sentinel.daily_radar.work_queue import ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
+from ai_stock_sentinel.daily_radar.work_queue import CLAIMABLE, ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
 
 POLICY = 'radar-durable-v1'
 LANES = ('publication', 'signal_close', 'next_open', 'auxiliary')
@@ -282,9 +283,8 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         # Legacy conflicts/events need one collection to retain concrete evidence.
         # The evaluator parks an event that the existing rules cannot resolve.
         collect_review_evidence = item['reason'] in {'conflicting_price_records', 'official_corporate_action_in_window'}
-        manual = (item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'}
-                  or (item['next_action'] == 'needs_review'
-                      and not collect_review_evidence))
+        invalid_input = item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'}
+        manual = invalid_input or (item['next_action'] == 'needs_review' and not collect_review_evidence)
         def create_window(key):
             return ensure_work(db, identity=key, stage='window', lane=item['return_basis'], run_date=job.run_date,
                 scope=dict(item) | {'as_of_date': str(job.run_date)}, input_revision=fingerprint(key),
@@ -302,10 +302,18 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         if work.state != 'running' and work.reason != CONFLICT:
             if 'settled_by' in (work.result or {}):
                 work.result = {'manual_repair_required': True} if manual else {}
-            if (not manual and item['reason'] == 'official_corporate_action_in_window' and work.state == 'needs_review'
-                    and not (work.result or {}).get('source_observations')):
-                work.state, work.reason, work.retry_at = 'pending', item['reason'], now
-            if manual and (work.reason != 'source_revision_changed' or item['reason'] == 'newer_validation_result_preserved'):
+            if not manual and item['reason'] == 'official_corporate_action_in_window' and work.state == 'needs_review':
+                result = work.result or {}
+                # A recorded source wait or policy replay is handled by reopen_reviewed_action.
+                if (not result.get('source_observations') and not result.get('source_dependencies')
+                        and REVIEW_RULES_POLICY not in (result.get('review_rules_policy'),
+                            work.scope.get('review_rules_policy'), work.scope.get('review_rules_policy_scheduled'))):
+                    work.state, work.reason, work.retry_at = 'pending', item['reason'], now
+            scheduled_review = (work.state in CLAIMABLE and not invalid_input and item['reason'] in REVIEW_RULES_REASONS
+                                and work.scope.get('review_rules_policy_scheduled') == REVIEW_RULES_POLICY
+                                and work.scope.get('review_rules_policy') != REVIEW_RULES_POLICY)
+            if (manual and not scheduled_review
+                    and (work.reason != 'source_revision_changed' or item['reason'] == 'newer_validation_result_preserved')):
                 work.state, work.reason, work.retry_at = 'needs_review', item['reason'], None
             elif work.state in {'ready', 'terminal', 'superseded'}:
                 work.state, work.reason, work.retry_at = 'pending', item['reason'], now
@@ -659,8 +667,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True), RadarWorkItem.stage == 'window',
         RadarWorkItem.state == 'needs_review')).all()
     for window in review_windows:
-        if window.reason == 'official_corporate_action_in_window':
-            from ai_stock_sentinel.daily_radar.rights_price_replay import reopen_reviewed_action
+        if window.reason in REVIEW_RULES_REASONS:
             reopen_reviewed_action(db, window, now)
             continue
         observations = (window.result or {}).get('source_observations') or []

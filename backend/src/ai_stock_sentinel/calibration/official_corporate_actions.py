@@ -40,6 +40,15 @@ class DistributionTerms:
 
 
 @dataclass(frozen=True)
+class CompanionCashIssue:
+    effective_date: date
+    previous_close: float
+    subscription_price: float
+    subscription_shares_per_thousand: float
+    source: dict
+
+
+@dataclass(frozen=True)
 class Action:
     reason: str
     effective_date: date
@@ -49,6 +58,7 @@ class Action:
     halt_start: date | None = None
     distribution_terms: DistributionTerms | None = None
     reduction_shares_per_thousand: str | None = None
+    companion_cash_issues: tuple[CompanionCashIssue, ...] = ()
 
 
 def _numeric(value):
@@ -112,32 +122,60 @@ def _twse_action(symbol, sessions, capture):
             return None, []
         reductions.extend(matched)
         sources.append(report_source)
-    if len(events) + len(reductions) != 1:
-        return None, []
     if reductions:
+        if len(events) + len(reductions) != 1:
+            return None, []
         resume, notice = reductions[0]
         action, detail_source = _twse_reduction(code, resume, notice, capture)
         return action, [*sources, detail_source] if action is not None else []
-
-    day, notice = events[0]
-    if notice["權/息"] not in {"權", "權息"}:
+    if not events or len({day for day, _ in events}) != len(events):
         return None, []
-    if str(notice["詳細資料"]).strip() != f"{code},{day:%Y%m%d}":
-        raise ValueError("official_corporate_action_identity_mismatch")
-    detail, detail_source = capture(rights.RIGHTS_DETAIL,
-        {"response": "json", "STK_NO": code, "T1": day.strftime("%Y%m%d")})
+
     dividend = "(每股配發現金股利)除息"
     free = "A. 按普通股股東持股比例每千股無償配股"
-    other = {"B. 員工紅利轉增資": "股", "C. (有償) 現金增資": "股",
-             "每股認購金額": "元／股", "按股東持股比例每千股認購": "股"}
-    terms = rights._report_rows(detail, ["股票代號", dividend, free, *other])
-    if len(terms) != 1 or str(terms[0]["股票代號"]).strip() != code:
-        raise ValueError("official_corporate_action_identity_mismatch")
-    row = terms[0]
-    shares = rights._amount(row[free], "股")
-    if not shares or any(rights._amount(row[field], unit) for field, unit in other.items()):
+    bonus_field = "B. 員工紅利轉增資"
+    issued_field = "C. (有償) 現金增資"
+    sub_price_field = "每股認購金額"
+    sub_shares_field = "按股東持股比例每千股認購"
+    other = {bonus_field: "股", issued_field: "股", sub_price_field: "元／股", sub_shares_field: "股"}
+
+    distributions = []
+    companion_issues = []
+    detail_sources = []
+    for day, notice in events:
+        if notice["權/息"] not in {"權", "權息"}:
+            return None, []
+        if str(notice["詳細資料"]).strip() != f"{code},{day:%Y%m%d}":
+            raise ValueError("official_corporate_action_identity_mismatch")
+        detail, detail_source = capture(rights.RIGHTS_DETAIL,
+            {"response": "json", "STK_NO": code, "T1": day.strftime("%Y%m%d")})
+        terms = rights._report_rows(detail, ["股票代號", dividend, free, *other])
+        if len(terms) != 1 or str(terms[0]["股票代號"]).strip() != code:
+            raise ValueError("official_corporate_action_identity_mismatch")
+        row = terms[0]
+        shares = rights._amount(row[free], "股")
+        cash = rights._amount(row[dividend], "元／股")
+        bonus = rights._amount(row[bonus_field], "股")
+        issued = rights._amount(row[issued_field], "股")
+        sub_price = rights._amount(row[sub_price_field], "元／股")
+        sub_shares = rights._amount(row[sub_shares_field], "股")
+        if (shares > 0 and (cash > 0) == (notice["權/息"] == "權息")
+                and not any((bonus, issued, sub_price, sub_shares))):
+            distributions.append(_distribution(day, row[free], row[dividend], notice["除權息前收盤價"], units=True))
+            detail_sources.append(detail_source)
+        elif (notice["權/息"] == "權" and shares == 0 and cash == 0 and bonus == 0
+              and min(issued, sub_price, sub_shares) > 0):
+            companion_issues.append(CompanionCashIssue(day, _numeric(notice["除權息前收盤價"]),
+                                                      sub_price, sub_shares, detail_source))
+            detail_sources.append(detail_source)
+        else:
+            return None, []
+    if len(distributions) != 1:
         return None, []
-    return _distribution(day, row[free], row[dividend], notice["除權息前收盤價"], units=True), [*sources, detail_source]
+    action = distributions[0]
+    if companion_issues:
+        action = replace(action, companion_cash_issues=tuple(companion_issues))
+    return action, [*sources, *detail_sources]
 
 
 def _twse_reduction(code, resume, notice, capture):
@@ -239,7 +277,9 @@ def _tpex_action(symbol, sessions, capture):
     if distributions:
         day, row = distributions[0]
         shares = _numeric(row["每仟股無償配股"])
-        if row["權/息"] not in {"除權", "除權息"} or not shares or any(_numeric(row[f]) for f in cash_issue):
+        cash = _numeric(row["現金股利"])
+        if (row["權/息"] not in {"除權", "除權息"} or shares <= 0
+                or (cash > 0) != (row["權/息"] == "除權息") or any(_numeric(row[f]) for f in cash_issue)):
             return None, []
         return _distribution(day, row["每仟股無償配股"], row["現金股利"], row["除權息前收盤價"]), sources
 
@@ -444,19 +484,48 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
     factor = 1 / price_ratio
     if precision is not None:
         precision["price_share_ratio"] = price_ratio
+    companion_factors = []
+    companion_evidence = []
+    seen_dates = {action.effective_date}
+    for issue in sorted(action.companion_cash_issues, key=lambda issue: issue.effective_date):
+        if issue.effective_date in seen_dates:
+            return None
+        seen_dates.add(issue.effective_date)
+        if issue.effective_date not in sessions:
+            raise ValueError("official_corporate_action_event_outside_sessions")
+        issue_date = str(issue.effective_date)
+        prev_day = max(d for d in official_stock if d < issue_date)
+        if issue.previous_close <= 0 or not isclose(official_stock[prev_day]["close"], issue.previous_close,
+                                                    rel_tol=0, abs_tol=0.005):
+            raise ValueError("official_corporate_action_reference_close_mismatch")
+        rate = issue.subscription_shares_per_thousand / 1000
+        issue_factor = (issue.previous_close + issue.subscription_price * rate) / (1 + rate) / issue.previous_close
+        companion_factors.append((issue_date, issue_factor))
+        companion_evidence.append({
+            "effective_date": issue_date, "previous_close": issue.previous_close,
+            "subscription_price": issue.subscription_price,
+            "subscription_shares_per_thousand": issue.subscription_shares_per_thousand, "source": issue.source,
+        })
+    explained = set()
     for day, observed in sorted(yahoo.items()):
         raw = official_stock[day]
         if observed.get("volume") == 0:
             raise ValueError("official_corporate_action_missing_trade")
         if _match_ohlc(observed, raw):
             continue
-        if day >= event_date or not _match_ohlc(observed, raw, factor, tolerance=0.00005):
+        expected_factor = factor if day < event_date else 1.0
+        for issue_date, issue_factor in companion_factors:
+            if day < issue_date:
+                expected_factor *= issue_factor
+        if expected_factor == 1.0 or not _match_ohlc(observed, raw, expected_factor, tolerance=0.00005):
             raise ValueError("official_corporate_action_unexplained_price")
         if day != str(signal):
-            adjusted.append(day)
+            explained.add(day)
+            if day < event_date:
+                adjusted.append(day)
     flags = {row["date"] for row in marked_rows
              if str(signal) < row["date"] <= str(target) and row.get("ohlc_conflict_fields")}
-    if not (adjusted or halt) or not flags.issubset(adjusted):
+    if not (adjusted or halt) or not flags.issubset(explained):
         raise ValueError("official_corporate_action_unexplained_conflict")
     price_sources = {
         row["official_price_report"]["source_url"]: row["official_price_report"]
@@ -470,6 +539,7 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
                   "cash_per_share": action.cash_per_share,
                   "halt_start": str(action.halt_start) if action.halt_start else None},
         "sources": [*sources, *price_sources.values()],
+        **({"companion_cash_issues": companion_evidence} if companion_evidence else {}),
         "session_dates": [str(day) for day in sessions],
         "halt_dates": sorted(halt),
         "yahoo_adjusted_dates": adjusted,

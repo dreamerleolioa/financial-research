@@ -131,12 +131,21 @@ def _reported_action(proof, symbol, day, reason, dates):
         rows, _ = actions._tpex_events(
             capture, listing, period, code, field, "股票代號" if reduction else "代號", []
         )
-    # A listing can contain multiple notices for the same symbol. The single
-    # action policy must also hold when replaying the source captured on write.
     relevant = [(d, r) for d, r in rows if dates[0] < str(d) <= dates[-1]]
-    if len(relevant) != 1 or relevant[0][0] != effective:
-        return None
-    row = relevant[0][1]
+    if reduction:
+        if len(relevant) != 1 or relevant[0][0] != effective:
+            return None
+        row = relevant[0][1]
+    else:
+        matching = [(d, r) for d, r in relevant if d == effective]
+        if len(matching) != 1:
+            return None
+        if len(relevant) > 1:
+            if proof.get("version") != MIXED_VERSION:
+                return None
+            if any(r.get("權/息") not in {"息", "權"} for d, r in relevant if d != effective):
+                return None
+        row = matching[0][1]
     if reduction:
         action = (
             actions._twse_reduction(code, effective, row, capture)[0]
@@ -144,7 +153,7 @@ def _reported_action(proof, symbol, day, reason, dates):
             else actions._tpex_reduction(symbol, effective, row)
         )
         return _action_event(symbol, action) if action else None
-    notices = {"權", "除權", "權息"} if listed else {"權", "除權"}
+    notices = {"權", "除權", "權息"} if listed else {"權", "除權", "除權息"}
     if row["權/息"] not in notices or listed and row["詳細資料"] != f"{code},{effective:%Y%m%d}":
         return None
     terms = read_terms(symbol, effective, row, source, capture)
@@ -170,6 +179,43 @@ def window_events(events, dates):
             or event.get("start_date", event["effective_date"]) <= dates[-1] < event["effective_date"]]
 
 
+def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
+    terminals = []
+    companions = []
+    seen = set()
+    for event in events:
+        effective = event["effective_date"]
+        if effective not in scope or effective in seen:
+            return None
+        seen.add(effective)
+        if event["family"] == "reduction":
+            action = event.get("action") or {}
+            if not action:
+                return None
+            terminals.append((event, actions.CASH_REDUCTION_HALT, action, {}))
+        elif event["family"] == "rights":
+            terms = rights_terms.get(effective) or {}
+            if terms.get("kind") == "stock_distribution" and terms.get("free_shares_per_thousand") is not None:
+                terminals.append((event, actions.STOCK_DISTRIBUTION, None, terms))
+            elif (
+                (event.get("notice") == "息" and (number(event.get("cash_dividend")) or 0) > 0)
+                or (event.get("notice") == "權" and terms.get("kind") == "cash_rights_issue")
+            ):
+                companions.append((event, terms))
+            else:
+                return None
+        else:
+            return None
+    if len(terminals) != 1:
+        return None
+    terminal, = terminals
+    event, reason, _, terms = terminal
+    if companions and not (symbol and symbol.endswith(".TW") and reason == actions.STOCK_DISTRIBUTION
+                           and event.get("notice") == "權息" and (number(terms.get("cash_per_share")) or 0) > 0):
+        return None
+    return terminal, companions
+
+
 def classify_action(candidate, sessions, official):
     from ai_stock_sentinel.daily_radar.terminal_integrity import _source
 
@@ -184,22 +230,14 @@ def classify_action(candidate, sessions, official):
     ):
         return None
     events = window_events(official.events, dates)
-    if len(events) != 1:
-        return None
-    (event,) = events
-    effective = event["effective_date"]
-    terms = official.rights_terms.get(effective) or {}
     symbol = candidate["symbol"]
-    if event["family"] == "reduction":
-        action = event.get("action") or {}
-        reason = actions.CASH_REDUCTION_HALT
-    elif event["family"] == "rights" and terms.get("kind") == "stock_distribution":
+    selected = _select_terminal_event(events, scope, official.rights_terms, symbol=symbol)
+    if selected is None:
+        return None
+    (event, reason, action, terms), companions = selected
+    effective = event["effective_date"]
+    if reason == actions.STOCK_DISTRIBUTION:
         action = _distribution_action(symbol, effective, event["previous_close"], terms)
-        reason = actions.STOCK_DISTRIBUTION
-    else:
-        return None
-    if effective not in scope:
-        return None
     halt = action.get("halt_start")
     halted = {d for d in dates if halt and halt <= d < effective}
     if any(day in official.stock for day in halted) or not _quotes_follow_calendar(official, dates):
@@ -217,6 +255,12 @@ def classify_action(candidate, sessions, official):
     ]
     if terms:
         receipts.append(terms["source"])
+    companion_issue_sources = []
+    for _, comp_terms in companions:
+        if comp_terms and comp_terms.get("source"):
+            receipts.append(comp_terms["source"])
+            if symbol.endswith(".TW") and comp_terms.get("kind") == "cash_rights_issue":
+                companion_issue_sources.append(comp_terms["source"])
     receipts.extend(official.stock[d].get("official_price_report") for d in active)
     receipts.extend(official.benchmark[d].get("official_price_report") for d in dates)
     if not receipts or not all(_source(r) for r in receipts):
@@ -224,7 +268,7 @@ def classify_action(candidate, sessions, official):
     distinct = {r["source_url"]: r for r in receipts}
     if any(r["snapshot_sha256"] != distinct[r["source_url"]]["snapshot_sha256"] for r in receipts):
         return None
-    mixed = reason == actions.STOCK_DISTRIBUTION and action["cash_per_share"] > 0
+    mixed = symbol.endswith(".TW") and reason == actions.STOCK_DISTRIBUTION and action["cash_per_share"] > 0
     proof = {
         "version": MIXED_VERSION if mixed else VERSION,
         "reason": reason,
@@ -248,6 +292,20 @@ def classify_action(candidate, sessions, official):
             and (urlsplit(r.source["source_url"]).path in MARKET_PATHS
                  or r.detail and r.start_date == effective and urlsplit(r.source["source_url"]).path == twse.RIGHTS_DETAIL)
         }
+        companion_dividend_days = {ev["effective_date"] for ev, _ in companions if ev.get("notice") == "息"}
+        captured_days = set()
+        for report in official.report_sources:
+            if (report.detail and report.start_date in companion_dividend_days and report.payload is not None
+                    and urlsplit(report.source["source_url"]).path == twse.RIGHTS_DETAIL):
+                proof["action_reports"][report.source["source_url"]] = report.payload
+                captured_days.add(report.start_date)
+        if captured_days != companion_dividend_days:
+            return None
+        for source in companion_issue_sources:
+            url = source["source_url"]
+            if url not in official.cash_issue_detail_payloads:
+                return None
+            proof["action_reports"][url] = official.cash_issue_detail_payloads[url]
         proof["price_reports"] = {url: official.price_reports.get(url) for url in distinct if urlsplit(url).path in PRICE_PATHS}
         proof["sources"] = [r for r in proof["sources"] if r["source_url"] in proof["action_reports"]
                             or r["source_url"] in proof["price_reports"]]
@@ -288,7 +346,9 @@ def matches(proof, reason, symbol, dates, *, published_close=None):
     elif reason == actions.CASH_REDUCTION_HALT:
         if not (halt in dates[1:] and halt < day and 0 < ratio < 1 and cash > 0):
             return False
-    elif reason != actions.STOCK_DISTRIBUTION or halt is not None or ratio <= 1 or cash != 0:
+    elif reason != actions.STOCK_DISTRIBUTION or halt is not None or ratio <= 1 or (
+        cash != 0 if symbol.endswith(".TW") else not (0 <= cash < previous)
+    ):
         return False
     active = [d for d in dates if not halt or not halt <= d < day]
     closes = proof.get("stock_closes") or {}

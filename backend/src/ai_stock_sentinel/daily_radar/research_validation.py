@@ -2,6 +2,7 @@
 from dataclasses import replace
 from collections import Counter
 from datetime import date
+from math import isclose
 from collections import defaultdict
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import aliased
@@ -327,21 +328,141 @@ def _classify_corporate_action(row, yahoo, marked, benchmark, *, as_of_date, pro
     }}
 
 
-def _recovery_matches_official_events(outcome, events, days):
+def _distribution_matches_monthly(event, notice, terms, *, has_companions):
+    if notice["family"] != "rights" or notice.get("notice") not in {"權", "權息", "除權", "除權息"}:
+        return False
+    if "previous_close" in notice:
+        previous, recovered = number(notice["previous_close"]), number(event.get("previous_close"))
+        if previous is None or recovered is None or not isclose(previous, recovered, rel_tol=0, abs_tol=0.005):
+            return False
+    effective = event["effective_date"]
+    if not has_companions and effective not in terms:
+        return True
+    main = terms.get(effective) or {}
+    free, cash = number(main.get("free_shares_per_thousand")), number(main.get("cash_per_share", 0))
+    ratio, recovered_cash = number(event.get("share_ratio")), number(event.get("cash_per_share"))
+    return (main.get("kind") == "stock_distribution"
+            and (not (has_companions or "symbol" in main) or main.get("symbol") == event["symbol"])
+            and (not (has_companions or "date" in main) or main.get("date") == effective)
+            and None not in (free, cash, ratio, recovered_cash)
+            and isclose(1 + free / 1000, ratio, rel_tol=1e-7, abs_tol=1e-7)
+            and isclose(cash, recovered_cash, rel_tol=1e-7, abs_tol=1e-7))
+
+
+def _recovery_matches_official_events(outcome, events, days, *, rights_terms=None):
+    from ai_stock_sentinel.daily_radar.terminal_integrity import _source, valid_companion_cash_issues
+
     scope = {str(day) for day in days[1:]}
-    material = [(e["family"], e["effective_date"]) for e in events or ()
-                if e["effective_date"] in scope and not (e["family"] == "rights" and e.get("cash_dividend"))]
+    notices = [e for e in events or () if e["effective_date"] in scope]
     payload = outcome["outcome"]
     if rights.PROVENANCE_KEY in payload:
         event = payload[rights.PROVENANCE_KEY]["event"]
-        expected = ("rights", event["ex_date"])
-    elif corporate_actions.PROVENANCE_KEY in payload:
-        event = payload[corporate_actions.PROVENANCE_KEY]["event"]
-        family = "reduction" if event["type"] == "cash_reduction" else "rights"
-        expected = (family, event["effective_date"])
-    else:
+        material = [(e["family"], e["effective_date"]) for e in notices
+                    if not (e["family"] == "rights" and e.get("cash_dividend"))]
+        return material == [("rights", event["ex_date"])]
+    proof = payload.get(corporate_actions.PROVENANCE_KEY)
+    if not proof:
         return False
-    return material == [expected]
+    event = proof["event"]
+    effective = event["effective_date"]
+    expected = ("reduction" if event["type"] == "cash_reduction" else "rights", effective)
+    if not valid_companion_cash_issues(proof, outcome.get("skip_reason"), outcome["symbol"], scope, effective):
+        return False
+    companions = proof.get("companion_cash_issues", [])
+    if event["type"] != "stock_distribution":
+        return [(e["family"], e["effective_date"]) for e in notices] == [expected] and not companions
+    monthly = {e["effective_date"]: e for e in notices}
+    if len(monthly) != len(notices) or monthly.keys() != {effective, *(c["effective_date"] for c in companions)}:
+        return False
+    rights_terms = rights_terms or {}
+    if not _distribution_matches_monthly(event, monthly[effective], rights_terms, has_companions=bool(companions)):
+        return False
+    for issue in companions:
+        day = issue["effective_date"]
+        notice, terms = monthly[day], rights_terms.get(day) or {}
+        previous = number(notice.get("previous_close"))
+        source, collected = terms.get("source"), issue["source"]
+        if (notice["family"] != "rights" or notice.get("notice") != "權" or terms.get("kind") != "cash_rights_issue"
+                or terms.get("date") != day or terms.get("symbol") != event["symbol"]
+                or previous is None or previous <= 0
+                or not isclose(previous, number(issue["previous_close"]), rel_tol=0, abs_tol=0.005)
+                or any(number(terms.get(k)) != number(issue[k]) for k in
+                       ("subscription_price", "subscription_shares_per_thousand"))
+                or not _source(source) or source["source_url"] != collected["source_url"]
+                or source["snapshot_sha256"] != collected["snapshot_sha256"]):
+            return False
+    return True
+
+
+def _next_open_window_events(official, dates):
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import window_events
+
+    events = window_events(official.events, dates)
+    if official.event_coverage is None and len(events) == 1:
+        event, = events
+        day = event["effective_date"]
+        # Older snapshots can identify a rights date without identifying the action.
+        if (event["family"] == "rights" and day in dates[1:] and not event.get("notice") and not event.get("action")
+                and day not in official.rights_terms and day not in official.unavailable_terms):
+            return []
+    return events
+
+
+def _next_open_action_settleable(official, dates, symbol):
+    from ai_stock_sentinel.daily_radar.rights_terms import supported_cash_issue_window
+
+    if supported_cash_issue_window(official.events, dates[0], dates[-1],
+                                   lambda event: official.rights_terms.get(event["effective_date"])):
+        return True
+    events = _next_open_window_events(official, dates)
+    if not events:
+        return True
+    effective_dates = {event["effective_date"] for event in events}
+    if not effective_dates.issubset(dates[1:]) or len(effective_dates) != len(events):
+        return False
+    if len(events) == 1:
+        event, = events
+        day = event["effective_date"]
+        terms = official.rights_terms.get(day) or {}
+        return event["family"] == "reduction" or (event["family"] == "rights" and (
+            (event.get("action") or {}).get("type") == "stock_distribution"
+            or terms.get("kind") == "stock_distribution" or day in official.unavailable_terms
+        ))
+    if not symbol.endswith(".TW"):
+        return False
+    distributions = 0
+    pending = False
+    for event in events:
+        day, notice = event["effective_date"], event.get("notice")
+        if event["family"] != "rights" or notice not in {"權", "權息"}:
+            return False
+        kind = (official.rights_terms.get(day) or {}).get("kind")
+        if kind == "stock_distribution":
+            distributions += 1
+        elif kind is None and day in official.unavailable_terms:
+            pending = True
+        elif kind != "cash_rights_issue" or notice != "權":
+            return False
+    return distributions == 1 or (pending and distributions == 0)
+
+
+def _action_waits_for_vendor_prices(official, days, yahoo, benchmark, *, symbol, source_unavailable):
+    from ai_stock_sentinel.daily_radar.price_acceptance import vendor_missing_suffix_length, vendor_suffix_missing
+
+    dates = list(map(str, days))
+    if not _next_open_action_settleable(official, dates, symbol):
+        return False
+    events = _next_open_window_events(official, dates)
+    if not events:
+        return source_unavailable and (not yahoo or not benchmark)
+    if len(events) == 1 and events[0]["family"] == "reduction":
+        event = events[0]
+        if halt_start := (event.get("action") or {}).get("halt_start"):
+            stock_dates = [d for d in dates if not halt_start <= d < event["effective_date"]]
+            stock_gap = vendor_missing_suffix_length(yahoo, stock_dates)
+            index_gap = vendor_missing_suffix_length(benchmark, dates)
+            return stock_gap is not None and index_gap is not None and (stock_gap > 0 or index_gap > 0)
+    return vendor_suffix_missing(yahoo, dates) or vendor_suffix_missing(benchmark, dates)
 
 
 def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, provider,
@@ -377,7 +498,7 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
                 continue
             except (ArithmeticError, ValueError):
                 continue
-            if term and term["kind"] == "cash_rights_issue":
+            if term and term["kind"] in {"cash_rights_issue", "stock_distribution"}:
                 official = replace(official, rights_terms=official.rights_terms | {str(day): term})
         accepted = (accept_rights_prices(candidate, days, yahoo, official, basis='next_open',
                                          vendor_benchmark=benchmark) or accepted)
@@ -397,18 +518,11 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
     from ai_stock_sentinel.daily_radar.trading_status import suspended_outcome
     if suspended := suspended_outcome(base, candidate, days, official):
         return suspended
-    if accepted.reason == "official_corporate_action_in_window":
-        from ai_stock_sentinel.daily_radar.price_acceptance import vendor_suffix_missing
-        from ai_stock_sentinel.daily_radar.rights_terms import supported_cash_issue_window
-        if ((vendor_suffix_missing(yahoo, days) or vendor_suffix_missing(benchmark, days))
-                and supported_cash_issue_window(official.events, str(days[0]), str(days[-1]),
-                    lambda event: official.rights_terms.get(event["effective_date"]))):
-            return bind_validation_input(candidate, refused_prices(base | {"target_date": str(days[-1])},
-                "validation_price_source_unavailable", official, sessions=days))
-    if (price_source_unavailable and accepted.reason == "official_corporate_action_in_window"
-            and (not yahoo or not benchmark)):
-        return bind_validation_input(candidate, refused_prices(base | {"target_date": str(days[-1])}, "validation_price_source_unavailable",
-            official, sessions=days))
+    if (accepted.reason == "official_corporate_action_in_window"
+            and _action_waits_for_vendor_prices(official, days, yahoo, benchmark, symbol=candidate["symbol"],
+                                               source_unavailable=price_source_unavailable)):
+        return bind_validation_input(candidate, refused_prices(base | {"target_date": str(days[-1])},
+            "validation_price_source_unavailable", official, sessions=days))
     if accepted.reason in {"official_corporate_action_in_window", "official_validation_price_missing"}:
         # Keep the established rights/distribution/reduction rules. A recovered
         # window must still independently prove its official inputs before use.
@@ -430,7 +544,8 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
         if recovered is None and row["skip_reason"] in {rights.CONFLICT_REASON, "missing_future_price"}:
             recovered = _classify_corporate_action(row, yahoo, marked, benchmark, as_of_date=as_of_date,
                                                    provider=provider)
-        if recovered and _recovery_matches_official_events(recovered, official.events, days):
+        if recovered and _recovery_matches_official_events(recovered, official.events, days,
+                                                           rights_terms=official.rights_terms):
             tape = _Tape(provider)
             symbol = candidate["symbol"]
             tape.fetched = {symbol: yahoo, "TAIEX": benchmark}
@@ -439,12 +554,16 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
                 proof = collect_window(candidate, {"window_days": len(days) - 1, "outcome": {}},
                                        recovered, calendar=calendar, provider=tape)
                 _verify_after(candidate, proof, calendar)
-                return lock_reviewed_next_open(proof, official)
+                if _recovery_matches_official_events(proof, official.events, days, rights_terms=official.rights_terms):
+                    return lock_reviewed_next_open(proof, official)
             except (SourceDependencyBusy, LostLease):
                 raise
             except (ValueError, RuntimeError, OSError):
                 pass
-    result = refused_prices(base | {"target_date": str(days[-1])}, accepted.reason, official, sessions=days)
+    settleable = (accepted.reason == "official_corporate_action_in_window"
+                  and _next_open_action_settleable(official, list(map(str, days)), candidate["symbol"]))
+    result = refused_prices(base | {"target_date": str(days[-1])}, accepted.reason, official, sessions=days,
+                            event_requires_prices=settleable, event_requires_terms=settleable)
     if result["skip_reason"] == 'official_corporate_action_in_window':
         result['outcome']['event_validation_diagnostics'] = [
             {key: item[key] for key in ('stage', 'reason', 'target_date') if key in item}

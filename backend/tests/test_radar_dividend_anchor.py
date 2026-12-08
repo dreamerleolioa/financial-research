@@ -83,3 +83,58 @@ def test_acceptance_refuses_changed_published_inputs():
     s['replay_input']['record']['price_history'][-2]['close']+=1
     with pytest.raises(ValueError,match="signal_price_anchor_inputs_changed"):
         anchor.check_published_inputs(db,123,outcome)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_ex_date", "mismatch_close", "mixed_cash"])
+def test_first_session_cash_rights_issue_recovers_published_units(fault):
+    from types import SimpleNamespace
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceEvidence
+
+    day = date(2026, 10, 6)
+    dates_21 = [str(day - timedelta(days=20 - i)) for i in range(21)]
+    quote = {"open": 44.05, "high": 45.45, "low": 44.05, "close": 45.40}
+    history = [{"date": d, "price_source": "twse_stock_day", **quote} for d in dates_21]
+    index = [r | {"price_source": "twse_index_history"} for r in history]
+    rate = 34.61290969 / 1000
+    scale = (45.40 + 35.15 * rate) / (1 + rate) / 45.40
+    ohlcv = {k: v * scale for k, v in quote.items()}
+    levels = {"support_level": 44.05 * scale, "resistance_level": 45.45 * scale, "ma20": 45.40 * scale}
+    quality = {"ohlcv_aligned": True, "data_date": dates_21[-1], "price_level_data_date": dates_21[-2],
+               "price_level_basis": "ohlc_high_low", "price_level_completed_bars_only": True}
+    record = {"symbol": "2890.TW", "record_date": dates_21[-1], "ohlcv": ohlcv.copy(), "indicators": levels.copy(),
+              "technical_profile": {"data_quality": quality},
+              "price_history": [{"date": d, "close": 45.40 * scale} for d in dates_21]}
+    snap = {"replay_input": {"record": record}, "ohlcv": ohlcv, "indicators": levels}
+    candidate = {"candidate_id": 7570, "symbol": "2890.TW", "record_date": dates_21[-1], "input_snapshot": deepcopy(snap)}
+    days = [day, day + timedelta(days=1), day + timedelta(days=2)]
+    stock = {str(d): quote | {"date": str(d), "price_source": "twse_stock_day"} for d in days}
+    benchmark = {k: r | {"price_source": "twse_index_history"} for k, r in stock.items()}
+    vendor = [r | {field: r[field] * (scale if i == 0 else 1.) for field in ("open", "high", "low", "close")}
+              | {"open_observed": True, "source_capture": {"snapshot_sha256": "a" * 64}}
+              for i, r in enumerate(stock.values())]
+    ex_date = str(days[2] if fault == "wrong_ex_date" else days[1])
+    event = {"effective_date": ex_date, "family": "rights", "notice": "權", "previous_close": 45.40}
+    terms = {
+        ex_date: {
+            "symbol": "2890.TW", "date": ex_date, "kind": "cash_rights_issue",
+            "subscription_price": 35.15, "subscription_shares_per_thousand": 34.61290969,
+            **({"cash_per_share": 1.0} if fault == "mixed_cash" else {}),
+            "source": {
+                "source_url": f"https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?response=json&STK_NO=2890&T1={ex_date.replace('-', '')}",
+                "captured_at": "2026-12-05T07:46:41+00:00",
+                "snapshot_sha256": "b" * 64,
+            },
+        }
+    }
+    if fault == "mismatch_close":
+        snap["replay_input"]["record"]["price_history"][0]["close"] += 1.0
+    official = OfficialPriceEvidence(stock, benchmark, [event], event_coverage=frozenset(stock), rights_terms=terms)
+    provider = SimpleNamespace(official_research_history=lambda ticker, **kw: index if ticker == "TAIEX" else history)
+    candidate["input_snapshot"].pop("replay_input")
+    accepted = anchor.recover(candidate, days, vendor, official, provider, lambda _: snap)
+    if fault:
+        assert accepted is None or accepted.reason
+    else:
+        assert accepted is not None and accepted.reason is None
+        assert accepted.proof["basis_evidence"]["kind"] == "verified_ex_rights_anchor"
+        assert [r["close"] for r in accepted.stock] == pytest.approx([45.40 * scale, 45.40, 45.40])

@@ -77,12 +77,32 @@ def recover(candidate, days, vendor, official, provider, load_snapshot):
             or official.events is None or not prices._quotes_follow_calendar(official, dates)):
         return None
     events = [e for e in official.events if e["effective_date"] in needed]
-    if len(events) != 1 or events[0]["effective_date"] != dates[1] or events[0].get("notice") not in {"息", "除息"}:
+    if len(events) != 1 or events[0]["effective_date"] != dates[1] or events[0].get("family") != "rights":
         return None
-    cash = prices._cash_dividends(events, needed)
+    event = events[0]
     raw = number(official.stock.get(dates[0], {}).get("close"))
-    if (not raw or not cash or not 0 < cash[dates[1]] < raw or not _close(events[0].get("previous_close"), raw)
-            or not _close(candidate["input_snapshot"]["ohlcv"].get("close"), raw - cash[dates[1]])):
+    if not raw or not _close(event.get("previous_close"), raw):
+        return None
+    if event.get("notice") in {"息", "除息"}:
+        cash = prices._cash_dividends(events, needed)
+        if not cash or not 0 < cash[dates[1]] < raw:
+            return None
+        scale = (raw - cash[dates[1]]) / raw
+        extra = {"kind": "verified_ex_dividend_anchor", "ex_date": dates[1], "raw_close": raw,
+                 "cash_per_share": cash[dates[1]]}
+    elif event.get("notice") in {"權", "除權"}:
+        from ai_stock_sentinel.daily_radar.rights_prices import _issue
+        issue = _issue(event, official.rights_terms.get(dates[1], {}), candidate["symbol"], raw)
+        if issue is None:
+            return None
+        scale, term_proof = issue
+        if term_proof.get("cash_per_share"):
+            return None
+        extra = {"kind": "verified_ex_rights_anchor", "ex_date": dates[1], "raw_close": raw,
+                 "rights_terms": term_proof}
+    else:
+        return None
+    if not _close(candidate["input_snapshot"]["ohlcv"].get("close"), raw * scale):
         return None
     snapshot = candidate["input_snapshot"]
     if not _snapshot_inputs(snapshot) and load_snapshot is not None:
@@ -100,17 +120,17 @@ def recover(candidate, days, vendor, official, provider, load_snapshot):
     stock = history(candidate["symbol"])
     if not stock or not prices.quotes_match(stock[-1], official.stock[dates[0]]):
         return None
-    proof = prove_history(candidate, snapshot, stock, history("TAIEX"), (raw - cash[dates[1]]) / raw)
+    proof = prove_history(candidate, snapshot, stock, history("TAIEX"), scale)
     if not proof:
         return None
-    proof.update({"ex_date": dates[1], "raw_close": raw, "cash_per_share": cash[dates[1]]})
+    proof.update(extra)
     return prices._signal_close_prices(candidate, days, vendor, official, anchor_evidence=proof)
 
 
 def check_published_inputs(session, candidate_id, row):
     price_proof = (row.get("outcome") or {}).get(prices.PRICE_EVIDENCE) or {}
     basis = price_proof.get("basis_evidence") or {}
-    if basis.get("kind") == "verified_ex_dividend_anchor":
+    if basis.get("kind") in {"verified_ex_dividend_anchor", "verified_ex_rights_anchor"}:
         from sqlalchemy import select
         from ai_stock_sentinel.db.models import DailyRadarCandidate
         snapshot = session.scalar(select(DailyRadarCandidate.input_snapshot).where(

@@ -2,20 +2,27 @@
 from calendar import monthrange
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
 from ai_stock_sentinel.calibration import official_corporate_actions as actions
 from ai_stock_sentinel.calibration import twse_rights_recovery as twse
 from ai_stock_sentinel.calibration.research_prices import INDEX_URL, STOCK_URL, TPEX, TPEX_STOCK_PATH
 from ai_stock_sentinel.db.models import RadarSourceSnapshot, RadarWorkItem
+from ai_stock_sentinel.daily_radar import signal_action_evidence
 from ai_stock_sentinel.daily_radar.rights_terms import read_terms, supported_cash_issue_window
 from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore, fingerprint
 from ai_stock_sentinel.daily_radar.source_work import provider_gate_identity
 from ai_stock_sentinel.daily_radar.work_queue import aware
 
+MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
+REVIEW_RULES_POLICY = "radar-review-rules-v2"
+REVIEW_RULES_REASONS = {
+    "official_corporate_action_in_window", "adjustment_factor_unverified", "signal_price_anchor_mismatch",
+}
 
-def _recorded_cash_issue(db, result, symbol, signal, target):
-    proofs = {p['request_hash']: p for p in result.get('source_observations', [])}
+
+def _recorded_terms_reader(db, result, symbol, signal, target):
+    proofs = {p['request_hash']: p for p in result.get('source_observations') or () if p.get('request_hash')}
 
     def capture(provider, url, params):
         key = fingerprint({'provider': provider, 'url': url, 'params': params, 'parser_version': PARSER_VERSION})
@@ -32,17 +39,27 @@ def _recorded_cash_issue(db, result, symbol, signal, target):
         return capture('tpex', TPEX + path, params)
 
     def terms_for(event):
-        day = date.fromisoformat(event['effective_date'])
-        if symbol.endswith('.TW'):
-            return read_terms(symbol, day, {'權/息': event['notice']}, None, twse_report)
-        # The original collector requested each exchange report by window-clipped month.
-        period = (max(signal, day.replace(day=1)), min(target, day.replace(day=monthrange(day.year, day.month)[1])))
-        rows, receipt = actions._tpex_events(tpex_report, actions.TPEX_DISTRIBUTIONS, period,
-            symbol.split('.')[0], '除權息日期', '代號', ['權/息'])
-        matching = [r for d, r in rows if d == day and r['權/息'] == event['notice']]
-        if len(matching) == 1:
-            return read_terms(symbol, day, matching[0], receipt, None)
+        if event.get("notice") not in {"權", "權息", "除權", "除權息"}:
+            return None
+        try:
+            day = date.fromisoformat(event['effective_date'])
+            if symbol.endswith('.TW'):
+                return read_terms(symbol, day, {'權/息': event['notice']}, None, twse_report)
+            # The original collector requested each exchange report by window-clipped month.
+            period = (max(signal, day.replace(day=1)), min(target, day.replace(day=monthrange(day.year, day.month)[1])))
+            rows, receipt = actions._tpex_events(tpex_report, actions.TPEX_DISTRIBUTIONS, period,
+                symbol.split('.')[0], '除權息日期', '代號', ['權/息'])
+            matching = [r for d, r in rows if d == day and r['權/息'] == event['notice']]
+            if len(matching) == 1:
+                return read_terms(symbol, day, matching[0], receipt, None)
+        except (ValueError, KeyError, TypeError):
+            return None
 
+    return terms_for
+
+
+def _recorded_cash_issue(db, result, symbol, signal, target):
+    terms_for = _recorded_terms_reader(db, result, symbol, signal, target)
     try:
         return any(supported_cash_issue_window(
             row['outcome'].get('official_event_review', {}).get('events'), str(signal), str(target), terms_for,
@@ -51,7 +68,84 @@ def _recorded_cash_issue(db, result, symbol, signal, target):
         return False
 
 
-MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
+def _review_window_events(outcome, signal, target):
+    events = (outcome.get("official_event_review") or {}).get("events") or []
+    if any(not e.get("effective_date") or e.get("start_date", e["effective_date"]) <= target < e["effective_date"]
+           for e in events):
+        return []
+    inside = [e for e in events if signal < e["effective_date"] <= target]
+    if (len({e["effective_date"] for e in inside}) != len(inside)
+            or any(e.get("family") not in {"rights", "reduction"} for e in inside)
+            or len(inside) > 1 and any(e["family"] == "reduction" for e in inside)):
+        return []
+    return inside
+
+
+def _recorded_settleable_action(db, result, symbol, signal, target):
+    if _recorded_cash_issue(db, result, symbol, signal, target):
+        return True
+    terms_for = _recorded_terms_reader(db, result, symbol, signal, target)
+    for row in result.get('after', []):
+        inside = _review_window_events(row.get("outcome") or {}, str(signal), str(target))
+        if not inside:
+            continue
+        scope = {e["effective_date"] for e in inside}
+        terms = {e["effective_date"]: terms_for(e) for e in inside if e["family"] == "rights"}
+        if signal_action_evidence._select_terminal_event(inside, scope, terms, symbol=symbol) is not None:
+            return True
+    return False
+
+
+def _review_rules_replay_due(db, window, scope, result):
+    if (scope.get("review_rules_policy") == REVIEW_RULES_POLICY
+            or result.get("review_rules_policy") == REVIEW_RULES_POLICY):
+        return False
+    symbol = scope.get("symbol", "")
+    if window.reason in {"adjustment_factor_unverified", "signal_price_anchor_mismatch"}:
+        return window.lane == "signal_close" and symbol.endswith(".TW")
+    if window.reason != "official_corporate_action_in_window":
+        return False
+    signal, target = scope.get("signal_date"), scope.get("expected_target_date")
+    start, end = date.fromisoformat(signal), date.fromisoformat(target)
+    terms_for = _recorded_terms_reader(db, result, symbol, start, end)
+    for row in result.get("after", []):
+        outcome = row.get("outcome") or {}
+        inside = _review_window_events(outcome, signal, target)
+        if not inside:
+            continue
+        if len(inside) > 1:
+            if not symbol.endswith(".TW") or not any(e.get("notice") == "權息" for e in inside):
+                continue
+            if window.lane == "signal_close":
+                if _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end):
+                    return True
+            elif window.lane == "next_open":
+                # Legacy reviews may predate detail capture. Only one mixed notice
+                # with separate paid issues can be the next-open distribution replay.
+                companions = [e for e in inside if e.get("notice") != "權息"]
+                if len(companions) == len(inside) - 1 and all(
+                    e.get("notice") == "權" and (terms_for(e) or {}).get("kind") in {None, "cash_rights_issue"}
+                    for e in companions
+                ):
+                    return True
+            continue
+        event, = inside
+        notice = event.get("notice")
+        if window.lane == "next_open":
+            diags = outcome.get("event_validation_diagnostics")
+            if ((event["family"] == "reduction" or notice in {"權", "除權", "權息", "除權息"})
+                    and isinstance(diags, list)
+                    and any(d.get("reason") == "official_corporate_action_unexplained_benchmark" for d in diags)):
+                return True
+            if symbol.endswith(".TW") and notice == "權" and diags == []:
+                return True
+        elif window.lane == "signal_close":
+            if event["family"] == "reduction" or (symbol.endswith(".TWO") and notice == "除權息"):
+                return True
+            if symbol.endswith(".TW") and (notice == "權息"
+                    or notice == "權" and (terms_for(event) or {}).get("kind") == "stock_distribution"):
+                return True
+    return False
 
 
 def _mixed_issue_replay_due(db, scope, result):
@@ -60,16 +154,12 @@ def _mixed_issue_replay_due(db, scope, result):
         return False
     signal, target = scope.get("signal_date"), scope.get("expected_target_date")
     for row in result.get("after", []):
-        events = (row.get("outcome", {}).get("official_event_review") or {}).get("events") or []
-        inside = [e for e in events if signal < e.get("effective_date", "") <= target]
-        if not any(e.get("family") == "rights" and e.get("notice") == "權息" for e in inside):
+        inside = _review_window_events(row.get("outcome") or {}, signal, target)
+        mixed_count = sum(e.get("family") == "rights" and e.get("notice") == "權息" for e in inside)
+        if not mixed_count:
             continue
-        if any(e.get("start_date", e.get("effective_date", "")) <= target < e.get("effective_date", "") for e in events):
-            continue
-        if len({e["effective_date"] for e in inside}) != len(inside):
-            continue
-        if all(e.get("family") == "rights" and (e.get("notice") == "權息" or
-               (e.get("notice") in {"息", "除息"} and isinstance(e.get("cash_dividend"), (int, float))
+        if mixed_count == 1 and all(e.get("family") == "rights" and (e.get("notice") == "權息" or
+               (e.get("notice") == "息" and isinstance(e.get("cash_dividend"), (int, float))
                 and e["cash_dividend"] > 0)) for e in inside):
             return True
         if _recorded_cash_issue(db, result | {"after": [row]}, scope["symbol"], date.fromisoformat(signal), date.fromisoformat(target)):
@@ -120,29 +210,47 @@ def reopen_reviewed_action(db, window, now):
     if not all(scope.get(k) for k in ('symbol', 'signal_date', 'expected_target_date')):
         return
     waits = result.get('source_dependencies') or {}
-    mixed_issue = _mixed_issue_replay_due(db, scope, result)
-    price_wait = window.lane == 'signal_close' and bool(waits) and not scope.get('rights_price_wait_replayed')
-    if not mixed_issue and not price_wait:
+    mixed_issue = window.reason == 'official_corporate_action_in_window' and _mixed_issue_replay_due(db, scope, result)
+    review_rules = _review_rules_replay_due(db, window, scope, result)
+    price_wait = (window.reason == 'official_corporate_action_in_window' and window.lane == 'signal_close'
+                  and bool(waits) and not scope.get('rights_price_wait_replayed'))
+    if not mixed_issue and not review_rules and not price_wait:
         return
     symbol = scope['symbol']
     signal, target = map(date.fromisoformat, (scope['signal_date'], scope['expected_target_date']))
     retry_at = _price_retry_at(db, waits, symbol, signal, target, now)
-    if not mixed_issue and (retry_at is None or not _recorded_cash_issue(db, result, symbol, signal, target)):
+    if (retry_at is not None and window.reason == 'official_corporate_action_in_window'
+            and window.lane == 'signal_close' and not _recorded_settleable_action(db, result, symbol, signal, target)):
+        retry_at = None
+    if not mixed_issue and not review_rules and retry_at is None:
         return
 
     # Decide the retry time before taking one lock. A busy review stays parked.
-    unconsumed = (RadarWorkItem.scope['mixed_issue_policy'].as_string().is_distinct_from(MIXED_ISSUE_POLICY)
-                  if mixed_issue else RadarWorkItem.scope['rights_price_wait_replayed'].as_boolean().is_(None))
+    if review_rules:
+        unconsumed = and_(
+            RadarWorkItem.scope['review_rules_policy'].as_string().is_distinct_from(REVIEW_RULES_POLICY),
+            RadarWorkItem.scope['review_rules_policy_scheduled'].as_string().is_distinct_from(REVIEW_RULES_POLICY),
+        )
+    elif mixed_issue:
+        unconsumed = RadarWorkItem.scope['mixed_issue_policy'].as_string().is_distinct_from(MIXED_ISSUE_POLICY)
+    else:
+        unconsumed = RadarWorkItem.scope['rights_price_wait_replayed'].as_boolean().is_(None)
     locked = db.scalar(select(RadarWorkItem).where(
         RadarWorkItem.id == window.id, RadarWorkItem.state == 'needs_review',
-        RadarWorkItem.reason == 'official_corporate_action_in_window',
+        RadarWorkItem.reason == window.reason,
         RadarWorkItem.attempt_count == window.attempt_count, unconsumed,
     ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
     if locked is None:
         return
-    locked.scope = locked.scope | {'mixed_issue_policy': MIXED_ISSUE_POLICY}
+    updates = {}
+    if mixed_issue:
+        updates['mixed_issue_policy'] = MIXED_ISSUE_POLICY
+    if review_rules:
+        updates['review_rules_policy_scheduled'] = REVIEW_RULES_POLICY
     if retry_at is None:
+        locked.scope = locked.scope | updates
         locked.state, locked.reason, locked.retry_at = 'pending', None, now
     else:
-        locked.scope = locked.scope | {'rights_price_wait_replayed': True}
+        updates['rights_price_wait_replayed'] = True
+        locked.scope = locked.scope | updates
         locked.state, locked.reason, locked.retry_at = 'waiting_provider', 'validation_price_source_unavailable', retry_at

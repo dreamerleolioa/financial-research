@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import date
 import logging
 from fastapi import HTTPException
+from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.calibration.forward_validation_planning import prepare_due_forward_validation
 from ai_stock_sentinel.calibration.price_provider import ForwardPriceUnavailableError
 from ai_stock_sentinel.calibration.runtime_metrics import ForwardValidationMetrics
@@ -25,6 +26,45 @@ from ai_stock_sentinel.daily_radar.validation_preparation import (
 )
 
 logger = logging.getLogger("ai_stock_sentinel.daily_radar.maintenance_router")
+
+
+def _signal_close_terms_can_settle(official, events, dates, symbol):
+    effective_dates = {event["effective_date"] for event in events}
+    if (not events or len(effective_dates) != len(events) or not effective_dates.issubset(dates[1:])
+            or any(event["family"] != "rights" for event in events)):
+        return False
+    if len(events) == 1:
+        return True
+
+    def possible_issue_terms(event):
+        day = event["effective_date"]
+        if day not in official.rights_terms and day in official.unavailable_terms:
+            return {"kind": "cash_rights_issue"}
+        return official.rights_terms.get(day)
+
+    if supported_cash_issue_window(events, dates[0], dates[-1], possible_issue_terms):
+        return True
+    if not symbol.endswith(".TW"):
+        return False
+
+    distributions = 0
+    pending_distribution = False
+    for event in events:
+        day, notice = event["effective_date"], event.get("notice")
+        terms = official.rights_terms.get(day)
+        pending = terms is None and day in official.unavailable_terms
+        kind = (terms or {}).get("kind")
+        if notice == "息" and (number(event.get("cash_dividend")) or 0) > 0:
+            continue
+        if notice == "權" and (kind == "cash_rights_issue" or pending):
+            continue
+        if notice == "權息" and pending:
+            pending_distribution = True
+        elif notice == "權息" and kind == "stock_distribution" and (number(terms.get("cash_per_share")) or 0) > 0:
+            distributions += 1
+        else:
+            return False
+    return distributions == 1 or (distributions == 0 and pending_distribution)
 
 
 def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar, request,
@@ -116,26 +156,34 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
                     continue
             if accepted.reason and row["skip_reason"] in {"missing_future_price", "missing_benchmark"}:
                 reason = accepted.reason
+                event_requires_terms = False
                 if reason == "official_corporate_action_in_window":
                     waiting_for_report = not official.retryable_price_dates.isdisjoint(session_dates)
-                    events = signal_action_evidence.window_events(official.events, list(map(str, days)))
-                    distribution = {}
-                    if len(events) == 1 and events[0]["family"] == "rights" and events[0]["effective_date"] in session_dates:
-                        distribution = official.rights_terms.get(events[0]["effective_date"], {})
-                    cash_distribution = (distribution.get("kind") == "stock_distribution"
-                                         and distribution.get("cash_per_share", 0) > 0)
-                    from ai_stock_sentinel.daily_radar.price_acceptance import vendor_suffix_missing
-                    retry_issue = (waiting_for_report or vendor_suffix_missing(window_prices, days)) and supported_cash_issue_window(
-                        official.events, str(days[0]), str(days[-1]),
-                        lambda event: official.rights_terms.get(event["effective_date"]),
+                    dates = list(map(str, days))
+                    events = signal_action_evidence.window_events(official.events, dates)
+                    settleable_action = (
+                        signal_action_evidence._select_terminal_event(
+                            events, set(dates[1:]), official.rights_terms, symbol=symbol)
+                        is not None
                     )
-                    if retry_issue or (waiting_for_report and cash_distribution):
+                    from ai_stock_sentinel.daily_radar.price_acceptance import vendor_suffix_missing
+                    retry_issue = (
+                        (not official.retryable_price_dates.isdisjoint(session_dates) or vendor_suffix_missing(window_prices, days))
+                        and supported_cash_issue_window(
+                            official.events, str(days[0]), str(days[-1]),
+                            lambda event: official.rights_terms.get(event["effective_date"]),
+                        )
+                    )
+                    if retry_issue or (waiting_for_report and settleable_action):
                         reason = "validation_price_source_unavailable"
+                    elif official.unavailable_terms:
+                        event_requires_terms = _signal_close_terms_can_settle(official, events, dates, symbol)
                 elif not window_prices and price_unavailable and reason in {
                     "adjustment_factor_unverified", "official_validation_price_missing",
                 }:
                     reason = "validation_price_source_unavailable"
-                row = refused_prices(row, reason, official, sessions=days, event_requires_prices=False)
+                row = refused_prices(row, reason, official, sessions=days, event_requires_prices=False,
+                                     event_requires_terms=event_requires_terms)
             elif row["status"] == "validated":
                 row["outcome"]["observation_diagnostic"] = evaluate_observation(
                     candidate, price_series=accepted.stock, benchmark_prices=accepted.benchmark,

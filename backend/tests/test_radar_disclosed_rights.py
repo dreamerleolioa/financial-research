@@ -154,3 +154,34 @@ def test_rights_filing_must_come_from_its_announcement_month():
             {'rows': [notice] if cutoff.month == month else []}, {'month': cutoff.month}))
     assert filing(10)[1] == {'month': 10}
     assert filing(11) is None
+
+
+def test_recover_checks_previous_month_when_disclosure_crosses_month_boundary():
+    from datetime import timedelta
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceEvidence
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    dates = [date(2026, 11, 25), date(2026, 12, 2), date(2026, 12, 3)]
+    def bars(source):
+        return {str(d): {"date": str(d), "open": 1700., "low": 1650., "high": 1730., "close": 1720.,
+                         "price_source": source} for d in dates}
+    stock, index = bars("twse_stock_day"), bars("twse_index_history")
+    ratio = 0.01336617498
+    factor = (1720 + 1217 * ratio) / (1720 * (1 + ratio))
+    vendor = [r | {k: r[k] * (factor if i else 1) for k in ("open", "high", "low", "close")}
+              | {"source_capture": {"snapshot_sha256": "a" * 64}} for i, r in enumerate(stock.values())]
+    notice = ["2345", "智邦", "不適用", "115/12/12", "", "", "115/12/04", "", "", "", "", "",
+              "10,000,000", "1.336617498", "1,217.00", "561,117,897", "115/11/27", "17:12:46", "新台幣10元"]
+    official = OfficialPriceEvidence(stock, index, [], event_coverage=frozenset(stock))
+    candidate = {"symbol": "2345.TW", "record_date": str(dates[0]), "input_snapshot": {"ohlcv": {"close": "1720.00"}}}
+    calls = []
+    def capture(symbol, cutoff):
+        calls.append(cutoff)
+        payload = {"rows": [notice] if cutoff.month == 11 else []}
+        return payload, {"source_url": rights.URL, "snapshot_sha256": fingerprint(payload)}
+
+    result = rights.recover(candidate, dates, vendor, official, capture)
+    assert result is not None and result.reason is None
+    assert calls == [date(2026, 12, 3), date(2026, 11, 30)]
+    assert result.proof["basis_evidence"]["ex_date"] == "2026-12-04"
+    assert [r["close"] for r in result.stock] == [1720.] * len(dates)

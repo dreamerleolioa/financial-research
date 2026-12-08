@@ -53,6 +53,7 @@ class OfficialPriceEvidence:
     price_reports: Mapping = field(default_factory=dict)
     retryable_price_dates: frozenset = frozenset()
     retryable_stock_dates: frozenset = frozenset()
+    cash_issue_detail_payloads: Mapping = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -248,10 +249,17 @@ def _events_cover_window(official, days):
     )
 
 
-def vendor_suffix_missing(rows, sessions):
+def vendor_missing_suffix_length(rows, sessions):
+    """Count trailing sessions without a quote; conflicts or interior gaps have no valid suffix."""
     dates = list(map(str, sessions))
     indexed = _provider_index(rows, set(dates))
-    return indexed is not None and len(indexed) < len(dates) and set(indexed) == set(dates[:len(indexed)])
+    if indexed is None or set(indexed) != set(dates[:len(indexed)]):
+        return None
+    return len(dates) - len(indexed)
+
+
+def vendor_suffix_missing(rows, sessions):
+    return bool(vendor_missing_suffix_length(rows, sessions))
 
 
 def accept_signal_close_prices(candidate, sessions, adjusted_rows, official):
@@ -277,7 +285,8 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
 
     if _events_cover_window(official, dates[1:]) and _cash_dividends(official.events, set(dates[1:])) is None:
         from ai_stock_sentinel.daily_radar.rights_prices import accept_rights_prices
-        return (accept_rights_prices(candidate, sessions, adjusted_rows, official, basis="signal_close")
+        return (accept_rights_prices(candidate, sessions, adjusted_rows, official, basis="signal_close",
+                                     anchor_evidence=anchor_evidence)
                 or AcceptedPrices(reason="official_corporate_action_in_window"))
     if 0 < len(adjusted) < len(dates) and set(adjusted) == set(dates[:len(adjusted)]):
         return AcceptedPrices(reason="validation_price_source_unavailable")
@@ -375,11 +384,11 @@ def same_official_inputs_without_vendor(saved, incoming):
             and official(saved) == official(incoming))
 
 
-def refused_prices(row, reason, official=None, *, sessions=(), event_requires_prices=True):
+def refused_prices(row, reason, official=None, *, sessions=(), event_requires_prices=True, event_requires_terms=True):
     outcome = {"expected_target_date": row.get("target_date") or row.get("outcome", {}).get("expected_target_date")}
     needs_price = (reason in {"official_validation_price_missing", "official_validation_events_unverified"}
                    or event_requires_prices and reason == "official_corporate_action_in_window")
-    if (reason == "official_corporate_action_in_window" and official is not None
+    if (reason == "official_corporate_action_in_window" and event_requires_terms and official is not None
             and getattr(official, 'unavailable_terms', frozenset()).intersection(map(str, sessions))):
         reason = "validation_price_source_unavailable"
     if official is not None and needs_price and getattr(official, "unavailable_dates", frozenset()).intersection(map(str, sessions)):
@@ -631,9 +640,10 @@ class OfficialPriceCollector:
         from ai_stock_sentinel.daily_radar.rights_terms import read_terms
         from ai_stock_sentinel.calibration.research_prices import ResearchSourceError
         terms, unavailable_terms = {}, set()
+        cash_issue_detail_payloads = {}
 
         def record_rights(ticker, day, row, source):
-            if row.get("權/息") == "權息" and self.return_basis != "signal_close":
+            if row.get("權/息") in {"權息", "除權息"} and self.return_basis != "signal_close":
                 return
             try:
                 result = read_terms(ticker, day, row, source, self.capture_twse_report,
@@ -651,8 +661,15 @@ class OfficialPriceCollector:
                 return  # Unsupported or contradictory terms retain the original gap.
             if result:
                 terms[str(day)] = result
-                if ticker.endswith(".TW") and result["kind"] == "stock_distribution":
-                    self._capture_event_detail(day, result["source"])
+                if ticker.endswith(".TW"):
+                    if result["kind"] == "stock_distribution":
+                        self._capture_event_detail(day, result["source"])
+                    elif result["kind"] == "cash_rights_issue":
+                        # Mixed-action replay needs the raw detail. Ordinary price locks
+                        # already fingerprint its receipt in rights_terms.
+                        url = result["source"].get("source_url")
+                        if url and url in self.detail_payloads:
+                            cash_issue_detail_payloads[url] = self.detail_payloads[url]
 
         def add_unavailable(first, last):
             days = {str(first + timedelta(days=i)) for i in range((last - first).days + 1)}
@@ -689,8 +706,12 @@ class OfficialPriceCollector:
                                        record_rights=record_rights)
             except LostLease:
                 raise
-            except (SourceDependencyBusy, ValueError, RuntimeError, OSError):
-                add_unavailable(first, last)
+            except (SourceDependencyBusy, ValueError, RuntimeError, OSError) as exc:
+                missing = add_unavailable(first, last)
+                if isinstance(exc, (SourceDependencyBusy, OSError)) or (
+                    isinstance(exc, ResearchSourceError) and exc.retryable
+                ):
+                    retryable_prices.update(missing)
                 continue
             events.extend(month_events)
             sources.extend(self.sources)
@@ -704,7 +725,8 @@ class OfficialPriceCollector:
                                      unavailable_terms=frozenset(unavailable_terms), partial_stock_dates=partial_stock_dates,
                                      price_reports=getattr(self.provider, "twse_price_reports", {}),
                                      retryable_price_dates=frozenset(retryable_prices),
-                                     retryable_stock_dates=frozenset(retryable_stock))
+                                     retryable_stock_dates=frozenset(retryable_stock),
+                                     cash_issue_detail_payloads=cash_issue_detail_payloads)
 
     def recover_signal_basis(self, reason, candidate, days, vendor, official, load_snapshot=None):
         from ai_stock_sentinel.daily_radar import disclosed_rights
