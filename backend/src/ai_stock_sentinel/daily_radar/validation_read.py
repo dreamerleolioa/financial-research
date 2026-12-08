@@ -15,7 +15,7 @@ from ai_stock_sentinel.daily_radar.observation_validation import (
     observation_report, strategy_cohort,
 )
 from ai_stock_sentinel.daily_radar.trading_calendar import (
-    CalendarEvidenceIndex, stored_calendars, check_outcome_calendars,
+    CalendarEvidenceIndex, MaturityCalendar, stored_calendars, check_outcome_calendars,
 )
 from ai_stock_sentinel.daily_radar.pool_quality import pool_comparisons
 from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_VALIDATION_WINDOWS
@@ -25,6 +25,8 @@ from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarObservationStats, DailyRadarValidationCohort, DailyRadarValidationResponse,
 )
 
+MAX_EFFECTIVE_CALENDAR_LAG_DAYS = 14
+
 
 def read_observation_validation(session: Session, *, market: str, as_of_date: date,
                                 lookback_days: int) -> DailyRadarValidationResponse:
@@ -33,45 +35,34 @@ def read_observation_validation(session: Session, *, market: str, as_of_date: da
     # price histories and private context that this read surface does not need.
     # Use the same bounded SQL projection as evaluation and work identities;
     # report-only projections cannot establish which inputs produced a result.
-    candidates = forward_validation_candidates_from_runs(
-        session, market=market, start_date=start, end_date=as_of_date, comparable_pool_only=True)
     windows = DAILY_RADAR_VALIDATION_WINDOWS
-    outcomes = persisted_forward_validation_outcomes(
-        session, candidates, windows=windows, as_of_date=as_of_date)
-    outcomes = [row for row in outcomes
-                if (evaluated := parse_date(row.get("evaluation_as_of_date"))) is None or evaluated <= as_of_date]
-    research_outcomes = persisted_forward_validation_outcomes(
-        session, candidates, windows=windows, as_of_date=as_of_date,
-        validation_version=RESEARCH_VALIDATION_VERSION)
-    research_outcomes = [row for row in research_outcomes
-        if (evaluated := parse_date(row.get("evaluation_as_of_date"))) is None or evaluated <= as_of_date]
-    benchmark = []
-    # Price availability cannot certify missing outcomes as immature, including
-    # when old or conflicting calendar evidence cannot cover today's cutoff.
-    calendar_days = research_calendar_days = set()
-    calendar_through = None
-    calendar_usable = research_calendar_usable = False
-    evidence = CalendarEvidenceIndex(stored_calendars(session, as_of_date=as_of_date))
+    with session.no_autoflush:
+        candidates = forward_validation_candidates_from_runs(
+            session, market=market, start_date=start, end_date=as_of_date, comparable_pool_only=True)
+        revisions = {}
+        read_options = dict(windows=windows, as_of_date=as_of_date, evaluated_by_cutoff=True,
+                            summary_fields_only=True, candidate_revisions=revisions)
+        outcomes = persisted_forward_validation_outcomes(session, candidates, **read_options)
+        research_outcomes = persisted_forward_validation_outcomes(
+            session, candidates, validation_version=RESEARCH_VALIDATION_VERSION, **read_options)
+        evidence = CalendarEvidenceIndex(stored_calendars(session, as_of_date=as_of_date))
     official = evidence.latest()
-    if official is not None:
-        calendar_days = research_calendar_days = set(official.sessions)
-        calendar_through = max(calendar_days, default=None)
-        # A complete proof through yesterday can establish saved targets, but
-        # cannot establish that a missing result is still immature today.
-        calendar_usable = research_calendar_usable = official.through >= as_of_date
-        # Only observation maturity consumes these synthetic date markers;
-        # performance continues to use persisted, independently checked prices.
-        benchmark = [{"date": str(d), "close": 1} for d in official.sessions]
+    calendar_usable = (
+        official is not None
+        and not evidence.has_conflicting_newer_than(official.through)
+        and (as_of_date - official.through).days <= MAX_EFFECTIVE_CALENDAR_LAG_DAYS
+    )
+    effective_as_of_date = min(as_of_date, official.through) if calendar_usable else None
+    calendar = (MaturityCalendar((day for day in official.sessions if day <= effective_as_of_date),
+                                 effective_as_of_date=effective_as_of_date, as_of_date=as_of_date)
+                if calendar_usable else None)
     outcomes, close_invalid = check_outcome_calendars(outcomes, evidence)
     research_outcomes, research_invalid = check_outcome_calendars(research_outcomes, evidence)
     calendar_invalid = close_invalid + research_invalid
-    report = observation_report(candidates, outcomes, windows, as_of_date=as_of_date,
-                                benchmark_prices=benchmark if calendar_usable else None)
+    report = observation_report(candidates, outcomes, windows, as_of_date=as_of_date, calendar=calendar)
     from ai_stock_sentinel.daily_radar.reviewed_publication_close import performance_rows
-    comparisons = pool_comparisons(candidates, performance_rows(candidates,outcomes), windows,
-                                   calendar=sorted(calendar_days) if calendar_usable else None)
-    research_comparisons = research_pool_comparisons(candidates, research_outcomes, windows,
-        calendar=sorted(research_calendar_days) if research_calendar_usable else None)
+    comparisons = pool_comparisons(candidates, performance_rows(candidates, outcomes), windows, calendar=calendar)
+    research_comparisons = research_pool_comparisons(candidates, research_outcomes, windows, calendar=calendar)
     dates_by_strategy = {}
     for candidate in candidates:
         if candidate["selection_status"] == "selected":
@@ -97,7 +88,8 @@ def read_observation_validation(session: Session, *, market: str, as_of_date: da
     return DailyRadarValidationResponse(
         diagnostic_version=OBSERVATION_DIAGNOSTIC_VERSION, as_of_date=as_of_date,
         sample_start_date=start, sample_end_date=as_of_date, lookback_days=lookback_days,
-        calendar_through_date=calendar_through if calendar_usable or official is not None else None,
+        calendar_through_date=official.sessions[-1] if official and official.sessions else None,
+        effective_as_of_date=effective_as_of_date,
         last_evaluated_date=max(evaluated_dates, default=None), default_cohort_id=default_id, cohorts=cohorts,
         calendar_invalid_windows=calendar_invalid,
     )

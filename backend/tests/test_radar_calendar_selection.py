@@ -111,20 +111,23 @@ def test_disjoint_proofs_cannot_be_spliced_into_a_complete_window(db, basis):
 
 
 @pytest.mark.parametrize('basis', ['signal_close', 'next_open'])
-@pytest.mark.parametrize('current', [False, True])
-def test_maturity_requires_current_proof_and_is_independent_of_uncovered_old_cohorts(db, basis, current):
+@pytest.mark.parametrize('lag', [0, 1, 14, 15])
+def test_recent_calendar_covers_new_signals_independently_of_uncovered_old_cohorts(db, basis, lag):
     partial_start(db, basis)
-    if not current:
-        db.scalar(select(DailyRadarPreparedRun)).step_statuses = {tc.CALENDAR_STEP: calendar(SIGNAL, DAY-timedelta(days=1)).payload()}
+    through = DAY - timedelta(days=lag)
+    db.scalar(select(DailyRadarPreparedRun)).step_statuses = {tc.CALENDAR_STEP: calendar(SIGNAL, through).payload()}
     add_candidate(db, add_run(db, OLD), symbol='2317.TW', selection='uncovered')
     add_candidate(db, add_run(db, DAY), symbol='2303.TW', selection='latest')
     db.commit()
-    body = cohort_body(read_body(db), 'latest')
+    response = read_body(db)
+    assert response['effective_as_of_date'] == (str(through) if lag <= 14 else None)
+    body = cohort_body(response, 'latest')
     for window in WINDOWS:
         stats = selected(body, basis, window)
         assert stats['evaluated_count'] == 0
-        assert stats['immature_count'] == int(current)
-        assert stats['missing_outcome_count'] == int(not current)
+        assert stats['immature_count'] == int(lag <= 14)
+        assert stats['missing_outcome_count'] == int(lag > 14)
+        assert selected(cohort_body(response, 'uncovered'), basis, window)['immature_count'] == 0
 
 
 @pytest.mark.parametrize('saved_state', ['validated', 'missing_diagnostic', 'skipped', 'absent'])
@@ -213,6 +216,12 @@ def test_same_proof_normalization_does_not_grow_with_outcome_count(monkeypatch, 
         'status': 'validated', 'validation_version': FORWARD_VALIDATION_VERSION,
         'outcome': {'validation_window': identity(SIGNAL, days, 'signal_close')}}
     rows = [template | {'candidate_id': i} for i in range(size)]
+    from ai_stock_sentinel.daily_radar import window_identity
+    hashes = []
+    def counted_identity(signal, sessions, basis):
+        hashes.append((signal, len(sessions), basis))
+        return identity(signal, sessions, basis)
+    monkeypatch.setattr(window_identity, 'identity', counted_identity)
     original, calls = tc.check_outcome_calendar, []
     def count(rows, sessions, **kwargs):
         calls.append(len(rows))
@@ -221,6 +230,7 @@ def test_same_proof_normalization_does_not_grow_with_outcome_count(monkeypatch, 
     checked, gaps = tc.check_outcome_calendars(rows, tc.CalendarEvidenceIndex([cal]))
     assert checked == rows and not gaps
     assert calls == [size]
+    assert hashes == [(SIGNAL, 5, 'signal_close')]
 
 
 def test_batched_projection_preserves_rows_gaps_duplicates_and_order(monkeypatch):

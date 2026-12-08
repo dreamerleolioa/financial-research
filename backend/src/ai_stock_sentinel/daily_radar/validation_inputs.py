@@ -51,7 +51,7 @@ def bind_validation_inputs(candidates, rows):
             for row in rows]
 
 
-def validation_inputs_match(candidate, row):
+def validation_inputs_match(candidate, row, *, revisions=None):
     payload = row.get('outcome') or {}
     if not isinstance(payload, Mapping):
         return False
@@ -60,16 +60,23 @@ def validation_inputs_match(candidate, row):
         # Legacy terminal skips have no return to certify. Their current signal
         # date/event/window evidence is checked by terminal_integrity separately.
         return row.get('status') != 'validated' and row.get('skip_reason') != UNVERIFIED
-    return (isinstance(proof, Mapping) and proof.get('version') == VERSION
-            and proof.get('candidate_revision') == validation_candidate_revision(candidate))
+    if not isinstance(proof, Mapping) or proof.get('version') != VERSION:
+        return False
+    if revisions is None:
+        return proof.get('candidate_revision') == validation_candidate_revision(candidate)
+    key = candidate_key(candidate)
+    if key not in revisions:
+        revisions[key] = validation_candidate_revision(candidate)
+    return proof.get('candidate_revision') == revisions[key]
 
 
-def checked_validation_inputs(candidates, rows):
+def checked_validation_inputs(candidates, rows, *, revisions=None):
+    revisions = {} if revisions is None else revisions
     by_key = {candidate_key(c): c for c in candidates}
     checked = []
     for row in rows:
         key = candidate_key(dict(row) | {'record_date': row.get('signal_date')})
-        if key not in by_key or not validation_inputs_match(by_key[key], row):
+        if key not in by_key or not validation_inputs_match(by_key[key], row, revisions=revisions):
             row = dict(row) | {'status': 'skipped', 'skip_reason': UNVERIFIED}
         checked.append(row)
     return checked

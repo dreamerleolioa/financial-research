@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   fetchDailyRadarValidation,
   fetchLatestDailyRadarRun,
@@ -15,7 +15,8 @@ export function useDailyRadarValidationQuery(enabled: boolean, lookbackDays = 90
     queryKey: [...dailyRadarKeys.validation, lookbackDays],
     queryFn: ({ signal }) => fetchDailyRadarValidation(signal, lookbackDays),
     enabled,
-    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+    staleTime: 300_000,
     retry: 1,
   });
 }

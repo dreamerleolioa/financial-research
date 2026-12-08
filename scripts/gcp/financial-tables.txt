@@ -16,6 +16,7 @@ public.daily_radar_candidates
 public.daily_radar_forward_validation_results
 public.daily_radar_prepared_runs
 public.daily_radar_runs
+public.daily_radar_validation_read_snapshots
 public.fundamental_backfill_jobs
 public.phase1_avwap_snapshots
 public.portfolio_account_settings

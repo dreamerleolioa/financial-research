@@ -4,7 +4,7 @@ Persisted JSON is used by reads/scoring; only the preparation/maintenance provid
 performs HTTP. Calendar coverage includes closed dates, not just price dates.
 """
 from dataclasses import dataclass
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from datetime import date, timedelta
 import re
 
@@ -113,16 +113,33 @@ class CalendarUnavailableError(RuntimeError):
     pass
 
 
-def pending_window_is_immature(row, *, signal, window, sessions):
-    """Only absent/explicitly pending results may use current maturity evidence.
+class MaturityCalendar:
+    """Session membership and cutoffs shared by all groups of a single report."""
+    def __init__(self, sessions, *, effective_as_of_date=None, as_of_date=None):
+        self.session_set = frozenset(sessions)
+        self.days = tuple(sorted(self.session_set))
+        self.effective_as_of_date = effective_as_of_date
+        self.as_of_date = as_of_date
 
-    The caller supplies sessions only when trusted coverage reaches its cutoff.
-    Saved successes, diagnostic gaps and genuine failures remain visible even
-    when a newer, narrower calendar cannot establish their complete window.
-    """
+    @classmethod
+    def for_sessions(cls, sessions):
+        if sessions is None or isinstance(sessions, cls):
+            return sessions
+        return cls(sessions)
+
+
+def pending_window_is_immature(row, *, signal, window, sessions):
+    """Only absent or explicitly pending rows can be excluded as immature."""
     pending = row is None or (row.get("status") == "skipped" and row.get("skip_reason") == "window_not_mature")
-    return (pending and sessions is not None and signal in sessions
-            and sum(day > signal for day in sessions) < window)
+    if not pending or sessions is None or signal is None:
+        return False
+    calendar = MaturityCalendar.for_sessions(sessions)
+    if signal in calendar.session_set:
+        return len(calendar.days) - bisect_right(calendar.days, signal) < window
+    # Beyond the latest proof even daily openings cannot mature this window.
+    return (calendar.effective_as_of_date is not None and calendar.as_of_date is not None
+            and calendar.effective_as_of_date < signal <= calendar.as_of_date
+            and (calendar.as_of_date - signal).days < window)
 
 
 def require_calendar(provider, *, start_date, end_date):
@@ -176,7 +193,17 @@ def stored_calendars(session, *, as_of_date=None):
 
 def stored_calendar_evidence(session, *, as_of_date=None):
     """Include the source date that controls visibility at each evaluation cutoff."""
-    if not inspect(session.connection()).has_table(DailyRadarPreparedRun.__tablename__):
+    from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
+    from ai_stock_sentinel.db.models import RadarWorkItem
+    inspector = inspect(session.connection())
+    if durable_enabled():
+        tables = set(inspector.get_table_names())
+        prepared = DailyRadarPreparedRun.__tablename__ in tables
+        work_items = RadarWorkItem.__tablename__ in tables
+    else:
+        prepared = inspector.has_table(DailyRadarPreparedRun.__tablename__)
+        work_items = False
+    if not prepared:
         return []
     query = select(DailyRadarPreparedRun.run_date, DailyRadarPreparedRun.step_statuses[CALENDAR_STEP].as_json()).where(DailyRadarPreparedRun.market == "TW")
     if as_of_date is not None:
@@ -192,21 +219,17 @@ def stored_calendar_evidence(session, *, as_of_date=None):
             continue
         if calendar.through <= source_date and (as_of_date is None or calendar.through <= as_of_date):
             evidence.append((source_date, calendar))
-    from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
-    if durable_enabled():
-        from ai_stock_sentinel.db.models import RadarWorkItem
-        if inspect(session.connection()).has_table(RadarWorkItem.__tablename__):
-            query = select(RadarWorkItem.run_date, RadarWorkItem.result).where(RadarWorkItem.stage == 'calendar', RadarWorkItem.state == 'ready')
-            if as_of_date is not None:
-                query = query.where(RadarWorkItem.run_date <= as_of_date)
-            saved = session.execute(query)
-            for source_date, result in saved:
-                try:
-                    calendar = TradingCalendar.parse(result['calendar'])
-                    if source_date is not None and calendar.through <= source_date and (as_of_date is None or calendar.through <= as_of_date):
-                        evidence.append((source_date, calendar))
-                except (ValueError, TypeError, KeyError):
-                    continue
+    if work_items:
+        query = select(RadarWorkItem.run_date, RadarWorkItem.result).where(RadarWorkItem.stage == 'calendar', RadarWorkItem.state == 'ready')
+        if as_of_date is not None:
+            query = query.where(RadarWorkItem.run_date <= as_of_date)
+        for source_date, result in session.execute(query):
+            try:
+                calendar = TradingCalendar.parse(result['calendar'])
+                if source_date is not None and calendar.through <= source_date and (as_of_date is None or calendar.through <= as_of_date):
+                    evidence.append((source_date, calendar))
+            except (ValueError, TypeError, KeyError):
+                continue
     return evidence
 
 
@@ -267,6 +290,9 @@ class CalendarEvidenceIndex:
         return max((c for c in self._ordered if id(c) not in self._invalid),
             key=lambda c: (c.through, -c.start.toordinal()), default=None)
 
+    def has_conflicting_newer_than(self, through: date) -> bool:
+        return any(c.through > through and id(c) in self._invalid for c in self._ordered)
+
 
 def check_outcome_calendars(outcomes, evidence):
     """Project outcomes by proof, normalizing each calendar once per batch."""
@@ -297,23 +323,32 @@ def check_outcome_calendar(outcomes, sessions, *, covered_through=None):
     None means unavailable evidence; an empty sequence is a known calendar.
     """
     from ai_stock_sentinel.calibration.forward_validation import parse_date
-    days = sorted(set(sessions)) if sessions is not None else None
+    from ai_stock_sentinel.daily_radar import window_identity
+    day_set = set(sessions or ())
+    days = sorted(day_set)
+    expected_windows = {}
     checked, invalid = [], []
     for row in outcomes:
         reason = None
         if row["status"] == "validated":
-            if days is None or (covered_through is not None and any(
-                    day is not None and day > covered_through for day in
-                    (parse_date(row['signal_date']), parse_date(row.get('target_date'))))):
+            signal, target = parse_date(row["signal_date"]), parse_date(row.get("target_date"))
+            if sessions is None or (covered_through is not None and any(
+                    day is not None and day > covered_through for day in (signal, target))):
                 reason = 'official_calendar_unavailable'
             else:
-                from ai_stock_sentinel.daily_radar.window_identity import window_error
-                signal, target = parse_date(row["signal_date"]), parse_date(row.get("target_date"))
-                expected = [d for d in days if signal is not None and d > signal][:int(row["window_days"])]
-                error = (window_error(row, signal=signal, sessions=expected,
-                    basis='next_open' if row['validation_version'].startswith('daily-radar-next-open') else 'signal_close')
-                    if signal in days and len(expected) == row['window_days'] else None)
-                if signal not in days or len(expected) != row["window_days"] or target != expected[-1] or error:
+                window = row["window_days"]
+                basis = 'next_open' if row['validation_version'].startswith('daily-radar-next-open') else 'signal_close'
+                key = (signal, window, basis)
+                if key not in expected_windows:
+                    expected_windows[key] = None
+                    if signal in day_set and window > 0:
+                        start = bisect_right(days, signal)
+                        if start + window <= len(days):
+                            dates = [str(day) for day in days[start:start + window]]
+                            expected_windows[key] = (window_identity.identity(signal, dates, basis), dates)
+                expected = expected_windows[key]
+                if (expected is None or str(target) != expected[0]["target_date"]
+                        or window_identity.expected_window_error(row, *expected)):
                     reason = "historical_window_calendar_mismatch"
         if reason:
             invalid.append({"candidate_id":row["candidate_id"],"window_days":row["window_days"],

@@ -226,15 +226,35 @@ def run(*, endpoint, token, run_date, output_dir, request=None, sleep=time.sleep
     return int(bool(failed))
 
 
+def warm_snapshots(root, token, run_date):
+    payload = {"market": "TW"}
+    if run_date is not None:
+        payload["as_of_date"] = run_date
+    try:
+        with request_deadline(60):
+            response = post(root.rstrip("/") + "/internal/daily-radar/validation/warm-snapshots",
+                            token, payload, timeout=60)
+        if response.get("status") != "completed":
+            raise ValueError("snapshot_warm_incomplete")
+    except Exception as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
+        print(f"Warning: validation snapshot warm failed ({type(exc).__name__})", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-date", type=date.fromisoformat, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--return-basis", choices=("both", "signal_close", "next_open"), default="both")
     args = parser.parse_args()
-    return run(endpoint=os.environ["ZEABUR_BACKEND_URL"].rstrip("/") + "/internal/daily-radar/forward-validation/run",
-               token=os.environ["DAILY_RADAR_INTERNAL_TOKEN"], run_date=str(args.run_date), output_dir=args.output_dir,
-               return_bases=("signal_close", "next_open") if args.return_basis == "both" else (args.return_basis,))
+    root = os.environ["ZEABUR_BACKEND_URL"].rstrip("/")
+    token = os.environ["DAILY_RADAR_INTERNAL_TOKEN"]
+    result = run(endpoint=root + "/internal/daily-radar/forward-validation/run",
+                 token=token, run_date=str(args.run_date), output_dir=args.output_dir,
+                 return_bases=("signal_close", "next_open") if args.return_basis == "both" else (args.return_basis,))
+    warm_snapshots(root, token, str(args.run_date))
+    return result
 
 
 if __name__ == "__main__":

@@ -11,21 +11,15 @@ from sqlalchemy import func, select
 from ai_stock_sentinel.calibration.forward_validation import (
     OHLC_PRICE_FIELDS, candidate_key, number, parse_date, price_conflict_fields,
 )
+from ai_stock_sentinel.daily_radar.pool_quality import (
+    EXCLUDED_MARKET_EVENT_REASONS, STRATEGY_FIELDS, coverage_fields, strategy_cohort,
+)
 from ai_stock_sentinel.daily_radar.repository import PUBLIC_RUN_STATUSES
-from ai_stock_sentinel.daily_radar.trading_calendar import pending_window_is_immature
+from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar, pending_window_is_immature
 from ai_stock_sentinel.db.models import DailyRadarCandidate, DailyRadarRun
 
 OBSERVATION_DIAGNOSTIC_VERSION = "daily-radar-observation-v1"
-STRATEGY_FIELDS = ("scoring_version", "rule_version", "config_version", "selection_version")
 EVENT_STATUSES = frozenset({"confirmed", "invalidated", "unconfirmed"})
-
-
-def strategy_cohort(candidate: Mapping[str, Any]) -> tuple[str, ...]:
-    snapshot = candidate.get("input_snapshot") or {}
-    versions = snapshot.get("versions") or {}
-    return tuple(str(versions.get(field) or "unknown") for field in STRATEGY_FIELDS[:3]) + (
-        str(snapshot.get("selection_version") or "legacy"),
-    )
 
 
 def canonical_radar_run_ids(*, market: str, start_date: date | None = None,
@@ -177,7 +171,8 @@ def complete_window_diagnostic(candidate, diagnostic, sessions):
 
 def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]],
                        windows: Sequence[int], *, as_of_date: date | None,
-                       benchmark_prices: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+                       benchmark_prices: Sequence[Mapping[str, Any]] | None = None,
+                       calendar: MaturityCalendar | None = None) -> dict[str, Any]:
     """Fix daily ranks before joining outcomes; never backfill an absent top-ranked result."""
     by_day = defaultdict(list)
     for candidate in candidates:
@@ -190,10 +185,11 @@ def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequen
         pool_complete = not expected_counts or expected_counts == {len(rows)}
         for rank, candidate in enumerate(rows, 1):
             cohorts[strategy_cohort(candidate)].append((candidate, rank, pool_complete))
-    calendar = None if benchmark_prices is None else sorted({day for row in benchmark_prices
-        if (day := parse_date(row.get("date"))) is not None
-        and (as_of_date is None or day <= as_of_date)
-        and (close := number(row.get("close"))) is not None and close > 0})
+    if calendar is None and benchmark_prices is not None:
+        calendar = MaturityCalendar(day for row in benchmark_prices
+            if (day := parse_date(row.get("date"))) is not None
+            and (as_of_date is None or day <= as_of_date)
+            and (close := number(row.get("close"))) is not None and close > 0)
     by_candidate = {(candidate_key(dict(row) | {"record_date": row.get("signal_date")}),
                      int(row["window_days"])): row for row in outcomes}
     result = []
@@ -215,7 +211,9 @@ def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequen
 def _summarize(ranked, outcomes, window, calendar):
     statuses, missing = Counter(), Counter()
     diagnostics, evaluated_candidates = [], []
+    benchmarks = set()
     missing_outcomes = missing_diagnostics = skipped = immature = repeats = 0
+    excluded_events = excluded_skipped = 0
     for c, _rank, _pool_complete in ranked:
         origin = c.get("observation_origin") or {}
         signal = parse_date(c.get("record_date"))
@@ -237,15 +235,22 @@ def _summarize(ranked, outcomes, window, calendar):
             from ai_stock_sentinel.daily_radar.reviewed_publication_close import has_suspended_target
             if has_suspended_target(c,row,row.get("target_date")):
                 statuses["target_session_suspended"] += 1
+                excluded_events += 1
+                if row["status"] == "skipped":
+                    skipped += 1
+                    excluded_skipped += 1
                 continue
         if row.get("status") != "validated":
             skipped += 1
             missing[str(row.get("skip_reason") or "validation_not_available")] += 1
+            if row.get("skip_reason") in EXCLUDED_MARKET_EVENT_REASONS:
+                excluded_events += 1
+                excluded_skipped += 1
             continue
         # The current first signal cannot reuse a diagnostic that was computed
         # as a repeat of an older, now invalidated/superseded public origin.
         if (diagnostic.get("version") != OBSERVATION_DIAGNOSTIC_VERSION
-                or diagnostic.get("status") == "not_first_observation"
+                or diagnostic.get("status") in ("not_first_observation", "target_session_suspended")
                 or (diagnostic.get("first_seen_date") is not None
                     and parse_date(diagnostic["first_seen_date"]) != first)):
             missing_diagnostics += 1
@@ -254,11 +259,16 @@ def _summarize(ranked, outcomes, window, calendar):
         if diagnostic.get("missing_reason"):
             missing[str(diagnostic["missing_reason"])] += 1
         if diagnostic.get("status") in EVENT_STATUSES:
+            benchmarks.add(row.get("benchmark_symbol"))
             diagnostics.append(diagnostic)
             evaluated_candidates.append(c)
     n = len(diagnostics)
     pool_complete = all(complete for _c, _rank, complete in ranked)
-    complete = pool_complete and not (missing_outcomes or missing_diagnostics or skipped or statuses["insufficient_data"])
+    gaps = missing_outcomes + missing_diagnostics + skipped - excluded_skipped + statuses["insufficient_data"]
+    benchmark_ok = len(benchmarks) <= 1
+    coverage = coverage_fields(evaluated=n, evaluable=n + gaps, data_gaps=gaps,
+                               excluded_events=excluded_events, comparable=pool_complete and benchmark_ok)
+    display = coverage["coverage_status"] in ("complete", "partial")
     confirmed = [d for d in diagnostics if d["status"] == "confirmed"]
     return {
         "candidate_ids": [c.get("candidate_id") for c, _rank, _complete in ranked],
@@ -270,9 +280,9 @@ def _summarize(ranked, outcomes, window, calendar):
         "immature_observation_count": immature, "excluded_repeat_count": repeats,
         "ranking_pool_complete": pool_complete,
         "skipped_validation_count": skipped, "status_counts": dict(sorted(statuses.items())),
-        "missing_reasons": dict(sorted(missing.items())), "coverage_complete": complete,
-        "confirmation_rate": statuses["confirmed"] / n if n and complete else None,
-        "invalidation_rate": statuses["invalidated"] / n if n and complete else None,
+        "missing_reasons": dict(sorted(missing.items())), **coverage,
+        "confirmation_rate": statuses["confirmed"] / n if display else None,
+        "invalidation_rate": statuses["invalidated"] / n if display else None,
         "mean_lead_trading_days": _mean([d["lead_trading_days"] for d in confirmed]),
         "mean_waiting_max_adverse_excursion_pct": _mean([d["waiting_max_adverse_excursion_pct"] for d in diagnostics]),
         "means_scope": "evaluated_first_observations_only",

@@ -62,7 +62,8 @@ def add_candidate(session, run, symbol="2330.TW", *, score=90, selection="v1", s
     return row
 
 
-def add_result(session, row, *, status="confirmed", diagnostic=True, window=5, version=FORWARD_VALIDATION_VERSION):
+def add_result(session, row, *, status="confirmed", diagnostic=True, window=5,
+               version=FORWARD_VALIDATION_VERSION, benchmark_symbol="TAIEX"):
     payload = {"forward_return_pct": 2, "secret": "DO_NOT_EXPOSE"}
     if diagnostic:
         payload["observation_diagnostic"] = {
@@ -72,7 +73,7 @@ def add_result(session, row, *, status="confirmed", diagnostic=True, window=5, v
         }
     result = DailyRadarForwardValidationResult(candidate_id=row.id, window_days=window,
         validation_version=version, status="validated", signal_date=row.run.run_date,
-        target_date=date(2026, 6, 8), benchmark_symbol="TAIEX",
+        target_date=date(2026, 6, 8), benchmark_symbol=benchmark_symbol,
         evaluation_as_of_date=date(2026, 6, 8), outcome=payload)
     session.add(result)
     certify_results(session, [result])
@@ -128,6 +129,28 @@ def add_calendar(session):
 
 def groups(body, window="5", cohort=0):
     return body["cohorts"][cohort]["windows"][window]
+
+
+def test_newer_conflicting_calendars_block_older_maturity_fallback(storage):
+    from radar_calendar_support import calendar
+
+    session, client, _ = storage
+    add_candidate(session, add_run(session, date(2026, 6, 19)))
+    for day in (22, 29, 30):
+        through = date(2026, 6, day)
+        closed = (date(2026, 6, 25),) if day == 29 else ()
+        proof = calendar(date(2026, 6, 1), through, closed=closed)
+        session.add(DailyRadarPreparedRun(run_date=through, market="TW", selected_symbols=[], universe=[],
+            step_statuses={"validation-calendar": proof.payload()}))
+    session.commit()
+
+    response = client.get("/daily-radar/validation?as_of_date=2026-06-30")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["effective_as_of_date"] is None
+    stats = groups(body)["all_selected"]
+    assert stats["immature_observation_count"] == 0
+    assert stats["data_gap_count"] == 1
 
 
 def add_long_research_history(session, *, lookback, window, paired_count, gap=False):
@@ -284,7 +307,9 @@ def test_public_research_comparison_separates_versions_and_is_read_only(storage)
     assert research["validation_version"] == RESEARCH_VALIDATION_VERSION
     assert research["cost_scenarios"]["0.5"]["selected"]["median_return_pct"] == 9.5
     assert research["cost_scenarios"]["0"]["selected"]["worst_adverse_excursion_pct"] == -4
-    assert research["cost_scenarios"]["0"]["confidence"]["status"] == "insufficient_blocks"
+    assert research["cost_scenarios"]["0"]["comparable_shadow"]["coverage_status"] == "insufficient"
+    confidence = research["cost_scenarios"]["0"]["confidence"]
+    assert confidence["status"] == "incomplete_coverage" and confidence["coverage_basis"] == "insufficient"
     assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements)
     assert response.json()["cohorts"][0]["pool_comparison"]["5"]["selected"]["median_excess_return_pct"] is None
 
@@ -527,7 +552,7 @@ def test_official_calendar_is_not_disabled_by_one_bad_historical_window(storage)
     assert body["calendar_invalid_windows"][0]["reason"]=="historical_window_calendar_mismatch"
 
 
-def test_calendar_ending_before_as_of_cannot_prove_immaturity(storage):
+def test_recent_calendar_aligns_pending_windows_to_its_effective_date(storage):
     from tests.radar_calendar_support import calendar
     from ai_stock_sentinel.daily_radar.trading_calendar import CALENDAR_STEP
     session,client,_=storage
@@ -537,9 +562,99 @@ def test_calendar_ending_before_as_of_cannot_prove_immaturity(storage):
     session.commit()
     body=client.get("/daily-radar/validation?lookback_days=90").json()
     stats=groups(body)["all_selected"]
-    assert stats["immature_observation_count"]==0
-    assert stats["missing_outcome_count"]==1
+    assert body["effective_as_of_date"] == "2026-06-29"
+    assert stats["immature_observation_count"] == 1
+    assert stats["missing_outcome_count"] == 0
+    assert stats["coverage_complete"] is True
+    assert stats["coverage_ratio"] is None and stats["coverage_status"] == "insufficient"
+
+
+def test_uncovered_tail_only_excludes_windows_that_cannot_yet_be_mature(storage):
+    from radar_calendar_support import calendar
+    from ai_stock_sentinel.daily_radar.trading_calendar import CALENDAR_STEP
+    session, client, _ = storage
+    through = date(2026, 6, 24)
+    proof = calendar(date(2026, 6, 1), through)
+    session.add(DailyRadarPreparedRun(run_date=through, market="TW", selected_symbols=[], universe=[],
+        step_statuses={CALENDAR_STEP: proof.payload()}))
+    for day, symbol in [(25, "2330.TW"), (26, "2317.TW"), (30, "2303.TW")]:
+        add_candidate(session, add_run(session, date(2026, 6, day)), symbol)
+    session.commit()
+    body = client.get("/daily-radar/validation").json()
+    assert body["effective_as_of_date"] == str(through)
+    for window, expected_immature in [("5", 2), ("10", 3)]:
+        stats = groups(body, window)["all_selected"]
+        assert stats["immature_observation_count"] == expected_immature
+        assert stats["data_gap_count"] == 3 - expected_immature
+        cohort = body["cohorts"][0]
+        for report in (cohort["pool_comparison"][window],
+                       cohort["research_pool_comparison"][window]["cost_scenarios"]["0"]):
+            assert report["selected"]["immature_count"] == expected_immature
+            assert report["selected"]["data_gap_count"] == 3 - expected_immature
+
+
+@pytest.mark.parametrize("valid", [16, 17, 20])
+def test_observation_rates_disclose_partial_coverage_and_separate_market_events(storage, valid):
+    session, client, _ = storage
+    run = add_run(session, count=21)
+    reasons = ["stock_split_in_window", "stale_candidate_price", "future_candidate_price"]
+    for i in range(21):
+        c = add_candidate(session, run, symbol=f"{2300 + i}.TW")
+        if i < valid:
+            add_result(session, c, status="invalidated" if i == 0 else "confirmed")
+        elif i == 20 or i < valid + 2:
+            reason = reasons[0] if i == 20 else reasons[1 + i - valid]
+            session.add(DailyRadarForwardValidationResult(candidate_id=c.id, window_days=5,
+                validation_version=FORWARD_VALIDATION_VERSION, status="skipped", signal_date=run.run_date,
+                benchmark_symbol="TAIEX", evaluation_as_of_date=date(2026, 6, 8), skip_reason=reason, outcome={}))
+    add_calendar(session)
+    certify_results(session)
+    session.commit()
+    stats = groups(client.get("/daily-radar/validation").json())["all_selected"]
+    assert stats["excluded_event_count"] == 1 and stats["data_gap_count"] == 20 - valid
+    assert stats["evaluable_count"] == 20 and stats["coverage_ratio"] == valid / 20
+    assert stats["coverage_status"] == {16: "insufficient", 17: "partial", 20: "complete"}[valid]
+    assert stats["coverage_complete"] is (valid == 20)
+    assert stats["confirmation_rate"] == ((valid - 1) / valid if valid >= 17 else None)
+    assert stats["invalidation_rate"] == (1 / valid if valid >= 17 else None)
+
+
+def test_observation_rates_require_a_single_benchmark(storage):
+    session, client, _ = storage
+    run = add_run(session, count=2)
+    add_result(session, add_candidate(session, run))
+    otc = add_candidate(session, run, "6488.TW")
+    otc.input_snapshot = {**otc.input_snapshot, "replay_input": {
+        "market_context": {"benchmark": {"symbol": "OTC"}},
+    }}
+    session.flush()
+    add_result(session, otc, benchmark_symbol="OTC")
+    certify_results(session)
+    add_calendar(session)
+    session.commit()
+
+    response = client.get("/daily-radar/validation")
+    assert response.status_code == 200
+    stats = groups(response.json())["all_selected"]
+    assert stats["evaluated_observation_count"] == 2
+    assert stats["coverage_ratio"] == 1
+    assert stats["coverage_status"] == "insufficient"
     assert stats["coverage_complete"] is False
+    assert stats["confirmation_rate"] is None
+    assert stats["invalidation_rate"] is None
+
+
+def test_direct_read_preserves_unflushed_session_work(storage):
+    from ai_stock_sentinel.daily_radar.validation_read import read_observation_validation
+    session, _, engine = storage
+    pending = DailyRadarRun(run_date=date(2026, 6, 30), market="TW", status="running",
+        started_at=datetime.now(timezone.utc), candidate_count=0, universe_count=0, prefilter_count=0, errors=[])
+    session.add(pending)
+    statements = []
+    event.listen(engine, "before_cursor_execute", lambda c, cu, sql, p, ctx, many: statements.append(sql))
+    read_observation_validation(session, market="TW", as_of_date=pending.run_date, lookback_days=90)
+    assert pending in session.new and pending.id is None
+    assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements)
 
 
 def test_promoted_first_observation_reports_stale_diagnostic_as_missing(storage):
@@ -572,6 +687,7 @@ def test_partial_fallback_calendar_cannot_hide_missing_mature_windows(storage):
     session.commit()
     body=client.get("/daily-radar/validation?lookback_days=90").json()
     stats=groups(body,"10")["all_selected"]
+    assert body["effective_as_of_date"] is None
     assert stats["immature_observation_count"]==0
     assert stats["missing_outcome_count"]==1
     assert stats["coverage_complete"] is False

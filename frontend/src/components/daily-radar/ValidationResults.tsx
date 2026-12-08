@@ -5,8 +5,31 @@ import { ResearchPoolQuality } from "./ResearchPoolQuality";
 
 const panel = "rounded-[14px] border border-border bg-surface-raised p-4 shadow-panel md:p-5";
 const percent = (value: number | null, scale = 1) => (value === null ? "—" : `${(value * scale).toFixed(1)}%`);
-const rate = (stats: DailyRadarObservationStats, value: number | null) =>
-  value === null ? (stats.coverage_complete ? "尚待累積" : "資料不足") : percent(value, 100);
+function isPartial(stats: DailyRadarObservationStats) {
+  return stats.coverage_status === "partial" ||
+    (stats.coverage_status === undefined && stats.confirmation_rate !== null && !stats.coverage_complete);
+}
+
+function observationCoverage(stats: DailyRadarObservationStats) {
+  if (isPartial(stats)) {
+    return stats.coverage_ratio == null ? "部分樣本" : `部分樣本（${percent(stats.coverage_ratio, 100)}）`;
+  }
+  if (!stats.evaluated_observation_count && stats.coverage_complete) return "尚待累積";
+  return (stats.coverage_status ? stats.coverage_status === "complete" : stats.coverage_complete) ? "完整" : "資料不足";
+}
+
+function rate(stats: DailyRadarObservationStats, value: number | null) {
+  if (value !== null && stats.coverage_status !== "insufficient") return percent(value, 100);
+  return stats.coverage_complete && !stats.evaluated_observation_count ? "尚待累積" : "資料不足";
+}
+
+function cutoffLabel(data: DailyRadarValidationResponse) {
+  if (data.effective_as_of_date === null) return `日曆證據不足，統計基準日無法確認，查詢日 ${data.as_of_date}`;
+  if (data.effective_as_of_date && data.effective_as_of_date < data.as_of_date) {
+    return `統計基準日（日曆確認至）${data.effective_as_of_date}，查詢日 ${data.as_of_date}`;
+  }
+  return data.as_of_date;
+}
 const mean = (value: number | null, suffix: string) => (value === null ? "—" : `${value.toFixed(1)}${suffix}`);
 
 const reasonLabels: Record<string, string> = {
@@ -73,6 +96,7 @@ export function ValidationResults({
     data?.cohorts[0];
   const groups = cohort?.windows[String(windowDays)];
   const focused = groups?.[`top_${priority}`];
+  const rateScope = focused && isPartial(focused) ? `${observationCoverage(focused)} · ` : "";
   const poolComparison = cohort?.pool_comparison?.[String(windowDays)];
   const researchComparison = cohort?.research_pool_comparison?.[String(windowDays)];
   const activeBasis = cohort?.research_pool_comparison ? returnBasis : "signal_close";
@@ -122,7 +146,7 @@ export function ValidationResults({
               </div>
               <div>
                 <dt>統計截止日</dt>
-                <dd className="mt-1 tabular-nums text-text-secondary">{data.as_of_date}</dd>
+                <dd className="mt-1 tabular-nums text-text-secondary">{cutoffLabel(data)}</dd>
               </div>
               <div>
                 <dt>交易日資料涵蓋至</dt>
@@ -227,13 +251,13 @@ export function ValidationResults({
                   <Metric
                     label="突破確認率"
                     value={rate(focused, focused.confirmation_rate)}
-                    helper="連續兩個交易日收盤高於首次壓力價"
+                    helper={`${rateScope}連續兩個交易日收盤高於首次壓力價`}
                     testId="confirmation-rate"
                   />
                   <Metric
                     label="突破前失效率"
                     value={rate(focused, focused.invalidation_rate)}
-                    helper="突破確認前，收盤跌破首次支撐價"
+                    helper={`${rateScope}突破確認前，收盤跌破首次支撐價`}
                   />
                   <Metric
                     label="平均提前天數"
@@ -294,7 +318,7 @@ export function ValidationResults({
                         },
                         {
                           label: "資料完整度",
-                          value: (s: DailyRadarObservationStats) => (s.coverage_complete ? "完整" : "資料不足"),
+                          value: observationCoverage,
                         },
                       ].map((row) => (
                         <tr key={row.label} className="border-b border-border-subtle last:border-b-0">
@@ -324,10 +348,12 @@ export function ValidationResults({
                     ["尚未計算突破診斷", focused.missing_diagnostic_count],
                     ["缺少已保存驗證結果", focused.missing_outcome_count],
                     ["重複觀察（不重算）", focused.excluded_repeat_count],
-                    [
-                      "驗證資料不足或已跳過",
-                      focused.skipped_validation_count + (focused.status_counts.insufficient_data ?? 0),
-                    ],
+                    ...(focused.excluded_event_count == null ? [] : [
+                      ["合法市場事件排除（拆股／減資／停牌／下市）", focused.excluded_event_count],
+                    ]),
+                    ...(focused.data_gap_count == null
+                      ? [["驗證資料不足或已跳過", focused.skipped_validation_count + (focused.status_counts.insufficient_data ?? 0)]]
+                      : [["異常缺漏", focused.data_gap_count]]),
                     ["滿期仍未突破", focused.status_counts.unconfirmed ?? 0],
                     ["首次入選時已突破", focused.status_counts.already_broken_out ?? 0],
                     ["首次入選時已跌破支撐", focused.status_counts.already_invalidated ?? 0],

@@ -1,5 +1,7 @@
 from datetime import date, timedelta
 
+import pytest
+
 from ai_stock_sentinel.daily_radar.pool_quality import pool_comparisons
 
 
@@ -72,4 +74,41 @@ def test_incomplete_rank_pool_and_mixed_benchmarks_block_comparisons():
     shadow = candidate(2, selected=False)
     result = comparison([c, shadow], [outcome(c, 2), outcome(shadow, 4, benchmark="SPY")])
     assert not result["top_3"]["coverage_complete"]
+    assert result["observed_positive_capture_share"] is None
+
+
+@pytest.mark.parametrize("valid, status", [(20, "complete"), (17, "partial"), (16, "insufficient")])
+def test_market_events_leave_the_denominator_and_data_gaps_gate_metrics(valid, status):
+    events = ("stock_split_in_window", "stock_distribution_in_window", "cash_reduction_in_window",
+              "target_session_suspended", "trading_terminated_in_window")
+    anomalies = ("stale_candidate_price", "candidate_price_date_missing", "future_candidate_price")
+    members = [candidate(i) for i in range(25)]
+    shadow = candidate(100, selected=False)
+    rows = [outcome(c, 2) for c in members[:valid]]
+    for c, reason in zip(members[valid:20], anomalies):
+        rows.append(outcome(c, None) | {"status": "skipped", "skip_reason": reason})
+    for c, reason in zip(members[20:], events):
+        rows.append(outcome(c, None) | {"status": "skipped", "skip_reason": reason})
+    result = comparison(members + [shadow], rows + [outcome(shadow, 1)])
+    stats = result["selected"]
+    assert stats["evaluable_count"] == 20 and stats["excluded_event_count"] == len(events)
+    assert stats["data_gap_count"] == 20 - valid
+    assert stats["skipped_count"] == len(events) + min(len(anomalies), 20 - valid)
+    assert stats["coverage_ratio"] == valid / 20 and stats["coverage_status"] == status
+    assert stats["coverage_complete"] is (valid == 20)
+    displayed = status != "insufficient"
+    assert stats["median_excess_return_pct"] == (2 if displayed else None)
+    assert stats["positive_excess_rate"] == (1 if displayed else None)
+    assert result["observed_positive_capture_share"] == (valid / (valid + 1) if displayed else None)
+
+
+def test_rounded_coverage_below_threshold_hides_pool_metrics():
+    members = [candidate(i) for i in range(2013)]
+    shadow = candidate(2013, selected=False)
+    result = comparison(members + [shadow], [outcome(c, 2) for c in members[:1711]] + [outcome(shadow, 1)])
+    stats = result["selected"]
+    assert (stats["evaluated_count"], stats["evaluable_count"]) == (1711, 2013)
+    assert (stats["coverage_ratio"], stats["coverage_status"]) == (.85, "insufficient")
+    assert stats["median_excess_return_pct"] is None
+    assert stats["positive_excess_rate"] is None
     assert result["observed_positive_capture_share"] is None

@@ -122,6 +122,41 @@ def test_summary_omits_frozen_price_arrays_but_keeps_evidence_version(db):
     assert result_snapshot(row)['outcome']['validation_price_evidence'] == proof
 
 
+def test_public_summary_projects_only_page_fields_and_checks_each_candidate_revision_once(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import validation_inputs
+    _, candidate = seed_both(db)
+    row = db.scalar(select(Result).where(Result.window_days == 20, Result.validation_version == RESEARCH_VALIDATION_VERSION))
+    row.outcome = dict(row.outcome) | {'auxiliary': 'x' * 100_000, 'max_adverse_excursion_pct': False,
+        'historical_repair': {'repair_id': 'reviewed', 'prior_evidence': {'raw': 'x' * 100_000}}}
+    db.commit()
+    selected = []
+    def capture(state):
+        if state.is_select:
+            selected.extend(state.statement.selected_columns)
+    event.listen(db, 'do_orm_execute', capture)
+    try:
+        saved = validation.persisted_forward_validation_outcomes(db, [candidate], windows=[20], as_of_date=DAY,
+            validation_version=RESEARCH_VALIDATION_VERSION, summary_fields_only=True)[0]
+    finally:
+        event.remove(db, 'do_orm_execute', capture)
+    payload = saved['outcome']
+    assert payload.keys() <= {'forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
+        'return_basis', 'price_basis', 'entry_date', 'validation_input', 'validation_window',
+        'observation_diagnostic', 'historical_repair'}
+    assert payload['historical_repair'] == {'repair_id': 'reviewed'}
+    assert payload['max_adverse_excursion_pct'] is False
+    assert payload['validation_window'] == row.outcome['validation_window']
+    assert not any(col.compare(Result.outcome.__clause_element__()) for col in selected)
+    revision = validation_inputs.validation_candidate_revision
+    calls = []
+    def counted(candidate):
+        calls.append(candidate['candidate_id'])
+        return revision(candidate)
+    monkeypatch.setattr(validation_inputs, 'validation_candidate_revision', counted)
+    read_observation_validation(db, market='TW', as_of_date=DAY, lookback_days=365)
+    assert calls == [candidate['candidate_id']]
+
+
 @pytest.mark.parametrize('marker', ['absent', 'null', 'empty', 'prior_only', 'prior_only_null', 'metadata'])
 def test_window_exclusion_projects_evidence_and_preserves_prior_only_ownership(db, marker):
     _, snapshot = seed_both(db)

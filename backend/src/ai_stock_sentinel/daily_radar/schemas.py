@@ -222,6 +222,12 @@ class DailyRadarChipContextUpdateResponse(BaseModel):
     errors: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ValidationSnapshotWarmRequest(BaseModel):
+    market: str = Field(default="TW", min_length=1, max_length=20)
+    as_of_date: date | None = None
+    lookback_days: list[Annotated[int, Field(ge=1, le=1095)]] | None = None
+
+
 class DailyRadarForwardValidationRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -250,7 +256,18 @@ class DailyRadarForwardValidationRunRequest(BaseModel):
         return self
 
 
-class DailyRadarObservationStats(BaseModel):
+CoverageStatus = Literal["complete", "partial", "insufficient"]
+
+
+class DailyRadarCoverageStats(BaseModel):
+    excluded_event_count: int = 0
+    data_gap_count: int = 0
+    evaluable_count: int = 0
+    coverage_ratio: float | None = None
+    coverage_status: CoverageStatus = "insufficient"
+
+
+class DailyRadarObservationStats(DailyRadarCoverageStats):
     signal_date_count: int
     selected_count: int
     evaluated_observation_count: int
@@ -272,7 +289,7 @@ class DailyRadarObservationStats(BaseModel):
     means_scope: str
 
 
-class DailyRadarPoolQualityStats(BaseModel):
+class DailyRadarPoolQualityStats(DailyRadarCoverageStats):
     sample_count: int
     evaluated_count: int
     signal_date_count: int
@@ -308,6 +325,7 @@ class DailyRadarResearchQualityStats(DailyRadarPoolQualityStats):
 
 
 class DailyRadarResearchConfidence(BaseModel):
+    coverage_basis: CoverageStatus = "complete"
     status: Literal["estimated", "insufficient_blocks", "incomplete_coverage", "calendar_missing", "sparse_comparable_dates", "strategy_unknown"]
     method: Literal["paired_daily_moving_block_bootstrap"]
     level: float
@@ -353,6 +371,7 @@ class DailyRadarValidationResponse(BaseModel):
     calendar_invalid_windows: list[dict] = Field(default_factory=list)
     diagnostic_version: str
     as_of_date: date
+    effective_as_of_date: date | None = None
     sample_start_date: date
     sample_end_date: date
     lookback_days: int

@@ -6,8 +6,8 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, LargeBinary,
-    Numeric, String, Text, UniqueConstraint, text, Identity, event,
+    BigInteger, Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, LargeBinary,
+    JSON, Numeric, String, Table, Text, UniqueConstraint, text, Identity, event,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -1185,6 +1185,19 @@ class DailyRadarCandidate(Base):
     forward_validation_results: Mapped[list["DailyRadarForwardValidationResult"]] = relationship(
         back_populates="candidate", cascade="all, delete-orphan"
     )
+
+
+daily_radar_validation_read_snapshots = Table(
+    "daily_radar_validation_read_snapshots", Base.metadata,
+    Column("snapshot_key", Text),
+    Column("market", Text),
+    Column("as_of_date", Text),
+    Column("lookback_days", Integer),
+    Column("schema_version", Text),
+    Column("source_watermark", Text),
+    Column("payload", JSONB().with_variant(JSON(), "sqlite")),
+    Column("updated_at", DateTime(timezone=True)),
+)
 
 
 class DailyRadarForwardValidationResult(Base):

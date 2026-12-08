@@ -117,7 +117,17 @@ export interface DailyRadarCandidate {
   background_context_labels: DailyRadarBackgroundContextLabel[];
 }
 
-export interface DailyRadarObservationStats {
+export type DailyRadarCoverageStatus = "complete" | "partial" | "insufficient";
+
+interface DailyRadarCoverageStats {
+  excluded_event_count?: number;
+  data_gap_count?: number;
+  evaluable_count?: number;
+  coverage_ratio?: number | null;
+  coverage_status?: DailyRadarCoverageStatus;
+}
+
+export interface DailyRadarObservationStats extends DailyRadarCoverageStats {
   signal_date_count: number;
   selected_count: number;
   evaluated_observation_count: number;
@@ -149,7 +159,7 @@ export interface DailyRadarValidationCohort {
   research_pool_comparison?: Record<string, DailyRadarResearchComparison>;
 }
 
-export interface DailyRadarPoolQualityStats {
+export interface DailyRadarPoolQualityStats extends DailyRadarCoverageStats {
   sample_count: number;
   evaluated_count: number;
   signal_date_count: number;
@@ -175,6 +185,7 @@ export interface DailyRadarPoolComparison {
 }
 
 export interface DailyRadarValidationResponse {
+  effective_as_of_date?: string | null;
   diagnostic_version: string;
   as_of_date: string;
   sample_start_date: string;
@@ -197,6 +208,7 @@ export interface DailyRadarResearchQualityStats extends DailyRadarPoolQualitySta
 }
 
 export interface DailyRadarResearchConfidence {
+  coverage_basis?: DailyRadarCoverageStatus;
   status: "estimated" | "insufficient_blocks" | "incomplete_coverage" | "calendar_missing" | "sparse_comparable_dates" | "strategy_unknown";
   method: "paired_daily_moving_block_bootstrap";
   level: number;

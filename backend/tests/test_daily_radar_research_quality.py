@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+import pytest
 
 from ai_stock_sentinel.daily_radar.research_quality import research_pool_comparisons
 from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
@@ -36,7 +37,8 @@ def test_risk_tail_and_costs_use_fixed_ranks_and_saved_new_basis():
     assert cost["worst_decile_mean_return_pct"] == -4.5
     assert cost["positive_excess_rate"] == .5
     assert result["cost_scenarios"]["0"]["top_3"]["median_return_pct"] == -3
-    assert result["cost_scenarios"]["0"]["confidence"]["status"] == "calendar_missing"
+    assert result["cost_scenarios"]["0"]["confidence"]["status"] == "incomplete_coverage"
+    assert result["cost_scenarios"]["0"]["confidence"]["coverage_basis"] == "insufficient"
 
 
 def test_partial_risk_and_wrong_validation_versions_do_not_become_zero_or_complete():
@@ -142,9 +144,84 @@ def test_missing_calendar_keeps_known_paired_dates_but_block_count_unknown():
 
 
 def test_unknown_strategy_versions_never_publish_confidence_for_mixed_history():
-    c, shadow = candidate(1), candidate(2, selected=False)
-    c["input_snapshot"] = shadow["input_snapshot"] = {}
-    ci = comparison([c, shadow], [saved(c, 2), saved(shadow, 1)], [date(2026, 6, 1)])["cost_scenarios"]["0"]["confidence"]
+    calendar = [date(2026, 6, 1) + timedelta(days=i) for i in range(50)]
+    members, outcomes = [], []
+    for day in calendar:
+        for is_selected in (True, False):
+            c = base_candidate(len(members), selected=is_selected, day=str(day))
+            members.append(c)
+            outcomes.append(saved(c, 2 if is_selected else 1))
+    ci = comparison(members, outcomes, calendar)["cost_scenarios"]["0"]["confidence"]
     assert ci["status"] == "strategy_unknown"
-    assert ci["lower_pct"] is None
-    assert ci["effective_block_count"] is None
+    assert ci["lower_pct"] is None and ci["upper_pct"] is None
+    assert ci["paired_date_count"] == 50 and ci["effective_block_count"] == 10
+    assert ci["mean_difference_pct"] == 1
+
+
+@pytest.mark.parametrize("unpaired", [15, 16])
+def test_interval_requires_at_least_eighty_percent_paired_dates(unpaired):
+    calendar = [date(2026, 1, 1) + timedelta(days=i) for i in range(60 + unpaired)]
+    members, outcomes = [], []
+    for i, day in enumerate(calendar):
+        for is_selected in ((True,) if 30 <= i < 30 + unpaired else (True, False)):
+            c = candidate(len(members), day=str(day), selected=is_selected)
+            members.append(c)
+            outcomes.append(saved(c, 3 if is_selected else 1))
+    ci = comparison(members, outcomes, calendar)["cost_scenarios"]["0"]["confidence"]
+    assert ci["paired_date_count"] == 60 and ci["effective_block_count"] == 12
+    assert ci["coverage_basis"] == "complete" and ci["mean_difference_pct"] == 2
+    assert ci["status"] == ("estimated" if unpaired == 15 else "sparse_comparable_dates")
+    assert ci["lower_pct"] == ci["upper_pct"] == (2 if unpaired == 15 else None)
+
+
+@pytest.mark.parametrize("valid_risk", [16, 17])
+def test_partial_returns_and_risk_use_their_own_coverage_at_every_cost(valid_risk):
+    rows = [candidate(i, score=100-i) for i in range(21)]
+    outcomes = [saved(c, i / 2, gross=i, adverse=-i if i < valid_risk else None)
+                for i, c in enumerate(rows[:17])]
+    outcomes += [saved(rows[17], 100) | {"status": "skipped", "skip_reason": "stock_split_in_window"},
+                 saved(rows[18], 100) | {"status": "skipped", "skip_reason": "future_candidate_price"}]
+    scenarios = comparison(rows, outcomes)["cost_scenarios"]
+    for key, report in scenarios.items():
+        cost = float(key)
+        stats = report["selected"]
+        assert (stats["coverage_status"], stats["coverage_ratio"], stats["data_gap_count"]) == ("partial", .85, 3)
+        assert stats["excluded_event_count"] == 1 and stats["skipped_count"] == 2
+        assert stats["missing_reasons"]["future_candidate_price"] == stats["missing_reasons"]["stock_split_in_window"] == 1
+        assert stats["median_excess_return_pct"] == 4 - cost
+        assert stats["positive_excess_rate"] == sum(i / 2 > cost for i in range(17)) / 17
+        assert stats["median_return_pct"] == 8 - cost
+        assert stats["worst_decile_mean_return_pct"] == .5 - cost
+        assert stats["median_adverse_excursion_pct"] == (-8 if valid_risk == 17 else None)
+        assert stats["worst_adverse_excursion_pct"] == (-16 if valid_risk == 17 else None)
+
+
+@pytest.mark.parametrize("paired_days, expected", [(35, "insufficient_blocks"), (50, "estimated")])
+def test_partial_confidence_keeps_progress_and_excludes_rows_without_returns(paired_days, expected):
+    calendar = [date(2026, 1, 1) + timedelta(days=i) for i in range(paired_days + 6)]
+    members, outcomes = [], []
+    for day in calendar[:paired_days]:
+        for is_selected in (True, False):
+            c = candidate(len(members), day=str(day), selected=is_selected)
+            members.append(c)
+            outcomes.append(saved(c, 3 if is_selected else 1))
+    no_return = candidate(len(members), day=str(calendar[0]))
+    invalid = saved(no_return, 900)
+    invalid["outcome"]["forward_return_pct"] = None
+    ci = comparison(members + [no_return], outcomes + [invalid], calendar)["cost_scenarios"]["0"]["confidence"]
+    assert ci["status"] == expected and ci["coverage_basis"] == "partial"
+    assert ci["paired_date_count"] == paired_days and ci["effective_block_count"] == paired_days // 5
+    assert ci["mean_difference_pct"] == 2
+    assert ci["lower_pct"] == ci["upper_pct"] == (2 if expected == "estimated" else None)
+
+
+def test_rounded_coverage_below_threshold_hides_research_metrics_at_every_cost():
+    members = [candidate(i) for i in range(2013)]
+    scenarios = comparison(members, [saved(c, 2) for c in members[:1711]])["cost_scenarios"]
+    for report in scenarios.values():
+        stats = report["selected"]
+        assert (stats["evaluated_count"], stats["risk_sample_count"], stats["evaluable_count"]) == (1711, 1711, 2013)
+        assert (stats["coverage_ratio"], stats["coverage_status"]) == (.85, "insufficient")
+        for metric in ("median_excess_return_pct", "positive_excess_rate", "median_return_pct",
+                       "worst_decile_mean_return_pct", "median_adverse_excursion_pct", "worst_adverse_excursion_pct"):
+            assert stats[metric] is None

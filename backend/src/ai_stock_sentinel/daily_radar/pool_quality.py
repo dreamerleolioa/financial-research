@@ -1,12 +1,46 @@
 """Daily pool comparisons; repeated signals are observations, not independent trades."""
-from collections import defaultdict
-from datetime import date
-from statistics import median
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from math import ceil
+from statistics import mean, median
 from typing import Any
 
 from ai_stock_sentinel.calibration.forward_validation import candidate_key, number, parse_date
-from ai_stock_sentinel.daily_radar.observation_validation import strategy_cohort
-from ai_stock_sentinel.daily_radar.trading_calendar import pending_window_is_immature
+from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar, pending_window_is_immature
+
+PARTIAL_COVERAGE_MIN_PERCENT = 85
+EXCLUDED_MARKET_EVENT_REASONS = frozenset({
+    "stock_split_in_window", "stock_distribution_in_window", "cash_reduction_in_window",
+    "target_session_suspended", "trading_terminated_in_window",
+})
+POOL_GROUPS = ("selected", "top_3", "top_5", "comparable_shadow")
+STRATEGY_FIELDS = ("scoring_version", "rule_version", "config_version", "selection_version")
+
+
+def strategy_cohort(candidate: Mapping[str, Any]) -> tuple[str, ...]:
+    snapshot = candidate.get("input_snapshot") or {}
+    versions = snapshot.get("versions") or {}
+    return tuple(str(versions.get(field) or "unknown") for field in STRATEGY_FIELDS[:3]) + (
+        str(snapshot.get("selection_version") or "legacy"),
+    )
+
+
+def _meets_partial_coverage(evaluated, evaluable):
+    return evaluable > 0 and evaluated * 100 >= evaluable * PARTIAL_COVERAGE_MIN_PERCENT
+
+
+def coverage_fields(*, evaluated, evaluable, data_gaps, excluded_events, comparable):
+    ratio = round(evaluated / evaluable, 4) if evaluable > 0 else None
+    complete = comparable and data_gaps == 0
+    status = "insufficient"
+    if evaluated and complete:
+        status = "complete"
+    elif comparable and _meets_partial_coverage(evaluated, evaluable):
+        status = "partial"
+    return {"coverage_ratio": ratio, "coverage_complete": complete, "coverage_status": status,
+            "evaluable_count": evaluable, "data_gap_count": data_gaps, "excluded_event_count": excluded_events}
 
 
 def ranked_pool_groups(candidates):
@@ -32,65 +66,143 @@ def ranked_pool_groups(candidates):
     return cohorts
 
 
-def pool_comparisons(candidates, outcomes, windows, *, calendar: list[date] | None = None):
-    cohorts = ranked_pool_groups(candidates)
+@dataclass
+class _WindowMeasurement:
+    status: str
+    reason: str | None = None
+    benchmark: str | None = None
+    excess: float | None = None
+    gross: float | None = None
+    adverse: float | None = None
+
+
+def _measure(candidate, row, window, calendar, research):
+    if pending_window_is_immature(row, signal=parse_date(candidate["record_date"]), window=window, sessions=calendar):
+        return _WindowMeasurement("immature", "window_not_mature")
+    if row is None:
+        return _WindowMeasurement("missing", "missing_outcome")
+    if row["status"] != "validated":
+        return _WindowMeasurement("skipped", row.get("skip_reason") or "validation_skipped")
+    data = row.get("outcome") or {}
+    gross = number(data.get("forward_return_pct")) if research else None
+    excess = number(data.get("excess_return_vs_benchmark_pct"))
+    if not row.get("benchmark_symbol") or excess is None or (research and gross is None):
+        return _WindowMeasurement("missing_metric", "missing_return_metric")
+    risk = number(data.get("max_adverse_excursion_pct")) if research else None
+    return _WindowMeasurement("validated", benchmark=row["benchmark_symbol"], excess=excess, gross=gross,
+                              adverse=risk if risk is not None and -100 <= risk <= 0 else None)
+
+
+@dataclass
+class PoolSample:
+    stats: dict
+    excess: list[float]
+    median_excess: float | None
+    median_return: float | None
+    tail_mean_return: float | None
+    daily_excess: dict
+
+    def at_cost(self, cost, *, research):
+        n = len(self.excess)
+        positives = n - bisect_right(self.excess, cost)
+        display = self.stats["coverage_status"] in ("complete", "partial")
+        stats = self.stats | {
+            "positive_excess_count": positives, "positive_excess_rate": positives / n if display else None,
+            "median_excess_return_pct": round(self.median_excess - cost, 4) if display else None,
+        }
+        if research:
+            stats.update(median_return_pct=round(self.median_return - cost, 4) if display else None,
+                         worst_decile_mean_return_pct=round(self.tail_mean_return - cost, 4)
+                         if display and self.tail_mean_return is not None else None)
+        return stats
+
+
+def _collect_group(members, measurements, *, research, track_dates):
+    counts, reasons = Counter(), Counter()
+    excess, returns, adverse = [], [], []
+    dates, symbols, benchmarks = set(), set(), set()
+    daily = defaultdict(lambda: defaultdict(list))
+    excluded = 0
+    for candidate in members:
+        value = measurements[candidate_key(candidate)]
+        counts[value.status] += 1
+        if value.reason is not None:
+            reasons[value.reason] += 1
+            if value.status == "skipped" and value.reason in EXCLUDED_MARKET_EVENT_REASONS:
+                excluded += 1
+            continue
+        day, symbol = candidate["record_date"], candidate["symbol"]
+        excess.append(value.excess)
+        dates.add(day)
+        symbols.add(symbol)
+        benchmarks.add(value.benchmark)
+        if research:
+            returns.append(value.gross)
+            if value.adverse is None:
+                reasons["missing_risk_metric"] += 1
+            else:
+                adverse.append(value.adverse)
+            if track_dates:
+                daily[parse_date(day)][symbol].append(value.excess)
+    comparable = len(benchmarks) <= 1 and all(c.get("ranking_pool_complete", True) for c in members)
+    evaluable = len(members) - counts["immature"] - excluded
+    gaps = counts["missing"] + counts["missing_metric"] + counts["skipped"] - excluded
+    stats = coverage_fields(evaluated=len(excess), evaluable=evaluable, data_gaps=gaps,
+                            excluded_events=excluded, comparable=comparable)
+    stats.update(sample_count=len(members), evaluated_count=len(excess), signal_date_count=len(dates),
+                 distinct_symbol_count=len(symbols), missing_outcome_count=counts["missing"],
+                 skipped_count=counts["skipped"], immature_count=counts["immature"],
+                 missing_metric_count=counts["missing_metric"], benchmark_symbols=sorted(benchmarks))
+    if research:
+        missing_risk = reasons["missing_risk_metric"]
+        disclose_risk = comparable and adverse and (
+            (gaps == 0 and missing_risk == 0)
+            or _meets_partial_coverage(len(adverse), evaluable))
+        stats.update(risk_sample_count=len(adverse), missing_risk_count=missing_risk, missing_reasons=dict(reasons),
+                     worst_adverse_excursion_pct=min(adverse) if disclose_risk else None,
+                     median_adverse_excursion_pct=round(median(adverse), 4) if disclose_risk else None)
+    returns.sort()
+    excess.sort()
+    tail_mean = mean(returns[:ceil(len(returns) / 10)]) if len(returns) >= 10 else None
+    return PoolSample(stats, excess, median(excess) if excess else None,
+                      median(returns) if returns else None, tail_mean, daily)
+
+
+def pool_window_samples(candidates, outcomes, windows, calendar, *, research):
+    calendar = MaturityCalendar.for_sessions(calendar)
     by_candidate = {(candidate_key(row | {"record_date": row.get("signal_date")}), row["window_days"]): row
                     for row in outcomes}
-    reports = {}
-    for cohort, groups in cohorts.items():
-        reports[cohort] = {}
+    for cohort, groups in ranked_pool_groups(candidates).items():
         for window in windows:
-            report = {name: _quality(groups[name], by_candidate, window, calendar) for name in (
-                "selected", "top_3", "top_5", "comparable_shadow",
-            )}
-            selected, shadow = report["selected"], report["comparable_shadow"]
-            total_positive = selected["positive_excess_count"] + shadow["positive_excess_count"]
-            comparable = (selected["coverage_complete"] and shadow["coverage_complete"]
-                          and selected["evaluated_count"] > 0 and shadow["evaluated_count"] > 0
-                          and selected["benchmark_symbols"] == shadow["benchmark_symbols"])
-            report["observed_positive_capture_share"] = (
-                selected["positive_excess_count"] / total_positive if comparable and total_positive else None
-            )
-            report["population_scope"] = "observed_daily_comparable_pool"
-            reports[cohort][str(window)] = report
+            measurements = {}
+            last_evaluated = None
+            for group in ("selected", "comparable_shadow"):
+                for candidate in groups[group]:
+                    key = candidate_key(candidate)
+                    row = by_candidate.get((key, window))
+                    measurements[key] = _measure(candidate, row, window, calendar, research)
+                    if row and (day := row.get("evaluation_as_of_date")) and (last_evaluated is None or day > last_evaluated):
+                        last_evaluated = day
+            samples = {name: _collect_group(groups[name], measurements, research=research,
+                                             track_dates=name in ("selected", "comparable_shadow"))
+                       for name in POOL_GROUPS}
+            yield cohort, window, samples, last_evaluated
+
+
+def pool_report(samples, cost, *, research):
+    report = {name: sample.at_cost(cost, research=research) for name, sample in samples.items()}
+    selected, shadow = report["selected"], report["comparable_shadow"]
+    total_positive = selected["positive_excess_count"] + shadow["positive_excess_count"]
+    comparable = (all(group["coverage_status"] in ("complete", "partial") for group in (selected, shadow))
+                  and selected["benchmark_symbols"] == shadow["benchmark_symbols"])
+    report["observed_positive_capture_share"] = (
+        selected["positive_excess_count"] / total_positive if comparable and total_positive else None)
+    report["population_scope"] = "observed_daily_comparable_pool"
+    return report
+
+
+def pool_comparisons(candidates, outcomes, windows, *, calendar=None):
+    reports = {}
+    for cohort, window, samples, _ in pool_window_samples(candidates, outcomes, windows, calendar, research=False):
+        reports.setdefault(cohort, {})[str(window)] = pool_report(samples, 0, research=False)
     return reports
-
-
-def _quality(candidates, outcomes, window, calendar) -> dict[str, Any]:
-    excess, evaluated = [], []
-    benchmarks = set()
-    missing = skipped = immature = missing_metrics = 0
-    for c in candidates:
-        row = outcomes.get((candidate_key(c), window))
-        if pending_window_is_immature(row, signal=parse_date(c["record_date"]), window=window, sessions=calendar):
-            immature += 1
-            continue
-        if row is None:
-            missing += 1
-            continue
-        if row["status"] != "validated":
-            skipped += 1
-            continue
-        value = number((row.get("outcome") or {}).get("excess_return_vs_benchmark_pct"))
-        benchmark = row.get("benchmark_symbol")
-        if value is None or not benchmark:
-            missing_metrics += 1
-            continue
-        excess.append(value)
-        evaluated.append(c)
-        benchmarks.add(benchmark)
-    complete = not (missing or skipped or missing_metrics) and len(benchmarks) <= 1
-    complete = complete and all(c.get("ranking_pool_complete", True) for c in candidates)
-    n = len(excess)
-    positives = sum(value > 0 for value in excess)
-    return {
-        "sample_count": len(candidates), "evaluated_count": n,
-        "signal_date_count": len({c["record_date"] for c in evaluated}),
-        "distinct_symbol_count": len({c["symbol"] for c in evaluated}),
-        "missing_outcome_count": missing, "skipped_count": skipped,
-        "immature_count": immature, "missing_metric_count": missing_metrics,
-        "benchmark_symbols": sorted(benchmarks), "coverage_complete": complete,
-        "positive_excess_count": positives,
-        "positive_excess_rate": positives / n if n and complete else None,
-        "median_excess_return_pct": round(median(excess), 4) if n and complete else None,
-    }

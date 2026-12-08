@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, and_, func, or_, select
+from sqlalchemy import JSON, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 from ai_stock_sentinel.taiwan_symbols import taiwan_stock_symbol_predicate
 from ai_stock_sentinel.data_sources.reviewed_market_lifecycle import termination_evidence
@@ -425,9 +425,10 @@ def forward_validation_candidates_from_runs(
     if comparable_pool_only:
         query = query.where(or_(DailyRadarCandidate.selection_status == 'selected', and_(
             DailyRadarCandidate.selection_status == 'shadow', DailyRadarCandidate.shadow_cohort == 'comparable')))
-    rows = session.execute(
-        query.order_by(*validation_candidate_order()).execution_options(yield_per=128)
-    ).mappings()
+    query = query.order_by(*validation_candidate_order())
+    if not (comparable_pool_only and start_date and end_date and (end_date - start_date).days < 90):
+        query = query.execution_options(yield_per=128)
+    rows = session.execute(query).mappings()
     snapshots = [_candidate_snapshot(row) for row in rows]
     if market.upper() == "TW":
         counts = dict(session.execute(select(DailyRadarCandidate.run_id, func.count())
@@ -868,6 +869,31 @@ def _summary_outcome(column, dialect):
     raise ValueError('unsupported_validation_summary_dialect')
 
 
+def _public_outcome_columns(column, dialect):
+    fields = ('forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
+              'return_basis', 'price_basis', 'entry_date', 'validation_input', 'validation_window',
+              'observation_diagnostic')
+    if dialect == 'postgresql':
+        from sqlalchemy.dialects.postgresql import JSONB
+        pairs = [part for key in fields for part in (key, column[key])]
+        repair = column['historical_repair']
+        metadata = case((func.jsonb_typeof(repair) == 'object', repair.op('-')('prior_evidence')), else_=repair)
+        payload = func.jsonb_build_object(*pairs, 'historical_repair', metadata, type_=JSONB)
+        has_window = column['validation_window'].is_not(None)
+    elif dialect == 'sqlite':
+        # The JSON arrow preserves booleans and nested objects inside json_object.
+        pairs = [part for key in fields for part in (key, column.op('->')(f'$.{key}'))]
+        metadata = func.json_remove(column.op('->')('$.historical_repair'), '$.prior_evidence')
+        payload = func.json_object(*pairs, 'historical_repair', metadata, type_=JSON)
+        has_window = func.json_type(column, '$.validation_window').is_not(None)
+    else:
+        raise ValueError('unsupported_validation_summary_dialect')
+    # A missing identity may use legacy session evidence. An explicit null is invalid.
+    return (payload.label('outcome'), has_window.label('has_window_identity'),
+            column['official_rights_recovery']['session_dates'].label('rights_sessions'),
+            column['official_corporate_action']['session_dates'].label('action_sessions'))
+
+
 def persisted_forward_validation_outcomes(
     session: Session,
     candidates: Iterable[Mapping[str, Any]],
@@ -876,7 +902,10 @@ def persisted_forward_validation_outcomes(
     as_of_date: date,
     validation_version: str = FORWARD_VALIDATION_VERSION,
     evaluated_by_cutoff: bool = False,
+    summary_fields_only: bool = False,
+    candidate_revisions: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    """Read saved windows. A shared revision cache belongs to this candidate snapshot batch only."""
     candidate_by_id = {
         int(candidate["candidate_id"]): dict(candidate)
         for candidate in candidates
@@ -886,10 +915,13 @@ def persisted_forward_validation_outcomes(
         return []
     active_windows = _ordered_positive_values(windows)
     model = DailyRadarForwardValidationResult
+    dialect = session.get_bind().dialect.name
+    payload_columns = (_public_outcome_columns(model.outcome, dialect) if summary_fields_only
+                       else (_summary_outcome(model.outcome, dialect).label('outcome'),))
     query = (
         select(model.candidate_id, model.signal_date, model.window_days, model.validation_version,
                model.benchmark_symbol, model.evaluation_as_of_date, model.status, model.target_date,
-               model.skip_reason, _summary_outcome(model.outcome, session.get_bind().dialect.name).label('outcome'),
+               model.skip_reason, *payload_columns,
                model.outcome['reviewed_official_window']['session_dates'].label('window_session_dates'))
         .where(
             DailyRadarForwardValidationResult.candidate_id.in_(candidate_by_id),
@@ -932,6 +964,14 @@ def persisted_forward_validation_outcomes(
             )
         ):
             continue
+        payload = dict(result.outcome or {})
+        if summary_fields_only:
+            if not result.has_window_identity:
+                payload.pop('validation_window')
+            legacy_sessions = [days for days in (result.rights_sessions, result.action_sessions) if days is not None]
+            extra = {'additional_window_session_dates': legacy_sessions} if legacy_sessions else {}
+        else:
+            extra = {'candidate_snapshot': dict(DAILY_RADAR_FORWARD_ADAPTER.candidate_snapshot(candidate))}
         outcomes.append(
             {
                 "candidate_id": result.candidate_id,
@@ -945,15 +985,15 @@ def persisted_forward_validation_outcomes(
                     if result.evaluation_as_of_date
                     else None
                 ),
-                "candidate_snapshot": dict(DAILY_RADAR_FORWARD_ADAPTER.candidate_snapshot(candidate)),
+                **extra,
                 "status": result.status,
                 "target_date": result.target_date.isoformat() if result.target_date else None,
                 "skip_reason": result.skip_reason,
-                "outcome": dict(result.outcome or {}),
+                "outcome": payload,
                 "window_session_dates": result.window_session_dates,
             }
         )
-    return checked_validation_inputs(candidate_by_id.values(), outcomes)
+    return checked_validation_inputs(candidate_by_id.values(), outcomes, revisions=candidate_revisions)
 
 
 def default_due_start_date(as_of_date: date, max_window: int = max(DEFAULT_FORWARD_WINDOWS)) -> date:

@@ -335,3 +335,136 @@ test("Validation shows initial loading and labels means from incomplete coverage
   await expect(page.getByText("部分樣本 · 僅計已確認突破，按交易日計算", { exact: true })).toBeVisible();
   await expect(page.getByText("部分樣本 · 以首次訊號收盤至等待結束期間低點計算", { exact: true })).toBeVisible();
 });
+
+function partialValidation() {
+  const body = structuredClone(validationFixture);
+  const coverage = { coverage_status: "partial" as const, coverage_complete: false, coverage_ratio: .927,
+    evaluable_count: 41, excluded_event_count: 1, data_gap_count: 3 };
+  const observation = { ...stats, ...coverage, selected_count: 44, signal_date_count: 40,
+    evaluated_observation_count: 38, evaluated_signal_date_count: 38, evaluated_distinct_symbol_count: 38,
+    immature_observation_count: 2, excluded_repeat_count: 0, skipped_validation_count: 1, missing_outcome_count: 3,
+    status_counts: { confirmed: 19, invalidated: 4, unconfirmed: 15 }, confirmation_rate: .5, invalidation_rate: 4 / 38 };
+  body.cohorts[0].windows["5"] = Object.fromEntries(Object.keys(windowGroups).map(key => [key, observation]));
+  const selected = { ...qualityStats, ...coverage, sample_count: 44, evaluated_count: 38, signal_date_count: 38,
+    distinct_symbol_count: 38, skipped_count: 1, missing_outcome_count: 3, positive_excess_count: 19,
+    positive_excess_rate: .5, median_return_pct: 3.5, worst_decile_mean_return_pct: -8,
+    worst_adverse_excursion_pct: -12, median_adverse_excursion_pct: -4, risk_sample_count: 38,
+    missing_risk_count: 0, missing_reasons: { stock_distribution_in_window: 1, missing_outcome: 3 } };
+  const scenario = { selected, top_3: selected, top_5: selected, comparable_shadow: selected,
+    population_scope: "observed_daily_comparable_pool" as const, observed_positive_capture_share: .5,
+    confidence: { status: "insufficient_blocks" as const, method: "paired_daily_moving_block_bootstrap" as const,
+      coverage_basis: "partial" as const, level: .95, block_trading_days: 5, minimum_blocks: 10,
+      paired_date_count: 37, effective_block_count: 7, mean_difference_pct: 1.2, lower_pct: null, upper_pct: null } };
+  body.cohorts[0].pool_comparison = { "5": scenario };
+  body.cohorts[0].research_pool_comparison = { "5": {
+    validation_version: "daily-radar-next-open-price-v2", return_basis: "next_open", price_basis: "unadjusted_price",
+    dividends_included: false, cost_model: "assumed_total_cost_percentage_points", last_evaluated_date: "2026-07-15",
+    cost_scenarios: { "0": scenario },
+  } };
+  return body;
+}
+
+test("Partial coverage publishes six next-open metrics and observation rates with event exclusions", async ({ page }) => {
+  await setup(page, partialValidation());
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const panel = page.getByTestId("research-pool-quality");
+  const row = panel.getByRole("row", { name: /全部入池/ });
+  await expect(row.getByRole("rowheader")).toContainText("部分樣本 92.7%");
+  await expect(row.getByRole("cell")).toHaveText([
+    "38／44", "38／38", "3.5%", "2.5%", "50.0%", "-8.0%", "-12.0%", "-4.0%", "2／1／3",
+  ]);
+  const summary = panel.getByRole("region", { name: "樣本覆蓋與累積進度" });
+  for (const label of ["92.7%", "部分樣本（≥85% 可參考）", "未滿期 2", "事件排除 1", "異常缺漏 3"]) {
+    await expect(summary).toContainText(label);
+  }
+  const confirmation = page.getByTestId("confirmation-rate");
+  await expect(confirmation).toHaveText("50.0%");
+  await expect(confirmation.locator("..")).toContainText("部分樣本");
+  const invalidation = page.getByText("突破前失效率", { exact: true }).first().locator("..");
+  await expect(invalidation).toContainText("10.5%");
+  await expect(invalidation).toContainText("部分樣本");
+  await expect(page.getByRole("row", { name: /資料完整度/ }).getByRole("cell")).toHaveText(Array(3).fill("部分樣本（92.7%）"));
+  await expect(page.getByText("合法市場事件排除（拆股／減資／停牌／下市）", { exact: true }).locator("+ dd")).toHaveText("1");
+  await expect(page.getByText("異常缺漏", { exact: true }).locator("+ dd")).toHaveText("3");
+  await expect(page.getByText("0.0%", { exact: true })).toHaveCount(0);
+  for (const width of [1440, 375]) {
+    await page.setViewportSize({ width, height: 812 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  }
+  await page.getByLabel("報酬計算口徑").selectOption("signal_close");
+  const legacyPool = page.getByRole("heading", { name: "候選池選股與排序品質 · 5 日" }).locator("..");
+  await expect(legacyPool.getByRole("row", { name: /全部入池.*部分樣本 92.7%/ }).getByRole("cell"))
+    .toHaveText(["38／44", "38／38", "50.0%", "2.5%", "2／1／3"]);
+  await expect(page.getByTestId("pool-capture-share")).toHaveText("50.0%");
+});
+
+test("Seven paired blocks show progress and the daily point estimate before a confidence interval", async ({ page }) => {
+  await setup(page, partialValidation());
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const ci = page.getByTestId("research-confidence");
+  await expect(page.getByRole("region", { name: "樣本覆蓋與累積進度" })).toContainText("7 / 10");
+  await expect(ci).toContainText("已累積 7 / 10 個完整日期區塊，37 個配對日期");
+  await expect(ci).toContainText("目前每日平均超額差（點估計）：1.2%");
+  await expect(ci).toContainText("基於部分已覆蓋樣本（≥85%）");
+  await expect(ci).toContainText("達 10 個完整日期區塊且配對日期覆蓋率達 80% 後，才估計 95% 區間");
+  await expect(ci).not.toContainText("95% 估計區間：");
+});
+
+test("The header identifies the confirmed calendar cutoff separately from the query date", async ({ page }) => {
+  await setup(page, { ...validationFixture, effective_as_of_date: "2026-07-14", calendar_through_date: "2026-07-14" });
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  await expect(page.getByText("統計基準日（日曆確認至）2026-07-14，查詢日 2026-07-16")).toBeVisible();
+});
+
+test("Changing the lookback keeps the previous period and statistics until the new response arrives", async ({ page }) => {
+  const next = structuredClone(validationFixture);
+  next.lookback_days = 180;
+  next.sample_start_date = "2026-01-18";
+  next.cohorts[0].windows["5"].top_3.confirmation_rate = .7;
+  await setup(page);
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const url = "**/daily-radar/validation?lookback_days=180";
+  await page.route(url, async route => {
+    await pending;
+    await route.fulfill({ json: next });
+  });
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const confirmation = page.getByTestId("confirmation-rate");
+  await expect(confirmation).toHaveText("60.0%");
+  const request = page.waitForRequest(url);
+  await page.getByLabel("驗證樣本期間").selectOption("180");
+  try {
+    await request;
+    await expect(page.getByText("樣本範圍（最近 90 日）", { exact: true })).toBeVisible();
+    await expect(confirmation).toHaveText("60.0%");
+    await expect(page.getByText("正在讀取驗證結果…")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(page.getByText("樣本範圍（最近 180 日）", { exact: true })).toBeVisible();
+  await expect(confirmation).toHaveText("70.0%");
+});
+
+test("Research distinguishes immature windows, small publishable samples and insufficient coverage", async ({ page }) => {
+  const body = partialValidation();
+  const report = body.cohorts[0].research_pool_comparison!["5"].cost_scenarios["0"];
+  const unavailable = { median_return_pct: null, median_excess_return_pct: null, positive_excess_rate: null,
+    worst_decile_mean_return_pct: null, worst_adverse_excursion_pct: null, median_adverse_excursion_pct: null };
+  report.top_3 = { ...report.top_3, ...unavailable, coverage_status: "insufficient", coverage_ratio: null,
+    evaluated_count: 0, evaluable_count: 0, sample_count: 4, immature_count: 4, excluded_event_count: 0, data_gap_count: 0 };
+  report.top_5 = { ...report.top_5, coverage_ratio: .9, sample_count: 10, evaluated_count: 9,
+    evaluable_count: 10, worst_decile_mean_return_pct: null, immature_count: 0, excluded_event_count: 0, data_gap_count: 1 };
+  report.comparable_shadow = { ...report.comparable_shadow, ...unavailable, coverage_status: "insufficient", coverage_ratio: .8,
+    sample_count: 10, evaluated_count: 8, evaluable_count: 10, immature_count: 0, excluded_event_count: 0, data_gap_count: 2 };
+  report.confidence = { ...report.confidence, status: "incomplete_coverage", coverage_basis: "insufficient",
+    paired_date_count: 0, effective_block_count: 0, mean_difference_pct: null };
+  report.observed_positive_capture_share = null;
+  await setup(page, body);
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const panel = page.getByTestId("research-pool-quality");
+  await expect(panel.getByRole("row", { name: /每日前 3 檔/ }).getByText("尚待滿期", { exact: true })).toHaveCount(6);
+  await expect(panel.getByRole("row", { name: /每日前 5 檔/ })).toContainText("需至少 10 筆樣本");
+  await expect(panel.getByRole("row", { name: /可比較未入選/ }).getByText("資料不足（低於 85%）", { exact: true })).toHaveCount(6);
+  await expect(panel.getByText("0.0%", { exact: true })).toHaveCount(0);
+});
