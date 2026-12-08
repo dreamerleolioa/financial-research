@@ -51,12 +51,15 @@ def seed_pending(db):
 
 
 @pytest.mark.parametrize("saved", [False, True])
-@pytest.mark.parametrize("proof", ["current", "stale", "absent", "conflicting", "signal_uncovered", "mature"])
-def test_public_pending_rows_require_current_full_calendar_and_expire_at_maturity(db, saved, proof):
+@pytest.mark.parametrize("proof", ["current", "one_day_lag", "lag_14", "lag_15", "absent",
+                                    "conflicting", "signal_uncovered", "mature"])
+def test_public_pending_rows_use_recent_full_calendar_and_expire_at_maturity(db, saved, proof):
     prepared = seed_pending(db)
     cutoff = DAY if proof == "mature" else PENDING_DAY
-    if proof == "stale":
+    if proof == "one_day_lag":
         prepared.step_statuses = {"validation-calendar": calendar(SIGNAL, PENDING_DAY-timedelta(days=1)).payload()}
+    elif proof in ("lag_14", "lag_15"):
+        cutoff = PENDING_DAY + timedelta(days=14 if proof == "lag_14" else 15)
     elif proof == "absent": prepared.step_statuses = {}
     elif proof == "conflicting":
         db.add(DailyRadarPreparedRun(run_date=PENDING_DAY-timedelta(days=1), market="TW", symbol_count=0,
@@ -78,7 +81,10 @@ def test_public_pending_rows_require_current_full_calendar_and_expire_at_maturit
         body = read_observation_validation(db, market="TW", as_of_date=cutoff, lookback_days=365).model_dump(mode="json")
     finally:
         event.remove(db.get_bind(), "before_cursor_execute", observe)
-    immature = proof == "current"
+    immature = proof in ("current", "one_day_lag", "lag_14")
+    effective = {"current": cutoff, "mature": cutoff, "signal_uncovered": cutoff,
+                 "one_day_lag": cutoff - timedelta(days=1), "lag_14": PENDING_DAY}.get(proof)
+    assert body["effective_as_of_date"] == (effective.isoformat() if effective else None)
     for window in WINDOWS:
         diagnostic = body["cohorts"][0]["windows"][str(window)]["all_selected"]
         assert diagnostic["immature_observation_count"] == int(immature)

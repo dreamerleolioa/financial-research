@@ -1,22 +1,21 @@
 """Descriptive downside metrics and paired daily, horizon-block uncertainty."""
-from collections import Counter, defaultdict
+from bisect import bisect_left, bisect_right
 from math import ceil
 from random import Random
-from statistics import mean, median
+from statistics import mean
 
-from ai_stock_sentinel.calibration.forward_validation import candidate_key, number, parse_date
-from ai_stock_sentinel.daily_radar.pool_quality import pool_comparisons, ranked_pool_groups
+from ai_stock_sentinel.daily_radar.pool_quality import pool_report, pool_window_samples
 from ai_stock_sentinel.daily_radar.research_validation import (
     RESEARCH_COSTS, RESEARCH_PRICE_BASIS, RESEARCH_VALIDATION_VERSION,
 )
+from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar
 
 
 MIN_CONFIDENCE_BLOCKS = 10
 BOOTSTRAP_ITERATIONS = 500
 
 
-def research_pool_comparisons(candidates, outcomes, windows, *, calendar=None):
-    saved = []
+def _research_outcomes(outcomes):
     for row in outcomes:
         if row.get("validation_version") != RESEARCH_VALIDATION_VERSION:
             continue
@@ -24,131 +23,64 @@ def research_pool_comparisons(candidates, outcomes, windows, *, calendar=None):
         if row["status"] == "validated" and (
             data.get("return_basis") != "next_open" or data.get("price_basis") != RESEARCH_PRICE_BASIS
         ):
-            row = row | {"status": "skipped", "skip_reason": "research_basis_mismatch", "outcome": {}}
-        saved.append(row)
-    grouped = ranked_pool_groups(candidates)
-    member_keys = {cohort: {candidate_key(c) for members in groups.values() for c in members}
-                   for cohort, groups in grouped.items()}
-    by_candidate = {(candidate_key(row), row["window_days"]): row for row in saved}
+            row = row | {"status": "skipped", "skip_reason": "research_basis_mismatch"}
+        yield row
+
+
+def research_pool_comparisons(candidates, outcomes, windows, *, calendar=None):
+    calendar = MaturityCalendar.for_sessions(calendar)
+    through = str(calendar.days[-1]) if calendar is not None and calendar.days else None
     comparisons = {}
-    for cost in RESEARCH_COSTS:
-        adjusted = []
-        for row in saved:
-            data = row.get("outcome") or {}
-            excess = number(data.get("excess_return_vs_benchmark_pct"))
-            adjusted.append(row | {"outcome": data | {
-                "excess_return_vs_benchmark_pct": excess - cost
-                    if excess is not None and number(data.get("forward_return_pct")) is not None else None}})
-        base = pool_comparisons(candidates, adjusted, windows, calendar=calendar)
-        for cohort, windows_report in base.items():
-            comparisons.setdefault(cohort, {})
-            for window in windows:
-                report = windows_report[str(window)]
-                for group in ("selected", "top_3", "top_5", "comparable_shadow"):
-                    report[group].update(_risk_stats(
-                        grouped[cohort][group], by_candidate, window, cost, report[group], calendar))
-                result = comparisons[cohort].setdefault(str(window), {
-                    "validation_version": RESEARCH_VALIDATION_VERSION, "return_basis": "next_open",
-                    "price_basis": RESEARCH_PRICE_BASIS, "dividends_included": False,
-                    "cost_model": "assumed_total_cost_percentage_points", "cost_scenarios": {},
-                    "calendar_through_date": max(calendar).isoformat() if calendar else None,
-                })
-                if cost == 0:
-                    confidence = _confidence(grouped[cohort], by_candidate, window, report, calendar, strategy=cohort)
-                    result["last_evaluated_date"] = max((r["evaluation_as_of_date"] for r in saved
-                        if r["window_days"] == window and r.get("evaluation_as_of_date")
-                        and candidate_key(r) in member_keys[cohort]),
-                        default=None)
-                else:
-                    # Equal assumed costs in the two groups cancel in the paired difference.
-                    confidence = result["cost_scenarios"]["0"]["confidence"]
-                report["confidence"] = confidence
-                result["cost_scenarios"][format(cost, "g")] = report
+    for cohort, window, samples, last_evaluated in pool_window_samples(
+            candidates, _research_outcomes(outcomes), windows, calendar, research=True):
+        confidence = _confidence(samples, window, calendar, strategy=cohort)
+        scenarios = {format(cost, "g"): pool_report(samples, cost, research=True) | {"confidence": confidence}
+                     for cost in RESEARCH_COSTS}
+        comparisons.setdefault(cohort, {})[str(window)] = {
+            "validation_version": RESEARCH_VALIDATION_VERSION, "return_basis": "next_open",
+            "price_basis": RESEARCH_PRICE_BASIS, "dividends_included": False,
+            "cost_model": "assumed_total_cost_percentage_points", "cost_scenarios": scenarios,
+            "calendar_through_date": through, "last_evaluated_date": last_evaluated,
+        }
     return comparisons
 
 
-def _risk_stats(candidates, outcomes, window, cost, base, calendar):
-    returns, adverse = [], []
-    missing_risk = 0
-    reasons = Counter()
-    for candidate in candidates:
-        row = outcomes.get((candidate_key(candidate), window))
-        if row is None:
-            signal = parse_date(candidate["record_date"])
-            immature = calendar is not None and signal in calendar and sum(day > signal for day in calendar) < window
-            reasons["window_not_mature" if immature else "missing_outcome"] += 1
-            continue
-        if row["status"] != "validated":
-            reasons[row.get("skip_reason") or "validation_skipped"] += 1
-            continue
-        data = row.get("outcome") or {}
-        gross = number(data.get("forward_return_pct"))
-        excess = number(data.get("excess_return_vs_benchmark_pct"))
-        if gross is None or excess is None or not row.get("benchmark_symbol"):
-            reasons["missing_return_metric"] += 1
-            continue
-        returns.append(gross - cost)
-        risk = number(data.get("max_adverse_excursion_pct"))
-        if risk is None or not -100 <= risk <= 0:
-            missing_risk += 1
-            reasons["missing_risk_metric"] += 1
-        else:
-            adverse.append(risk)
-    complete = base["coverage_complete"] and len(returns) == base["evaluated_count"]
-    risk_complete = complete and not missing_risk and len(adverse) == len(returns)
-    tail_size = ceil(len(returns) * .1)
-    return {
-        "median_return_pct": round(median(returns), 4) if complete and returns else None,
-        "worst_decile_mean_return_pct": round(mean(sorted(returns)[:tail_size]), 4)
-            if complete and len(returns) >= 10 else None,
-        "worst_adverse_excursion_pct": min(adverse) if risk_complete and adverse else None,
-        "median_adverse_excursion_pct": round(median(adverse), 4) if risk_complete and adverse else None,
-        "risk_sample_count": len(adverse), "missing_risk_count": missing_risk,
-        "missing_reasons": dict(reasons),
-    }
-
-
-def _confidence(groups, outcomes, window, report, calendar, *, strategy):
+def _confidence(samples, window, calendar, *, strategy):
     result = {"status": "insufficient_blocks", "method": "paired_daily_moving_block_bootstrap",
               "level": .95, "block_trading_days": window, "minimum_blocks": MIN_CONFIDENCE_BLOCKS,
-              "paired_date_count": 0, "effective_block_count": 0,
+              "paired_date_count": 0, "effective_block_count": 0, "coverage_basis": "insufficient",
               "mean_difference_pct": None, "lower_pct": None, "upper_pct": None}
-    if any(value in ("unknown", "legacy") for value in strategy):
-        return result | {"status": "strategy_unknown", "effective_block_count": None}
-    selected, shadow = report["selected"], report["comparable_shadow"]
-    if (not selected["coverage_complete"] or not shadow["coverage_complete"]
-            or (selected["benchmark_symbols"] and shadow["benchmark_symbols"]
-                and selected["benchmark_symbols"] != shadow["benchmark_symbols"])):
+    selected, shadow = samples["selected"], samples["comparable_shadow"]
+    coverage = {selected.stats["coverage_status"], shadow.stats["coverage_status"]}
+    if "insufficient" in coverage or selected.stats["benchmark_symbols"] != shadow.stats["benchmark_symbols"]:
         return result | {"status": "incomplete_coverage"}
-    daily = {}
-    for group in ("selected", "comparable_shadow"):
-        by_day = defaultdict(lambda: defaultdict(list))
-        for candidate in groups[group]:
-            row = outcomes.get((candidate_key(candidate), window))
-            if row is None or row["status"] != "validated":
-                continue
-            value = number((row.get("outcome") or {}).get("excess_return_vs_benchmark_pct"))
-            if value is not None:
-                by_day[parse_date(candidate["record_date"])][candidate["symbol"]].append(value)
-        daily[group] = {day: mean(mean(values) for values in symbols.values()) for day, symbols in by_day.items()}
-    paired = sorted(set(daily["selected"]) & set(daily["comparable_shadow"]))
+    result["coverage_basis"] = "partial" if "partial" in coverage else "complete"
+    strategy_known = all(value not in ("unknown", "legacy") for value in strategy)
+    if not strategy_known:
+        result["status"] = "strategy_unknown"
+    # A symbol repeated on the same day contributes only one daily observation.
+    paired = sorted(selected.daily_excess.keys() & shadow.daily_excess.keys())
     result["paired_date_count"] = len(paired)
+    def daily_mean(by_symbol):
+        return mean(mean(values) for values in by_symbol.values())
+    deltas = {day: daily_mean(selected.daily_excess[day]) - daily_mean(shadow.daily_excess[day]) for day in paired}
+    if deltas:
+        result["mean_difference_pct"] = round(mean(deltas.values()), 4)
     if calendar is None:
-        return result | {"status": "calendar_missing", "effective_block_count": None}
+        return result | {"status": "calendar_missing" if strategy_known else "strategy_unknown",
+                         "effective_block_count": None}
     if not paired:
         return result
-    deltas = {day: daily["selected"][day] - daily["comparable_shadow"][day] for day in paired}
-    result["mean_difference_pct"] = round(mean(deltas.values()), 4)
-    dates = sorted({day for day in calendar if paired[0] <= day <= paired[-1]})
-    if any(day not in dates for day in paired):
+    if not calendar.session_set.issuperset(paired):
         return result | {"status": "calendar_missing"}
+    dates = calendar.days[bisect_left(calendar.days, paired[0]):bisect_right(calendar.days, paired[-1])]
     run = 0
     for day in dates:
         run = run + 1 if day in deltas else 0
         if run == window:
             result["effective_block_count"] += 1
             run = 0
-    if result["effective_block_count"] < MIN_CONFIDENCE_BLOCKS:
+    if not strategy_known or result["effective_block_count"] < MIN_CONFIDENCE_BLOCKS:
         return result
     if len(paired) / len(dates) < .8:
         return result | {"status": "sparse_comparable_dates"}

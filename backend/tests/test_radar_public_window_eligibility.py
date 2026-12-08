@@ -114,3 +114,20 @@ def test_calendar_coverage_is_checked_per_saved_window(db, basis):
         assert stats['coverage_complete'] is (window <= 20)
     assert {r['window_days'] for r in body['calendar_invalid_windows']} == {40, 60}
     assert {r['reason'] for r in body['calendar_invalid_windows']} == {'official_calendar_unavailable'}
+
+
+@pytest.mark.parametrize('defect', [None, 'conflict', 'explicit_null_identity'])
+def test_summary_preserves_all_legacy_session_evidence(db, defect):
+    cal = seed_basis(db, 'next_open')
+    row = db.scalar(select(Result).where(Result.window_days == 5))
+    payload = dict(row.outcome)
+    payload.pop('validation_window')
+    if defect == 'explicit_null_identity':
+        payload['validation_window'] = None
+    dates = [str(day) for day in cal.sessions if SIGNAL < day <= row.target_date]
+    payload['official_rights_recovery'] = {'session_dates': dates, 'raw': 'x' * 100_000}
+    payload['official_corporate_action'] = {'session_dates': dates[:-1] if defect == 'conflict' else dates}
+    row.outcome = payload
+    db.commit()
+    body = read_observation_validation(db, market='TW', as_of_date=DAY, lookback_days=365).model_dump()
+    assert selected(body, 'next_open', 5)['evaluated_count'] == int(defect is None)

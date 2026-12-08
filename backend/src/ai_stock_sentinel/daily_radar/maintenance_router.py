@@ -28,6 +28,7 @@ from ai_stock_sentinel.daily_radar.dependencies import (
     get_taiwan_institutional_report_provider,
 )
 from ai_stock_sentinel.daily_radar.forward_validation import load_price_series_from_raw_data
+from ai_stock_sentinel.daily_radar.validation_snapshots import DEFAULT_WARM_LOOKBACK_DAYS, warm_validation_read_snapshots
 from ai_stock_sentinel.daily_radar.validation_preparation import ValidationAcceptanceConflict
 from ai_stock_sentinel.daily_radar.institutional_archive_universe import (
     InstitutionalArchiveUniverseError,
@@ -56,6 +57,7 @@ from ai_stock_sentinel.daily_radar.research_validation import run_research_valid
 from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarChipContextUpdateRequest,
     DailyRadarChipContextUpdateResponse,
+    ValidationSnapshotWarmRequest,
     DailyRadarForwardValidationRunRequest,
     DailyRadarForwardValidationRunResponse,
     DailyRadarInstitutionalFlowsBackfillRequest,
@@ -313,6 +315,34 @@ def update_daily_radar_chip_context_endpoint(
 
 
 @router.post(
+    "/internal/daily-radar/validation/warm-snapshots",
+    dependencies=[Depends(require_daily_radar_internal_auth)],
+)
+def warm_daily_radar_validation_endpoint(
+    payload: ValidationSnapshotWarmRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    request = payload or ValidationSnapshotWarmRequest()
+    result = warm_validation_read_snapshots(
+        db, market=request.market, as_of_date=request.as_of_date or dependencies._backend_today(),
+        lookback_days_list=DEFAULT_WARM_LOOKBACK_DAYS if request.lookback_days is None else request.lookback_days,
+    )
+    db.commit()
+    return result
+
+
+def _warm_after_validation(db, market, as_of_date):
+    try:
+        warm_validation_read_snapshots(db, market=market, as_of_date=as_of_date)
+        db.commit()
+    except Exception as exc:
+        with suppress(Exception):
+            db.rollback()
+        logger.warning("Validation snapshot warm failed market=%s as_of_date=%s error=%s",
+                       market, as_of_date, type(exc).__name__)
+
+
+@router.post(
     "/internal/daily-radar/forward-validation/run",
     response_model=DailyRadarForwardValidationRunResponse,
     dependencies=[Depends(require_daily_radar_internal_auth)],
@@ -344,6 +374,7 @@ def run_daily_radar_forward_validation_endpoint(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         db.commit()
+        _warm_after_validation(db, request.market, as_of_date)
         return DailyRadarForwardValidationRunResponse(**result)
     from ai_stock_sentinel.daily_radar.validation_execution import run_signal_close_validation
     from ai_stock_sentinel.calibration.price_provider import YFinanceForwardPriceProvider
@@ -353,13 +384,15 @@ def run_daily_radar_forward_validation_endpoint(
         if (store := store_for_session(db)) is not None:
             price_provider = CachedForwardPrices(db, store=store, provider=price_provider)
     try:
-        return run_signal_close_validation(db, request, as_of_date=as_of_date,
+        response = run_signal_close_validation(db, request, as_of_date=as_of_date,
             price_provider=price_provider, calendar_provider=calendar_provider,
             raw_price_loader=load_price_series_from_raw_data, official_price_collector=collector)
     except ValidationAcceptanceConflict as exc:
         raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _warm_after_validation(db, request.market, as_of_date)
+    return response
 
 
 @router.post(

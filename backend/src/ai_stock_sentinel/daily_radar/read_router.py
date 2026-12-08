@@ -21,7 +21,7 @@ from ai_stock_sentinel.daily_radar.repository import (
     get_symbol_candidate_history,
 )
 from ai_stock_sentinel.daily_radar.schemas import DailyRadarRunResponse, DailyRadarValidationResponse
-from ai_stock_sentinel.daily_radar.validation_read import read_observation_validation
+from ai_stock_sentinel.daily_radar.validation_snapshots import read_cached_observation_validation
 from ai_stock_sentinel.db.session import get_db
 
 
@@ -79,8 +79,9 @@ def get_daily_radar_validation_endpoint(
     db: Session = Depends(get_db),
 ) -> DailyRadarValidationResponse:
     with db.no_autoflush:
-        return read_observation_validation(db, market=market, as_of_date=dependencies._backend_today(),
-                                           lookback_days=lookback_days)
+        return read_cached_observation_validation(
+            db, market=market, as_of_date=dependencies._backend_today(), lookback_days=lookback_days,
+        )
 
 
 @router.get("/daily-radar/{run_date}", response_model=DailyRadarRunResponse, response_model_exclude_none=True)
