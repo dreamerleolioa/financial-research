@@ -4,9 +4,11 @@ from datetime import date
 import json
 from pathlib import Path
 import re
+import time
+from urllib.error import HTTPError
 
 from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION, baseline_digest, digest
-from daily_radar_http import diagnostic_json, post, request_deadline
+from daily_radar_http import diagnostic_json, post, request_deadline, retry_transient_http
 
 
 def validate_ref(ref):
@@ -92,6 +94,12 @@ def acknowledge_uploaded(endpoint, token, directory, *, write=post):
         if (ref.get('state') == 'complete' and delivered
                 and re.fullmatch('[0-9a-f]{64}', key)
                 and (path.parent / ('readiness-' + key + '.json')).is_file()):
-            with request_deadline(15):
-                write(endpoint.rstrip('/') + '/internal/daily-radar/gap-reports/' + key + '/ack?step=' + str(ref['step']),
-                      token, {}, timeout=15)
+            url = endpoint.rstrip('/') + '/internal/daily-radar/gap-reports/' + key + '/ack?step=' + str(ref['step'])
+            def attempt(timeout):
+                with request_deadline(timeout):
+                    return write(url, token, {}, timeout=timeout)
+            try:
+                retry_transient_http(attempt, deadline=time.monotonic() + 15, request_limit=15)
+            except HTTPError as exc:
+                exc.close()
+                raise

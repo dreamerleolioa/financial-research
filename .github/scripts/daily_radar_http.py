@@ -8,6 +8,40 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
+TRANSIENT_HTTP_BACKOFF_SECONDS = (0.25, 0.75)
+
+
+def retry_transient_http(attempt_fn, *, deadline, request_limit, clock=time.monotonic,
+                         sleep=time.sleep, max_retries=2, backoff_seconds=TRANSIENT_HTTP_BACKOFF_SECONDS,
+                         can_retry=None, on_retry=None):
+    """Share one request budget across attempts and their backoff."""
+    started = clock()
+    call_deadline = min(deadline, started + request_limit)
+    timeout = call_deadline - clock()
+    if timeout <= 0:
+        raise TimeoutError('radar_driver_budget_exhausted')
+
+    attempt = 0
+    while True:
+        try:
+            return attempt_fn(timeout)
+        except HTTPError as exc:
+            if exc.code not in TRANSIENT_HTTP_STATUSES or attempt >= min(max_retries, len(backoff_seconds)):
+                raise
+            delay = backoff_seconds[attempt]
+            if call_deadline - clock() <= delay or (can_retry is not None and not can_retry()):
+                raise
+            exc.close()
+            sleep(delay)
+            timeout = call_deadline - clock()
+            if timeout <= 0:
+                raise
+            if on_retry is not None:
+                on_retry()
+            attempt += 1
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise HTTPError(req.full_url, code, "evidence_redirect_rejected", headers, fp)

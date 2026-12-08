@@ -5,10 +5,13 @@ from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 import json
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from typing import Any
+from itertools import chain, groupby
+from operator import itemgetter
+from typing import Any, Literal
 
 from sqlalchemy import Integer, and_, case, cast, extract, func, literal, or_, select, true, union_all
 from sqlalchemy.orm import Session
@@ -99,6 +102,12 @@ DEFAULT_ABLATION_GROUPS = (
     "relative_strength",
     "market_regime_penalty",
 )
+_OUTCOME_FIELDS = (
+    "forward_return_pct",
+    "excess_return_vs_benchmark_pct",
+    "max_adverse_excursion_pct",
+    "hit_above_threshold",
+)
 
 
 @dataclass(frozen=True)
@@ -117,6 +126,15 @@ class _DailyRadarReplayContext:
     incomplete_ranking_groups: list[dict[str, Any]]
     exclusion_reasons: dict[str, int]
     replay_workload: dict[str, Any]
+    ablation_passes: dict[frozenset[str], list[dict[str, Any]]] | None = None
+    config_passes: dict[ScoringConfig, list[dict[str, Any]]] | None = None
+
+    def ablated_rows(self, excluded_codes: set[str]) -> list[dict[str, Any]]:
+        if self.ablation_passes is not None:
+            return self.ablation_passes[frozenset(excluded_codes)]
+        return _replay_daily_radar_rows(
+            self.eligible_rows, ScoringConfig(), excluded_rule_codes=excluded_codes,
+        )
 
 
 def build_ablation_report(
@@ -181,6 +199,7 @@ def build_monthly_rule_review_report(
         end_date=month_end,
         benchmark_symbol=benchmark_symbol,
         validation_version=version,
+        include_replay_input=False,
     )
     ablation = build_ablation_report(
         rows,
@@ -191,6 +210,8 @@ def build_monthly_rule_review_report(
     )
     validated_rows = [row for row in rows if row.get("status") == "validated"]
     rule_recommendations = _rule_recommendations(validated_rows, min_sample_count=min_sample_count)
+    skip_reasons = _skip_reasons(rows)
+    del rows, validated_rows
     watermarks = _daily_radar_completeness_watermarks(
         session,
         market=market,
@@ -203,36 +224,30 @@ def build_monthly_rule_review_report(
         str(value)
         for value in _as_list(cohort.get("selected_months"))
     ]
-    selected_month_set = set(selected_months)
     replay_workload = _daily_radar_replay_workload_preflight(
         session,
         market=market,
         selected_months=selected_months,
     )
-    if replay_workload["capacity_exceeded"]:
-        optimizer_rows: list[dict[str, Any]] = []
-    else:
-        optimizer_detail_rows = validation_rows_from_results(
+    if selected_months and not replay_workload["capacity_exceeded"]:
+        replay_context = _stream_daily_radar_replay_context(
             session,
             market=market,
-            start_date=None,
-            end_date=None,
             benchmark_symbol=benchmark_symbol,
             validation_version=version,
-            selected_months=selected_months,
+            baseline_config=ScoringConfig(),
+            cohort=cohort,
+            min_replay_coverage=min_replay_coverage,
+            replay_workload=replay_workload,
         )
-        optimizer_rows = [
-            row
-            for row in optimizer_detail_rows
-            if str(row.get("signal_date") or "")[:7] in selected_month_set
-        ]
-    replay_context = _prepare_daily_radar_replay_context(
-        optimizer_rows,
-        baseline_config=ScoringConfig(),
-        cohort=cohort,
-        min_replay_coverage=min_replay_coverage,
-        replay_workload=replay_workload,
-    )
+    else:
+        replay_context = _prepare_daily_radar_replay_context(
+            [],
+            baseline_config=ScoringConfig(),
+            cohort=cohort,
+            min_replay_coverage=min_replay_coverage,
+            replay_workload=replay_workload,
+        )
     counterfactual_ablation = _counterfactual_ablation_report(
         replay_context,
         min_sample_count=min_sample_count,
@@ -277,7 +292,7 @@ def build_monthly_rule_review_report(
         },
         "co_occurrence_summary": ablation["ablation_groups"],
         "rule_recommendations": rule_recommendations,
-        "skip_reasons": _skip_reasons(rows),
+        "skip_reasons": skip_reasons,
         "cohort": cohort,
         "completeness_watermarks": watermarks,
         "baseline_config": ScoringConfig().to_dict(),
@@ -320,27 +335,53 @@ def validation_rows_from_results(
     benchmark_symbol: str = DEFAULT_BENCHMARK_SYMBOL,
     validation_version: str | None = None,
     selected_months: Sequence[str] | None = None,
+    include_replay_input: bool = True,
 ) -> list[dict[str, Any]]:
-    version = validation_version or FORWARD_VALIDATION_VERSION
+    return list(_iter_validation_rows(
+        session,
+        market=market,
+        start_date=start_date,
+        end_date=end_date,
+        selected_months=selected_months,
+        benchmark_symbol=benchmark_symbol,
+        validation_version=validation_version or FORWARD_VALIDATION_VERSION,
+        projection="full" if include_replay_input else "monthly",
+    ))
+
+
+def _iter_validation_rows(
+    session: Session,
+    *,
+    market: str,
+    start_date: date | None,
+    end_date: date | None,
+    benchmark_symbol: str,
+    validation_version: str,
+    selected_months: Sequence[str] | None,
+    projection: Literal["full", "monthly", "replay"],
+) -> Generator[dict[str, Any]]:
+    candidate = DailyRadarCandidate.__table__.c
+    run = DailyRadarRun.__table__.c
+    validation = DailyRadarForwardValidationResult.__table__.c
     date_predicate = _date_filter(
-        DailyRadarRun.run_date,
+        run.run_date,
         start_date=start_date,
         end_date=end_date,
         selected_months=selected_months,
     )
     ranked_runs = (
         select(
-            DailyRadarRun.id.label("run_id"),
+            run.id.label("run_id"),
             func.row_number().over(
-                partition_by=DailyRadarRun.run_date,
+                partition_by=run.run_date,
                 order_by=(
-                    DailyRadarRun.created_at.desc(),
-                    DailyRadarRun.id.desc(),
+                    run.created_at.desc(),
+                    run.id.desc(),
                 ),
             ).label("row_number"),
         )
         .where(
-            DailyRadarRun.market == market,
+            run.market == market,
             public_run_predicate(),
             date_predicate,
         )
@@ -350,53 +391,83 @@ def validation_rows_from_results(
         ranked_runs.c.row_number == 1
     )
     windows = _forward_windows_subquery()
-
+    columns = [
+        candidate.id.label("candidate_id"), candidate.run_id, candidate.symbol, run.run_date,
+        candidate.matched_rules, candidate.risk_labels, windows.c.window_days, validation.status,
+        validation.signal_date, validation.benchmark_symbol, validation.skip_reason,
+    ]
+    if projection != "monthly":
+        columns.extend((
+            candidate.primary_bucket, candidate.secondary_buckets,
+            candidate.observation_score, candidate.bucket_scores,
+            case(
+                (windows.c.window_days == DEFAULT_FORWARD_WINDOWS[0], candidate.input_snapshot),
+                else_=None,
+            ).label("input_snapshot"),
+        ))
+    else:
+        columns.extend((
+            candidate.input_snapshot["market_context"]["regime"].as_string().label("input_regime"),
+            candidate.input_snapshot["replay_input"]["market_context"]["benchmark"]["symbol"]
+            .as_json().label("candidate_benchmark"),
+            candidate.score_breakdown["market_context"]["details"]["regime"].as_string().label("score_regime"),
+            candidate.score_breakdown["relative_strength"].as_json().label("relative_strength"),
+        ))
+    if projection == "full":
+        columns.extend((candidate.repeat_status, candidate.score_breakdown, candidate.data_dates, validation.outcome))
+    else:
+        # The JSON -> operator keeps booleans distinct from 0/1 on SQLite as well as PostgreSQL.
+        columns.extend(validation.outcome.op("->")(key).label(key) for key in _OUTCOME_FIELDS)
     query = (
-        select(
-            DailyRadarForwardValidationResult,
-            DailyRadarCandidate,
-            DailyRadarRun,
-            windows.c.window_days,
-        )
-        .select_from(DailyRadarCandidate)
-        .join(DailyRadarRun, DailyRadarCandidate.run_id == DailyRadarRun.id)
+        select(*columns)
+        .select_from(DailyRadarCandidate.__table__)
+        .join(DailyRadarRun.__table__, candidate.run_id == run.id)
         .join(windows, true())
         .outerjoin(
-            DailyRadarForwardValidationResult,
+            DailyRadarForwardValidationResult.__table__,
             and_(
-                DailyRadarForwardValidationResult.candidate_id
-                == DailyRadarCandidate.id,
-                DailyRadarForwardValidationResult.window_days
-                == windows.c.window_days,
-                DailyRadarForwardValidationResult.validation_version == version,
+                validation.candidate_id == candidate.id,
+                validation.window_days == windows.c.window_days,
+                validation.validation_version == validation_version,
             ),
         )
         .where(
-            DailyRadarRun.market == market,
+            run.market == market,
             date_predicate,
-            DailyRadarRun.id.in_(latest_run_ids),
-            DailyRadarCandidate.selection_status == "selected",
-            taiwan_stock_symbol_predicate(DailyRadarCandidate.symbol) if market.upper() == "TW" else true(),
+            run.id.in_(latest_run_ids),
+            candidate.selection_status == "selected",
+            taiwan_stock_symbol_predicate(candidate.symbol) if market.upper() == "TW" else true(),
         )
         .order_by(
-            DailyRadarRun.run_date.asc(),
-            DailyRadarRun.created_at.desc(),
-            DailyRadarRun.id.desc(),
-            DailyRadarCandidate.symbol.asc(),
+            run.run_date.asc(),
+            run.created_at.desc(),
+            run.id.desc(),
+            candidate.symbol.asc(),
             windows.c.window_days.asc(),
         )
+        .execution_options(yield_per=30)
     )
-    return [
-        _row_from_result(
-            result,
-            candidate,
-            run,
-            window_days=int(window_days),
-            benchmark_symbol=benchmark_symbol,
-            validation_version=version,
-        )
-        for result, candidate, run, window_days in session.execute(query).all()
-    ]
+    # Core cursors decode rows on iteration and do not perform the ORM query's autoflush.
+    if session.autoflush:
+        session.flush()
+    with session.execute(query) as result:
+        for _, candidate_windows in groupby(result.mappings(), key=itemgetter("candidate_id")):
+            # window_days is ascending; the first window owns this candidate's snapshot.
+            first = next(candidate_windows)
+            snapshot = _projected_candidate_snapshot(first, projection)
+            candidate_benchmark = (
+                str(first["candidate_benchmark"] or DEFAULT_BENCHMARK_SYMBOL)
+                if projection == "monthly"
+                else candidate_forward_validation_benchmark_symbol(snapshot["input_snapshot"])
+            )
+            for window in chain((first,), candidate_windows):
+                yield _projected_validation_row(
+                    window,
+                    snapshot,
+                    benchmark_symbol=benchmark_symbol,
+                    candidate_benchmark=candidate_benchmark,
+                    validation_version=validation_version,
+                )
 
 
 def render_rule_review_markdown(report: Mapping[str, Any]) -> str:
@@ -569,21 +640,11 @@ def _counterfactual_ablation_report(
     min_sample_count: int,
     ablation_groups: Sequence[str] = DEFAULT_ABLATION_GROUPS,
 ) -> list[dict[str, Any]]:
-    replayable = replay_context.eligible_rows
     baseline = replay_context.baseline_rows
     registry = get_rule_registry()
     results: list[dict[str, Any]] = []
     for group in ablation_groups:
-        group_entries = {
-            code
-            for code, entry in registry.items()
-            if entry.ablation_group == group
-        }
-        excluded_codes = {
-            code
-            for code in group_entries
-            if registry[code].tier in SCORING_ACTIVE_TIERS
-        }
+        group_entries, excluded_codes, bucket_excluded_codes = _ablation_rule_sets(registry, group)
         if not excluded_codes:
             for window in DEFAULT_FORWARD_WINDOWS:
                 before = [
@@ -685,25 +746,9 @@ def _counterfactual_ablation_report(
                     "bucket_impacts": {},
                 })
             continue
-        ablated = _replay_daily_radar_rows(
-            replayable,
-            ScoringConfig(),
-            excluded_rule_codes=excluded_codes,
-        )
-        bucket_excluded_codes = {
-            bucket: {
-                code
-                for code in excluded_codes
-                if registry[code].bucket == bucket
-            }
-            for bucket in DAILY_RADAR_BUCKETS
-        }
+        ablated = replay_context.ablated_rows(excluded_codes)
         bucket_ablated = {
-            bucket: _replay_daily_radar_rows(
-                replayable,
-                ScoringConfig(),
-                excluded_rule_codes=codes,
-            )
+            bucket: replay_context.ablated_rows(codes)
             for bucket, codes in bucket_excluded_codes.items()
             if codes
         }
@@ -774,6 +819,18 @@ def _counterfactual_ablation_report(
                 ),
             })
     return results
+
+
+def _ablation_rule_sets(
+    registry: Mapping[str, RuleRegistryEntry], group: str,
+) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    entries = {code for code, entry in registry.items() if entry.ablation_group == group}
+    active = {code for code in entries if registry[code].tier in SCORING_ACTIVE_TIERS}
+    by_bucket = {
+        bucket: {code for code in active if registry[code].bucket == bucket}
+        for bucket in DAILY_RADAR_BUCKETS
+    }
+    return entries, active, by_bucket
 
 
 def _bucket_counterfactual_impacts(
@@ -932,90 +989,83 @@ def _recommendation(
     return "monitor"
 
 
-def _row_from_result(
-    result: DailyRadarForwardValidationResult | None,
-    candidate: DailyRadarCandidate,
-    run: DailyRadarRun,
+def _projected_validation_row(
+    window: Mapping[str, Any],
+    snapshot: dict[str, Any],
     *,
-    window_days: int,
     benchmark_symbol: str,
+    candidate_benchmark: str,
     validation_version: str,
 ) -> dict[str, Any]:
-    snapshot = _candidate_snapshot(candidate, run)
-    if result is None:
-        return {
-            "candidate_id": candidate.id,
-            "symbol": candidate.symbol,
-            "signal_date": run.run_date.isoformat(),
-            "window_days": window_days,
-            "validation_version": validation_version,
-            "benchmark_symbol": None,
-            "status": "missing",
-            "skip_reason": "validation_result_missing",
-            "outcome": {},
-            "candidate_snapshot": snapshot,
-            "validation_identity_valid": None,
-        }
-    identity_valid = (
-        result.signal_date == run.run_date
-        and result.benchmark_symbol == benchmark_symbol
-        and result.benchmark_symbol
-        == candidate_forward_validation_benchmark_symbol(
-            candidate.input_snapshot
+    status = window["status"]
+    skip_reason = window["skip_reason"]
+    identity_valid = None
+    outcome = {}
+    if status is None:
+        skip_reason = "validation_result_missing"
+    else:
+        identity_valid = (
+            window["signal_date"] == window["run_date"]
+            and window["benchmark_symbol"] == benchmark_symbol == candidate_benchmark
         )
-    )
-    if not identity_valid:
-        return {
-            "candidate_id": candidate.id,
-            "symbol": candidate.symbol,
-            "signal_date": run.run_date.isoformat(),
-            "window_days": window_days,
-            "validation_version": validation_version,
-            "benchmark_symbol": result.benchmark_symbol,
-            "status": "missing",
-            "skip_reason": "validation_identity_mismatch",
-            "outcome": {},
-            "candidate_snapshot": snapshot,
-            "validation_identity_valid": False,
-        }
+        if identity_valid:
+            outcome = (
+                dict(window["outcome"] or {}) if "outcome" in window
+                else {key: window[key] for key in _OUTCOME_FIELDS}
+            )
+        else:
+            skip_reason = "validation_identity_mismatch"
     return {
-        "candidate_id": result.candidate_id,
-        "symbol": candidate.symbol,
-        "signal_date": result.signal_date.isoformat(),
-        "window_days": result.window_days,
-        "validation_version": result.validation_version,
-        "benchmark_symbol": result.benchmark_symbol,
-        "status": result.status,
-        "skip_reason": result.skip_reason,
-        "outcome": dict(result.outcome or {}),
+        "candidate_id": window["candidate_id"],
+        "symbol": window["symbol"],
+        "signal_date": snapshot["record_date"],
+        "window_days": window["window_days"],
+        "validation_version": validation_version,
+        "benchmark_symbol": window["benchmark_symbol"],
+        "status": status if identity_valid else "missing",
+        "skip_reason": skip_reason,
+        "outcome": outcome,
         "candidate_snapshot": snapshot,
-        "validation_identity_valid": True,
+        "validation_identity_valid": identity_valid,
     }
 
 
-def _candidate_snapshot(candidate: DailyRadarCandidate, run: DailyRadarRun) -> dict[str, Any]:
-    score_breakdown = _mapping(candidate.score_breakdown)
-    return {
-        "candidate_id": candidate.id,
-        "run_id": run.id,
-        "symbol": candidate.symbol,
-        "record_date": run.run_date.isoformat(),
-        "primary_bucket": candidate.primary_bucket,
-        "secondary_buckets": list(candidate.secondary_buckets or []),
-        "observation_score": candidate.observation_score,
-        "bucket_scores": dict(candidate.bucket_scores or {}),
-        "matched_rule_codes": _matched_rule_codes(candidate.matched_rules),
-        "matched_rules": list(candidate.matched_rules or []),
-        "risk_labels": list(candidate.risk_labels or []),
-        "market_regime": _market_regime(candidate),
-        "relative_strength_bucket": _relative_strength_bucket(score_breakdown),
-        "repeat_status": candidate.repeat_status,
-        "score_decile": _score_decile(candidate.observation_score),
-        "data_freshness_status": "data_gap" if "data_gap" in set(candidate.risk_labels or []) else "fresh",
-        "score_breakdown": dict(candidate.score_breakdown or {}),
-        "input_snapshot": dict(candidate.input_snapshot or {}),
-        "data_dates": dict(candidate.data_dates or {}),
+def _projected_candidate_snapshot(row: Mapping[str, Any], projection: str) -> dict[str, Any]:
+    snapshot = {
+        "candidate_id": row["candidate_id"],
+        "run_id": row["run_id"],
+        "symbol": row["symbol"],
+        "record_date": row["run_date"].isoformat(),
+        "risk_labels": row["risk_labels"] or [],
+        "matched_rule_codes": _matched_rule_codes(row["matched_rules"]),
     }
+    if projection == "monthly":
+        return snapshot | {
+            "market_regime": str(row["input_regime"] or row["score_regime"] or "unknown"),
+            "relative_strength_bucket": _relative_strength_bucket({"relative_strength": row["relative_strength"]}),
+        }
+    snapshot.update(
+        primary_bucket=row["primary_bucket"],
+        secondary_buckets=row["secondary_buckets"] or [],
+        observation_score=row["observation_score"],
+        bucket_scores=row["bucket_scores"] or {},
+        input_snapshot=row["input_snapshot"] or {},
+    )
+    if projection == "full":
+        score_breakdown = row["score_breakdown"] or {}
+        market_context = _mapping(snapshot["input_snapshot"].get("market_context"))
+        score_market = _mapping(_mapping(score_breakdown.get("market_context")).get("details"))
+        snapshot.update(
+            matched_rules=row["matched_rules"] or [],
+            repeat_status=row["repeat_status"],
+            market_regime=str(market_context.get("regime") or score_market.get("regime") or "unknown"),
+            relative_strength_bucket=_relative_strength_bucket(score_breakdown),
+            score_decile=_score_decile(row["observation_score"]),
+            score_breakdown=score_breakdown,
+            data_freshness_status="data_gap" if "data_gap" in snapshot["risk_labels"] else "fresh",
+            data_dates=row["data_dates"] or {},
+        )
+    return snapshot
 
 
 def _daily_radar_completeness_watermarks(
@@ -1308,9 +1358,9 @@ def _scoring_candidate_reports(
                 replay_context.ranking_pool_complete
             ),
             replay_ranking_pool_status=replay_context.ranking_pool_status,
+            config_passes=replay_context.config_passes,
         )
-        for parameter, step in TUNABLE_SCORING_PARAMETERS.items()
-        for direction in ((1,) if parameter in INCREASE_ONLY_SCORING_PARAMETERS else (-1, 1))
+        for parameter, direction, step in _scoring_parameter_steps()
     ]
     return reports, {
         **replay_context.replay_coverage,
@@ -1320,6 +1370,157 @@ def _scoring_candidate_reports(
         "exclusion_reasons": replay_context.exclusion_reasons,
         "replay_workload": replay_context.replay_workload,
     }
+
+
+def _stream_daily_radar_replay_context(
+    session: Session,
+    *,
+    market: str,
+    benchmark_symbol: str,
+    validation_version: str,
+    baseline_config: ScoringConfig,
+    cohort: Mapping[str, Any],
+    min_replay_coverage: float,
+    replay_workload: dict[str, Any],
+) -> _DailyRadarReplayContext:
+    selected_months = cohort["selected_months"]
+    registry = get_rule_registry()
+    ablation_passes: dict[frozenset[str], list[dict[str, Any]]] = {}
+    for group in DEFAULT_ABLATION_GROUPS:
+        _, active, by_bucket = _ablation_rule_sets(registry, group)
+        for codes in (active, *by_bucket.values()):
+            if codes:
+                ablation_passes[frozenset(codes)] = []
+    config_passes: dict[ScoringConfig, list[dict[str, Any]]] = {
+        _changed_scoring_config(baseline_config, *step): [] for step in _scoring_parameter_steps()
+    }
+    selected_windows: list[dict[str, Any]] = []
+    eligible_windows: list[dict[str, Any]] = []
+    baseline_rows: list[dict[str, Any]] = []
+    incomplete_ids: set[int] = set()
+    mismatch_ids: set[int] = set()
+    capacity_exceeded = False
+    rows = _iter_validation_rows(
+        session, market=market, start_date=None, end_date=None,
+        selected_months=selected_months, benchmark_symbol=benchmark_symbol,
+        validation_version=validation_version, projection="replay",
+    )
+    with closing(rows):
+        for _, day in groupby(rows, key=itemgetter("signal_date")):
+            eligible_day, oversized = _eligible_replay_day(
+                day, selected_windows, eligible_windows, incomplete_ids, retain_inputs=not capacity_exceeded,
+            )
+            if oversized and not capacity_exceeded:
+                # A group limit blocks baseline verification for the entire cohort, including earlier dates.
+                capacity_exceeded = True
+                mismatch_ids.clear()
+                baseline_rows.clear()
+                ablation_passes.clear()
+                for summaries in config_passes.values():
+                    summaries.clear()
+            if incomplete_ids:
+                ablation_passes.clear()
+            if not capacity_exceeded:
+                mismatch_ids.update(_score_daily_replay_passes(
+                    eligible_day, baseline_config, baseline_rows, ablation_passes, config_passes,
+                ))
+            del eligible_day
+
+    if mismatch_ids:
+        eligible_windows = [row for row in eligible_windows if row["candidate_id"] not in mismatch_ids]
+    status, incomplete_groups = _daily_radar_ranking_pool_completeness(selected_windows, eligible_windows)
+    return _DailyRadarReplayContext(
+        eligible_rows=[],
+        baseline_rows=baseline_rows,
+        replay_coverage=replay_coverage_summary(
+            selected_windows, eligible_windows, sample_key="candidate_id", date_key="signal_date",
+            selected_months=selected_months, minimum_coverage=min_replay_coverage,
+        ),
+        ranking_pool_complete=status == "complete",
+        ranking_pool_status=status,
+        incomplete_ranking_groups=incomplete_groups,
+        exclusion_reasons={
+            reason: len(ids) for reason, ids in (
+                ("baseline_replay_mismatch", mismatch_ids), ("replay_input_incomplete", incomplete_ids),
+            ) if ids
+        },
+        replay_workload=replay_workload,
+        ablation_passes=ablation_passes,
+        config_passes=config_passes,
+    )
+
+
+def _eligible_replay_day(
+    day: Iterable[dict[str, Any]],
+    selected_windows: list[dict[str, Any]],
+    eligible_windows: list[dict[str, Any]],
+    incomplete_ids: set[int],
+    *,
+    retain_inputs: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    eligible = []
+    oversized = False
+    for count, (candidate_id, windows) in enumerate(groupby(day, key=itemgetter("candidate_id")), start=1):
+        if count == MAX_GOVERNANCE_CANDIDATES_PER_GROUP + 1:
+            oversized = True
+            eligible.clear()
+        first = next(windows)
+        replay_input = _mapping(first["candidate_snapshot"]["input_snapshot"].get("replay_input"))
+        benchmark = _mapping(_mapping(replay_input.get("market_context")).get("benchmark"))
+        benchmark_symbol = str(benchmark.get("symbol") or "")
+        # Windows share the scoring inputs, but each validation result has its own benchmark identity.
+        complete = _is_complete_daily_radar_replay_input(first | {"benchmark_symbol": benchmark_symbol})
+        for row in chain((first,), windows):
+            window = {key: row[key] for key in ("candidate_id", "signal_date", "window_days")}
+            selected_windows.append(window)
+            if complete and str(row["benchmark_symbol"] or "") == benchmark_symbol:
+                eligible_windows.append(window)
+                if retain_inputs and not oversized:
+                    eligible.append(row)
+            else:
+                incomplete_ids.add(candidate_id)
+    return eligible, oversized
+
+
+def _score_daily_replay_passes(
+    eligible: list[dict[str, Any]],
+    baseline_config: ScoringConfig,
+    baseline_rows: list[dict[str, Any]],
+    ablation_passes: dict[frozenset[str], list[dict[str, Any]]],
+    config_passes: dict[ScoringConfig, list[dict[str, Any]]],
+) -> set[int]:
+    baseline = _replay_daily_radar_rows(eligible, baseline_config)
+    mismatch_ids = _baseline_replay_mismatch_candidate_ids(baseline)
+    if mismatch_ids:
+        # Keep the baseline selection made before exclusions. Other passes rank the remaining pool.
+        baseline = [row for row in baseline if row["candidate_id"] not in mismatch_ids]
+        eligible = [row for row in eligible if row["candidate_id"] not in mismatch_ids]
+        ablation_passes.clear()
+
+    # Passes often produce the same selection. Share read-only summaries within this date.
+    summaries: dict[tuple, dict[str, Any]] = {}
+
+    def append_pass(buffer: list[dict[str, Any]], replayed: list[dict[str, Any]]) -> None:
+        for row in replayed:
+            key = (
+                row["candidate_id"], row["window_days"], row["replayed_primary_bucket"],
+                row["selected_for_rank"], row["selected_for_secondary"],
+            )
+            summary = summaries.get(key)
+            if summary is None:
+                summary = {field: row[field] for field in (
+                    "candidate_id", "symbol", "signal_date", "record_date", "window_days", "status", "outcome",
+                    "baseline_primary_bucket", "replayed_primary_bucket", "selected_for_rank", "selected_for_secondary",
+                )}
+                summaries[key] = summary
+            buffer.append(summary)
+
+    append_pass(baseline_rows, baseline)
+    for codes, buffer in ablation_passes.items():
+        append_pass(buffer, _replay_daily_radar_rows(eligible, baseline_config, excluded_rule_codes=codes))
+    for config, buffer in config_passes.items():
+        append_pass(buffer, _replay_daily_radar_rows(eligible, config))
+    return mismatch_ids
 
 
 def _prepare_daily_radar_replay_context(
@@ -1840,6 +2041,23 @@ def _is_finite_replay_number(value: Any) -> bool:
         return False
 
 
+def _scoring_parameter_steps() -> Iterator[tuple[str, int, float | int]]:
+    for parameter, step in TUNABLE_SCORING_PARAMETERS.items():
+        for direction in ((1,) if parameter in INCREASE_ONLY_SCORING_PARAMETERS else (-1, 1)):
+            yield parameter, direction, step
+
+
+def _changed_scoring_config(
+    baseline_config: ScoringConfig, parameter: str, direction: int, step: float | int,
+) -> ScoringConfig:
+    raw_after = getattr(baseline_config, parameter) + direction * step
+    if parameter == "secondary_bucket_threshold":
+        after_value = max(0, min(100, int(raw_after)))
+    else:
+        after_value = max(0.0, round(float(raw_after), 4))
+    return replace(baseline_config, **{parameter: after_value})
+
+
 def _scoring_candidate_report(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1855,16 +2073,15 @@ def _scoring_candidate_report(
     replay_coverage_ok: bool,
     replay_ranking_pool_complete: bool,
     replay_ranking_pool_status: str,
+    config_passes: Mapping[ScoringConfig, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     before_value = getattr(baseline_config, parameter)
-    raw_after = before_value + (direction * step)
-    after_value: float | int
-    if parameter == "secondary_bucket_threshold":
-        after_value = max(0, min(100, int(raw_after)))
-    else:
-        after_value = max(0.0, round(float(raw_after), 4))
-    candidate_config = replace(baseline_config, **{parameter: after_value})
-    candidate_rows = _replay_daily_radar_rows(rows, candidate_config)
+    candidate_config = _changed_scoring_config(baseline_config, parameter, direction, step)
+    after_value = getattr(candidate_config, parameter)
+    candidate_rows = (
+        config_passes[candidate_config] if config_passes is not None
+        else _replay_daily_radar_rows(rows, candidate_config)
+    )
     training_months = set(str(value) for value in _as_list(cohort.get("training_months")))
     holdout_month = str(cohort.get("holdout_month") or "")
     before_training = [row for row in baseline_rows if str(row["record_date"])[:7] in training_months]
@@ -2379,12 +2596,6 @@ def _month_bounds(year: int, month: int) -> tuple[date, date]:
         end_exclusive = date(year, month + 1, 1)
 
     return start, end_exclusive - timedelta(days=1)
-
-
-def _market_regime(candidate: DailyRadarCandidate) -> str:
-    market_context = _mapping(_mapping(candidate.input_snapshot).get("market_context"))
-    score_market = _mapping(_mapping(_mapping(candidate.score_breakdown).get("market_context")).get("details"))
-    return str(market_context.get("regime") or score_market.get("regime") or "unknown")
 
 
 def _relative_strength_bucket(score_breakdown: Mapping[str, Any]) -> str:

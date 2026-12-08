@@ -1,18 +1,24 @@
+from io import BytesIO
+import json
+import pickle
 from threading import Event
-from time import sleep
+from time import monotonic, sleep
+from urllib.error import HTTPError, URLError
+
+import pytest
 
 from run_daily_radar_jobs import run
 
 DATES = {'7': '2026-11-15', '8': '2026-11-16', '9': '2026-11-17'}
 
 
-def exercise(tmp_path, write, *, limit, job_ids=('7',)):
+def exercise(tmp_path, write, *, limit, job_ids=('7',), clock=monotonic):
     def read(url, token, **kwargs):
         if url.endswith('/capabilities'):
             return {'enabled': True, 'version': 'radar-durable-v1', 'parallel_window_advance': True}
         return {'jobs': [{'job_id': key, 'run_date': DATES[key]} for key in job_ids]}
     return run(endpoint='https://radar.invalid', token='', output_dir=tmp_path, resume=True,
-               max_work=limit, max_seconds=5, read=read, write=write)
+               max_work=limit, max_seconds=5, read=read, write=write, clock=clock)
 
 
 def status(path, **fields):
@@ -206,6 +212,77 @@ def test_stale_empty_probe_after_final_page_cannot_pause_ready_windows(tmp_path)
     assert committed.is_set() and result['errors']==[]
 
 
+class UnreadableBody(BytesIO):
+    def read(self, *args):
+        pytest.fail('HTTP error body was read')
+
+
+@pytest.mark.parametrize('statuses', [(502,), (503, 504)])
+def test_parallel_advance_recovers_from_transient_http(tmp_path, statuses):
+    streams = []
+    timeouts = []
+
+    def write(url, token, payload, *, timeout):
+        assert all(stream.closed for stream in streams)
+        timeouts.append(timeout)
+        if len(streams) < len(statuses):
+            code = statuses[len(streams)]
+            streams.append(UnreadableBody(b'private body'))
+            raise HTTPError(url, code, 'temporary', {}, streams[-1])
+        return status(url)
+
+    result = exercise(tmp_path, write, limit=len(statuses) + 1)
+    assert result['status'] == 'recorded_or_advanced' and result['errors'] == []
+    assert result['advanced_requests'] == len(statuses) + 1
+    assert len(timeouts) == len(statuses) + 1
+    assert all(0 < later < earlier for earlier, later in zip(timeouts, timeouts[1:]))
+
+
+def test_parallel_advance_exhausts_transient_http_retries(tmp_path):
+    from radar_window_driver import AdvanceRequestError, _advance
+
+    streams = []
+
+    def fail(url, *args, **kwargs):
+        assert all(stream.closed for stream in streams)
+        streams.append(UnreadableBody(b'private body'))
+        raise HTTPError(url, 502, 'private reason', {}, streams[-1])
+
+    def worker(url, token, payload, *, timeout):
+        with pytest.raises(AdvanceRequestError) as caught:
+            _advance(fail, url, token, timeout, monotonic() + timeout)
+        serialized = pickle.dumps(caught.value)
+        assert b'private' not in serialized
+        raise pickle.loads(serialized)
+
+    result = exercise(tmp_path, worker, limit=4)
+    assert len(streams) == 3 and all(stream.closed for stream in streams)
+    assert result['advanced_requests'] == 3
+    assert result['status'] == 'failed'
+    error, = result['errors']
+    assert (error['error_type'], error['http_status']) == ('HTTPError', 502)
+    assert 'private' not in (tmp_path / 'jobs.json').read_text()
+
+
+@pytest.mark.parametrize('failure', [409, 422, 500, TimeoutError(), URLError('connection')])
+def test_parallel_advance_does_not_retry_other_errors(tmp_path, failure):
+    calls = []
+
+    def write(url, *args, **kwargs):
+        calls.append(url)
+        if isinstance(failure, int):
+            raise HTTPError(url, failure, 'private', {}, UnreadableBody())
+        raise failure
+
+    result = exercise(tmp_path, write, limit=3)
+    assert len(calls) == 1 and result['status'] == 'failed'
+    error, = result['errors']
+    if isinstance(failure, int):
+        assert (error['error_type'], error['http_status']) == ('HTTPError', failure)
+    else:
+        assert error['error_type'] == type(failure).__name__
+
+
 def test_http_failure_records_status_without_transferring_response_stream(tmp_path):
     import pickle
     from urllib.error import HTTPError
@@ -224,6 +301,82 @@ def test_http_failure_records_status_without_transferring_response_stream(tmp_pa
         invoke('https://example.invalid')
     except Exception as exc:
         assert type(pickle.loads(pickle.dumps(exc))) is type(exc)
+
+
+@pytest.mark.parametrize('limit', [150, 1])
+def test_parallel_advance_counts_transient_attempts_against_work_limit(tmp_path, limit):
+    checkpoints = []
+    def write(url, *args, **kwargs):
+        checkpoints.append(json.loads((tmp_path / 'jobs.json').read_text())['advanced_requests'])
+        if len(checkpoints) == 1:
+            raise HTTPError(url, 502, 'temporary', {}, UnreadableBody())
+        return status(url, runnable_now=True)
+
+    result = exercise(tmp_path, write, limit=limit)
+    assert checkpoints == list(range(1, limit + 1))
+    assert result['advanced_requests'] == limit
+    if limit == 1:
+        assert result['status'] == 'failed'
+        error, = result['errors']
+        assert error['http_status'] == 502
+    else:
+        assert result['status'] == 'recorded_or_advanced'
+        assert result['errors'] == [] and result['stop_reason'] == 'work_limit'
+
+
+def test_normal_advance_spends_last_request_during_window_backoff(tmp_path, monkeypatch):
+    import radar_window_driver
+
+    window_released = Event()
+    advance_windows = radar_window_driver.advance_windows
+    def observe_release(*args, released, **kwargs):
+        def release(job, slot):
+            released(job, slot)
+            checkpoint = json.loads((tmp_path / 'jobs.json').read_text())
+            assert slot == 'window' and checkpoint['advanced_requests'] == 2
+            assert [request['slot'] for request in checkpoint['in_flight']] == ['normal']
+            window_released.set()
+        return advance_windows(*args, released=release, **kwargs)
+    monkeypatch.setattr(radar_window_driver, 'advance_windows', observe_release)
+
+    calls = []
+    def write(url, *args, **kwargs):
+        slot = 'window' if 'window_only' in url else 'normal'
+        calls.append(slot)
+        if slot == 'window':
+            raise HTTPError(url, 502, 'temporary', {}, UnreadableBody())
+        if len(calls) == 1:
+            assert window_released.wait(2)
+            return status(url, runnable_now=True)
+        return status(url)
+
+    result = exercise(tmp_path, write, limit=3)
+    assert calls == ['normal', 'window', 'normal']
+    assert result['advanced_requests'] == 3 and result['status'] == 'failed'
+    error, = result['errors']
+    assert (error['slot'], error['http_status']) == ('window', 502)
+
+
+def test_parallel_backoff_past_call_deadline_preserves_original_error(tmp_path, monkeypatch):
+    now = 0
+    def oversleep(delay):
+        nonlocal now
+        assert delay == .25
+        checkpoint = json.loads((tmp_path / 'jobs.json').read_text())
+        assert checkpoint['advanced_requests'] == 1 and checkpoint['in_flight'] == []
+        now = 3  # Past the 2.5-second call deadline, still inside the five-second run.
+    monkeypatch.setattr('radar_window_driver.sleep', oversleep)
+
+    calls = []
+    def write(url, *args, **kwargs):
+        calls.append(url)
+        raise HTTPError(url, 504, 'temporary', {}, UnreadableBody())
+
+    result = exercise(tmp_path, write, limit=2, clock=lambda: now)
+    assert result['advanced_requests'] == len(calls) == 1
+    assert result['status'] == 'failed'
+    error, = result['errors']
+    assert error['http_status'] == 504
 
 
 def test_newer_idle_window_observation_keeps_normal_closing_page_runnable(tmp_path):

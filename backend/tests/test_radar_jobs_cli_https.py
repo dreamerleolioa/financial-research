@@ -8,8 +8,11 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 
+import pytest
 
-def test_cli_round_trip_records_exact_date_and_enforces_lane_deadlines(tmp_path):
+
+@pytest.mark.parametrize('transient_first', [False, True], ids=['healthy', 'transient-502'])
+def test_cli_round_trip_records_exact_date_and_enforces_lane_deadlines(tmp_path, transient_first):
     cert,key=tmp_path/'cert.pem',tmp_path/'key.pem'
     subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(key),'-out',str(cert),
         '-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost'],
@@ -39,7 +42,11 @@ def test_cli_round_trip_records_exact_date_and_enforces_lane_deadlines(tmp_path)
                     'lanes':['publication','signal_close','next_open']};self.reply(result,202);return
             assert self.path.endswith('/jobs/7/advance') and body=={}
             advances.append(self.path)
-            self.reply(result|{'advanced_count':1 if len(advances)==1 else 0,'runnable_now':False,'data_ready':len(advances)>1})
+            if transient_first and len(advances) == 1:
+                self.reply({'error': 'private gateway body local-mock-token'}, 502)
+                return
+            completed = len(advances) - int(transient_first)
+            self.reply(result|{'advanced_count':1 if completed==1 else 0,'runnable_now':False,'data_ready':completed>1})
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cert,key)
     server.socket=context.wrap_socket(server.socket,server_side=True)
@@ -55,6 +62,8 @@ def test_cli_round_trip_records_exact_date_and_enforces_lane_deadlines(tmp_path)
         server.shutdown();server.server_close();thread.join(timeout=5)
     assert result.returncode==0,(result.stdout,result.stderr)
     evidence=json.loads((output/'jobs.json').read_text())
-    assert evidence['readiness_deadline_passed'] is True and evidence['advanced_requests']==2
-    assert len(advances)==2 and len(paths)==5
+    assert evidence['readiness_deadline_passed'] is True and evidence['advanced_requests'] == len(advances)
+    assert len(advances) == 2 + int(transient_first) and len(paths) == 5 + int(transient_first)
     assert 'local-mock-token' not in (output/'jobs.json').read_text()+result.stdout+result.stderr
+    diagnostics = result.stdout + result.stderr + ''.join(path.read_text() for path in output.iterdir())
+    assert 'private gateway body' not in diagnostics and 'local-mock-token' not in diagnostics

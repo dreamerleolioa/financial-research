@@ -13,8 +13,8 @@ from ai_stock_sentinel.daily_radar.institutional_flow import (
 )
 
 
-TWSE_T86_URL = "https://www.twse.com.tw/fund/T86"
-TWSE_T86_FALLBACK_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
+TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
+TWSE_T86_FALLBACK_URL = "https://www.twse.com.tw/fund/T86"
 TPEX_3I_URL = (
     "https://www.tpex.org.tw/web/stock/3insti/daily_trade/"
     "3itrade_hedge_result.php"
@@ -368,6 +368,8 @@ def _request_and_normalize(
     sleep: Sleeper,
     normalize: Callable[[Mapping[str, Any]], NormalizedReport],
 ) -> NormalizedReport:
+    from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
+
     for attempt in range(max_attempts):
         response: Any = None
         url = urls[min(attempt, len(urls) - 1)]
@@ -384,9 +386,15 @@ def _request_and_normalize(
             if not isinstance(payload, Mapping):
                 raise TypeError("official response is not an object")
             return normalize(payload)
+        except SourceDependencyBusy:
+            raise
         except Exception as exc:
             is_last_attempt = attempt + 1 >= max_attempts
-            if is_last_attempt or not _is_retryable_request_failure(response):
+            if (
+                is_last_attempt
+                or getattr(exc, "retryable", None) is False
+                or not _is_retryable_request_failure(response)
+            ):
                 if isinstance(exc, OfficialInstitutionalReportError):
                     raise
                 raise OfficialInstitutionalReportError(

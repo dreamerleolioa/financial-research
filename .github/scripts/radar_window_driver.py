@@ -2,10 +2,10 @@
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from multiprocessing import get_context
-from time import monotonic
+from time import monotonic, sleep
 from urllib.error import HTTPError
 
-from daily_radar_http import post, request_deadline
+from daily_radar_http import TRANSIENT_HTTP_BACKOFF_SECONDS, TRANSIENT_HTTP_STATUSES, post, request_deadline
 
 
 class AdvanceRequestError(Exception):
@@ -21,23 +21,24 @@ def _advance(write, url, token, seconds, deadline):
             with request_deadline(timeout):
                 return write(url, token, {}, timeout=timeout)
         return write(url, token, {}, timeout=timeout)
+    except HTTPError as exc:
+        exc.close()
+        raise AdvanceRequestError(type(exc).__name__, exc.code) from None
     except AdvanceRequestError:
         raise
     except Exception as exc:
-        status = None
-        if isinstance(exc, HTTPError):
-            status = exc.code
-            exc.close()
-        raise AdvanceRequestError(type(exc).__name__, status) from None
+        raise AdvanceRequestError(type(exc).__name__, None) from None
 
 
-def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, clock, record, submitted, owner=None, window_batch=False, prior_requests=0):
+def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, clock, record, submitted,
+                    released=None, owner=None, window_batch=False, prior_requests=0):
     pool = (ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn'))
             if write is post else ThreadPoolExecutor(max_workers=2))
     due = deque(jobs)
     unvisited = {job['job_id'] for job in jobs}
     unvisited_dates = {job['run_date'] for job in jobs}
     running = {}
+    retrying = {}
     paused = set()
     transferring = set()
     closing = set()
@@ -63,8 +64,10 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
     probe_at = None
     timed_out = False
 
-    def dispatch(job, slot):
-        nonlocal sent
+    def dispatch(job, slot, retries_used=0, call_deadline=None):
+        nonlocal sent, probe_at
+        if call_deadline is None:
+            call_deadline = min(deadline, clock() + seconds)
         path = f"/jobs/{job['job_id']}/advance"
         if slot == 'window':
             path += '?window_only=true'
@@ -76,19 +79,38 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
         served[job['job_id']] += 1
         served_by_date[job['run_date']] += 1
         submitted(job, slot)
-        worker_deadline = monotonic() + max(0, deadline - clock())
-        future = pool.submit(_advance, write, endpoint + path, token, seconds, worker_deadline)
-        running[future] = (job, slot)
+        remaining = min(seconds, call_deadline - clock())
+        worker_deadline = monotonic() + remaining
+        future = pool.submit(_advance, write, endpoint + path, token, remaining, worker_deadline)
+        running[future] = (job, slot, retries_used, call_deadline)
+        if slot == 'normal':
+            probe_at = clock() + .25
 
     def enqueue(job):
         if job not in due:
             due.append(job)
 
+    def failed(job, slot, exc):
+        record(job, slot, None, exc)
+        if slot == 'window':
+            paused.add(job['job_id'])
+
     try:
-        while due or running or busy_normal:
-            slots = {slot: job for job, slot in running.values()}
+        while due or running or retrying or busy_normal:
+            for key, (retry_at, job, slot, retries_used, call_deadline, exc) in list(retrying.items()):
+                now = clock()
+                if sent >= limit or now >= call_deadline:
+                    failed(job, slot, exc)
+                elif now >= retry_at:
+                    dispatch(job, slot, retries_used, call_deadline)
+                else:
+                    continue
+                del retrying[key]
+
+            slots = {slot: job for job, slot, _, _ in running.values()}
+            reserved = {slot for _, slot in retrying}
             can_start = deadline - clock() >= seconds and sent < limit
-            if can_start and due and 'normal' not in slots:
+            if can_start and due and 'normal' not in slots and 'normal' not in reserved:
                 unvisited_due = [job for job in due if job['job_id'] in unvisited]
                 if window_batch:
                     new_dates = [job for job in unvisited_due if job['run_date'] in unvisited_dates]
@@ -100,10 +122,9 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                 slots['normal'] = job
                 unvisited.discard(job['job_id'])
                 unvisited_dates.discard(job['run_date'])
-                probe_at = clock() + .25
             normal = slots.get('normal')
             delay = None
-            if can_start and 'window' not in slots and (normal is not None or busy_normal):
+            if can_start and 'window' not in slots and 'window' not in reserved and (normal is not None or busy_normal):
                 # Each date first gets enough budget for a general advance.
                 eligible = [job for job in due if job['job_id'] not in paused | transferring]
                 if normal is not None and normal['job_id'] not in paused | transferring:
@@ -114,28 +135,44 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                     if not delay:
                         dispatch(pick(eligible) if window_batch else eligible[0], 'window')
                         delay = None
-            if not running:
+            if not running and not retrying:
                 break
-            remaining = deadline - clock()
+            now = clock()
+            remaining = deadline - now
             if remaining <= 0:
                 timed_out = True
-                for job, slot in running.values():
+                for _, job, slot, _, _, exc in retrying.values():
+                    failed(job, slot, exc)
+                for job, slot, _, _ in running.values():
                     record(job, slot, None, TimeoutError('radar_driver_budget_exhausted'))
                     enqueue(job)
                 break
-            done, _ = wait(running, timeout=remaining if delay is None else min(remaining, delay),
-                           return_when=FIRST_COMPLETED)
+            timeout = remaining if delay is None else min(remaining, delay)
+            if retrying:
+                next_retry = min(retry[0] for retry in retrying.values())
+                timeout = min(timeout, max(0, next_retry - now))
+            if not running:
+                sleep(timeout)
+                continue
+            done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
-                job, slot = running.pop(future)
+                job, slot, retries_used, call_deadline = running.pop(future)
                 key = job['job_id']
                 try:
                     status = future.result()
                     if any(status.get(k) != job['run_date'] for k in ('requested_run_date', 'effective_run_date')):
                         raise ValueError('radar_job_date_mismatch')
                 except Exception as exc:
-                    record(job, slot, None, exc)
-                    if slot == 'window':
-                        paused.add(key)
+                    if (isinstance(exc, AdvanceRequestError) and exc.args[0] == 'HTTPError'
+                            and exc.args[1] in TRANSIENT_HTTP_STATUSES and sent < limit
+                            and retries_used < len(TRANSIENT_HTTP_BACKOFF_SECONDS)):
+                        retry_at = clock() + TRANSIENT_HTTP_BACKOFF_SECONDS[retries_used]
+                        if retry_at < call_deadline:
+                            if released is not None:
+                                released(job, slot)
+                            retrying[key, slot] = (retry_at, job, slot, retries_used + 1, call_deadline, exc)
+                            continue
+                    failed(job, slot, exc)
                     continue
                 record(job, slot, status, None)
                 previous = latest.get(key)
@@ -177,8 +214,8 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                     probe_at = clock() + .25
                 elif slot == 'window':
                     paused.add(key)
-                normal_active = any(other_slot == 'normal' and other == job
-                                    for other, other_slot in running.values())
+                normal_active = (key, 'normal') in retrying or any(
+                    other_slot == 'normal' and other == job for other, other_slot, _, _ in running.values())
                 # Window-only responses carry the previous reconciliation's completion flag.
                 verified_complete = slot == 'normal' and effective is status and status.get('intent_complete')
                 needs_normal = key in closing or key in unvisited or (effective.get('advanced_count') and not verified_complete)
