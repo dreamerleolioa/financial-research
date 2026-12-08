@@ -166,7 +166,7 @@ def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, divide
     return research_rows(stock, dividends), research_rows(benchmark, {})
 
 
-def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, vendor_benchmark=()):
+def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, vendor_benchmark=(), anchor_evidence=None):
     dates = list(map(str, sessions))
     scope = set(dates[1:])
     symbol = candidate["symbol"]
@@ -184,7 +184,8 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
     events = sorted(
         (e for e in official.events if e["effective_date"] in scope), key=lambda e: e["effective_date"]
     )
-    if not events or (symbol.endswith(".TW") and basis == "next_open" and len(events) == 1 and events[0].get("notice") != "權息"):
+    if not events or (symbol.endswith(".TW") and basis == "next_open" and len(events) == 1
+                      and events[0].get("notice") != "權息" and events[0]["effective_date"] != dates[1]):
         return None  # Keep existing single-issue TWSE next-open recovery and its proof format.
     stock = _window(official.stock, dates)
     benchmark = _window(official.benchmark, dates)
@@ -231,7 +232,8 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
             ),
         )
     anchor = number((candidate.get("input_snapshot", {}).get("ohlcv") or {}).get("close"))
-    if anchor is None or not isclose(anchor, stock[0]["close"], rel_tol=1e-7, abs_tol=0.005):
+    expected_anchor = stock[0]["close"] if anchor_evidence is None else stock[0]["close"] * anchor_evidence["scale"]
+    if anchor is None or not isclose(anchor, expected_anchor, rel_tol=1e-7, abs_tol=0.005):
         return None
     cumulative = 1.0
     scales = []
@@ -242,5 +244,6 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
         scale = cumulative * anchor / stock[0]["close"]
         prices.append(row | {k: row[k] * scale for k in OHLC_PRICE_FIELDS})
     return _price_lock(
-        candidate, basis, prices, benchmark, official, vendor=vendor, factors=scales, rights_terms=terms
+        candidate, basis, prices, benchmark, official, vendor=vendor, factors=scales, rights_terms=terms,
+        basis_evidence=anchor_evidence,
     )

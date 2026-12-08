@@ -55,12 +55,13 @@ def subscription_terms(rows, symbol, target):
     if len(applicable) != 1:
         return None
     cells, = applicable
-    ratio, price = number(cells[13]), number(cells[14])
+    ratio_text = cells[13].replace(",", "")
+    ratio, price = number(ratio_text), number(cells[14].replace(",", ""))
     if (any(cells[i] and number(cells[i]) != 0 for i in (4, 5, 7, 8, 9)) or cells[10] or cells[11]
             or not ratio or ratio <= 0 or not price or price <= 0
             or not (issued := number(cells[12].replace(",", ""))) or issued <= 0):
         return None
-    return {"ex_date": str(ex_date), "disclosed_on": str(_roc_date(cells[16])), "ratio": float(Decimal(cells[13]) / 100),
+    return {"ex_date": str(ex_date), "disclosed_on": str(_roc_date(cells[16])), "ratio": float(Decimal(ratio_text) / 100),
             "subscription_price": price}
 
 
@@ -121,7 +122,20 @@ def recover(candidate, sessions, vendor, official, capture):
     report, receipt = capture(candidate["symbol"], sessions[-1])
     terms = subscription_terms(report["rows"], candidate["symbol"], sessions[-1])
     if not terms:
-        return None
+        prev_cutoff = sessions[-1].replace(day=1) - timedelta(days=1)
+        prev_report, prev_receipt = capture(candidate["symbol"], prev_cutoff)
+        ex_date = sessions[-1] + timedelta(days=1)
+        code = candidate["symbol"].removesuffix(".TW")
+        for row in prev_report["rows"]:
+            if len(row) != 19 or row[0] != code:
+                continue
+            if any(row[i] and _roc_date(row[i]) == ex_date for i in (6, 10)):
+                if not prev_cutoff.replace(day=1) <= _roc_date(row[16]) <= prev_cutoff:
+                    return None
+        terms = subscription_terms([*prev_report["rows"], *report["rows"]], candidate["symbol"], sessions[-1])
+        if not terms:
+            return None
+        receipt = prev_receipt
     factor = subscription_factor(terms, stock[-1]["close"])
     if not all(_matches(source[i], stock[i], factor) and not _matches(source[i], stock[i], 1)
                for i in range(first_changed, len(dates))):

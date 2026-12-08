@@ -1,10 +1,10 @@
 """Reason-specific contracts for persisted terminal validation outcomes."""
 from datetime import datetime
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from ai_stock_sentinel.calibration.forward_validation import number, parse_date
-from ai_stock_sentinel.calibration import official_corporate_actions as actions
+from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
 from ai_stock_sentinel.daily_radar.forward_validation import _proven_termination
 
 
@@ -20,6 +20,34 @@ def _source(proof):
                 and re.fullmatch(r'[0-9a-f]{64}', str(proof.get('snapshot_sha256', ''))) is not None)
     except (ValueError, TypeError, KeyError):
         return False
+
+
+def valid_companion_cash_issues(proof, reason, symbol, days, effective):
+    if "companion_cash_issues" not in proof:
+        return True
+    issues = proof["companion_cash_issues"]
+    sources = proof.get("sources")
+    if (reason != actions.STOCK_DISTRIBUTION or not symbol.endswith(".TW") or not isinstance(issues, list) or not issues
+            or not isinstance(sources, list)):
+        return False
+    seen = {effective}
+    for issue in issues:
+        if not isinstance(issue, dict):
+            return False
+        day, source = issue.get("effective_date"), issue.get("source")
+        if (not isinstance(day, str) or day not in days or day in seen
+                or not _source(source) or source not in sources
+                or any((number(issue.get(k)) or 0) <= 0 for k in
+                       ("previous_close", "subscription_price", "subscription_shares_per_thousand"))):
+            return False
+        url = urlsplit(source["source_url"])
+        query = parse_qsl(url.query, keep_blank_values=True)
+        expected = {"response": "json", "STK_NO": symbol.split(".")[0], "T1": day.replace("-", "")}
+        if (url.scheme != "https" or url.hostname != "www.twse.com.tw" or url.fragment
+                or url.path != twse.RIGHTS_DETAIL or len(query) != len(expected) or dict(query) != expected):
+            return False
+        seen.add(day)
+    return True
 
 
 def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
@@ -87,6 +115,7 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
     adjusted = proof.get('yahoo_adjusted_dates')
     if (not actions.valid_precision_version(proof, event, reason) or proof.get('session_dates') != days
             or event.get('symbol') != candidate['symbol'] or effective not in sessions
+            or not valid_companion_cash_issues(proof, reason, candidate["symbol"], days, str(effective))
             or previous is None or previous <= 0 or ratio is None or cash is None or cash < 0
             or not isinstance(sources, list) or not sources or not all(_source(s) for s in sources)
             or not isinstance(adjusted, list) or any(d not in days or d >= str(effective) for d in adjusted)):

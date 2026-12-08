@@ -5,7 +5,10 @@ from ai_stock_sentinel.calibration.official_corporate_actions import _numeric
 
 
 def read_terms(symbol, day, row, receipt, capture, *, disclosures=None):
-    mixed_notice = symbol.endswith(".TW") and row.get("權/息") == "權息"
+    mixed_notice = (
+        (symbol.endswith(".TW") and row.get("權/息") == "權息")
+        or (symbol.endswith(".TWO") and row.get("權/息") == "除權息")
+    )
     if symbol.endswith(".TW"):
         raw, receipt = capture(
             twse.RIGHTS_DETAIL,
@@ -50,7 +53,7 @@ def read_terms(symbol, day, row, receipt, capture, *, disclosures=None):
         )
     if (cash > 0) != mixed_notice or min(free, issued, price, shares) < 0:
         return None
-    if free > 0 and issued == price == shares == 0:
+    if free > 0 and (issued == price == shares == 0 or (mixed_notice and symbol.endswith(".TW") and min(issued, price, shares) > 0)):
         kind = "stock_distribution"
     elif free == 0 and min(issued, price, shares) > 0:
         kind = "cash_rights_issue"

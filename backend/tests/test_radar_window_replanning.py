@@ -9,6 +9,8 @@ from ai_stock_sentinel.db.models import DailyRadarPreparedRun, RadarJobWork, Rad
 from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job
 from ai_stock_sentinel.daily_radar.readiness import inventory_items
 from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector, OfficialPriceEvidence
+from ai_stock_sentinel.daily_radar.rights_price_replay import REVIEW_RULES_POLICY
+from ai_stock_sentinel.daily_radar.work_queue import aware, claim_work, finish_work
 from radar_calendar_support import calendar
 from test_radar_jobs import db
 from test_next_open_history_repair import db as replay_db
@@ -39,6 +41,29 @@ def setup(db, *, diagnostic_gap=False, lane="signal_close", owner=None):
 def active(db, job):
     return db.scalars(select(RadarWorkItem).join(RadarJobWork).where(
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True), RadarWorkItem.stage == 'window')).all()
+
+
+def assert_reconcile_skips_locked_window(db, job, window):
+    from sqlalchemy import event, text
+    from sqlalchemy.orm import Session
+
+    with Session(db.get_bind()) as owner:
+        assert owner.scalar(select(RadarWorkItem.id).where(RadarWorkItem.id == window.id).with_for_update()) == window.id
+        db.execute(text("SET LOCAL lock_timeout = '1s'"))
+
+        def release_after_lock_miss(conn, cursor, statement, parameters, context, executemany):
+            if "FOR UPDATE SKIP LOCKED" in statement and "radar_work_items" in statement and cursor.rowcount == 0:
+                owner.rollback()
+
+        connection = db.connection()
+        event.listen(connection, "after_cursor_execute", release_after_lock_miss)
+        try:
+            reconcile_job(db, job.id, now=NOW)
+        finally:
+            event.remove(connection, "after_cursor_execute", release_after_lock_miss)
+        assert not owner.in_transaction()
+        db.refresh(window)
+        assert (window.state, window.attempt_count) == ("needs_review", 0)
 
 
 def official_prices(monkeypatch, rows):
@@ -212,7 +237,7 @@ def test_another_job_attaches_unresolved_existing_window_conflict(db, monkeypatc
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2890"}, True, False, "waiting_provider"),
     ("signal_close", "STOCK_DAY", {"date": "20260501", "stockNo": "2330"}, True, False, "waiting_provider"),
     ("signal_close", "TWTAWU", {"date": "20260601", "stockNo": "2330"}, True, False, "waiting_provider"),
-    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, False, "waiting_provider"),
+    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, True, "waiting_provider"),
     ("next_open", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, False, "waiting_provider"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "ready"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "expired"),
@@ -220,6 +245,7 @@ def test_another_job_attaches_unresolved_existing_window_conflict(db, monkeypatc
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "mixed_issue"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, True, "mixed_issue"),
     ("next_open", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, True, "mixed_issue"),
+    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, False, False, "two_distributions"),
 ])
 def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, params, paid, expect_retry, capture_case):
     from ai_stock_sentinel.daily_radar.work_queue import aware, claim_work, ensure_work, finish_work
@@ -235,7 +261,8 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     reason = "official_corporate_action_in_window"
     cooldown = NOW + timedelta(minutes=2)
     window.state, window.reason, window.retry_at = "needs_review", reason, None
-    captured.state = {"expired": "ready", "legacy": "pending", "mixed_issue": "waiting_provider"}.get(capture_case, capture_case)
+    captured.state = {"expired": "ready", "legacy": "pending", "mixed_issue": "waiting_provider",
+                      "two_distributions": "waiting_provider"}.get(capture_case, capture_case)
     captured.retry_at = cooldown + timedelta(minutes=3)
     expected_retry = NOW if capture_case == "ready" else captured.retry_at
     from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore
@@ -257,7 +284,7 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
                                       "1000 股" if paid else "0 股", "35 元／股" if paid else "0 元／股",
                                       "34 股" if paid else "0 股"]]}
     notice = "權"
-    if capture_case == "mixed_issue":
+    if capture_case in {"mixed_issue", "two_distributions"}:
         notice = "權息"
         detail["data"][0][1] = "2 元／股"
         detail["fields"].extend(["a. 公開承銷", "b. 員工認購", "c. 原股東認購"])
@@ -269,11 +296,19 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
         run_date=None, scope={"request": {"url": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU",
                                          "params": {"stockNo": "2330"}}}, input_revision="c" * 64, retry_at=NOW)
     review = {"events": [{"family": "rights", "notice": notice, "effective_date": str(event_day)}]}
+    observations = [proof]
+    if capture_case == "two_distributions":
+        second = event_day + timedelta(days=1)
+        _, second_proof = SourceSnapshotStore(db.get_bind()).record(
+            {"provider": "twse", "url": TWSE + RIGHTS_DETAIL, "parser_version": PARSER_VERSION,
+             "params": {"response": "json", "STK_NO": "2330", "T1": second.strftime("%Y%m%d")}}, detail, db=db)
+        observations.append(second_proof)
+        review["events"].append({"family": "rights", "notice": notice, "effective_date": str(second)})
     window.result = {
         "after": [{"outcome": {"official_event_review": review}}],
         "source_dependencies": {captured.work_key: cooldown.isoformat(),
                                 unrelated.work_key: (cooldown + timedelta(hours=1)).isoformat()},
-        "source_observations": [proof],
+        "source_observations": observations,
     }
     if capture_case == "legacy":
         window.result = window.result | {"source_dependencies": window.result["source_dependencies"] | {gate.work_key: cooldown.isoformat()}}
@@ -281,25 +316,7 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     db.autoflush = False  # Match the production session during reconciliation.
 
     if expect_retry and db.get_bind().dialect.name == "postgresql":
-        from sqlalchemy import event, text
-        from sqlalchemy.orm import Session
-        with Session(db.get_bind()) as owner:
-            owner.scalar(select(RadarWorkItem.id).where(RadarWorkItem.id == window.id).with_for_update())
-            db.execute(text("SET LOCAL lock_timeout = '1s'"))
-
-            def release_after_lock_miss(conn, cursor, statement, parameters, context, executemany):
-                if "FOR UPDATE SKIP LOCKED" in statement and "radar_work_items" in statement and cursor.rowcount == 0:
-                    owner.rollback()
-
-            connection = db.connection()
-            event.listen(connection, "after_cursor_execute", release_after_lock_miss)
-            try:
-                reconcile_job(db, job.id, now=NOW)
-            finally:
-                event.remove(connection, "after_cursor_execute", release_after_lock_miss)
-            assert not owner.in_transaction()
-            db.refresh(window)
-            assert window.state == "needs_review"
+        assert_reconcile_skips_locked_window(db, job, window)
     reconcile_job(db, job.id, now=NOW)
     db.refresh(window)
     if expect_retry:
@@ -320,7 +337,7 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
 def test_archived_otc_paid_terms_are_bound_to_the_reported_stock_and_day(db, paid):
     from ai_stock_sentinel.calibration.official_corporate_actions import TPEX_DISTRIBUTIONS
     from ai_stock_sentinel.calibration.research_prices import TPEX
-    from ai_stock_sentinel.daily_radar.rights_price_replay import _recorded_cash_issue
+    from ai_stock_sentinel.daily_radar.rights_price_replay import _recorded_cash_issue, _recorded_settleable_action
     from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore
 
     signal, day, target = map(date.fromisoformat, ("2026-06-01", "2026-06-04", "2026-06-08"))
@@ -334,9 +351,12 @@ def test_archived_otc_paid_terms_are_bound_to_the_reported_stock_and_day(db, pai
     event = {"family": "rights", "notice": "除權", "effective_date": str(day)}
     result = {"after": [{"outcome": {"official_event_review": {"events": [event]}}}], "source_observations": [proof]}
     assert _recorded_cash_issue(db, result, "8042.TWO", signal, target) is paid
+    assert _recorded_settleable_action(db, result, "8042.TWO", signal, target)
     assert not _recorded_cash_issue(db, result, "8041.TWO", signal, target)
+    assert not _recorded_settleable_action(db, result, "8041.TWO", signal, target)
     event["effective_date"] = str(target)
     assert not _recorded_cash_issue(db, result, "8042.TWO", signal, target)
+    assert not _recorded_settleable_action(db, result, "8042.TWO", signal, target)
 
 
 @pytest.mark.parametrize('lane', ['signal_close', 'next_open'])
@@ -364,3 +384,184 @@ def test_parked_twse_mixed_issue_is_reopened_once(replay_db, lane, ordinary_divi
     reconcile_job(db, job.id, now=NOW)
     db.refresh(window)
     assert window.state == 'needs_review' and window.retry_at is None
+
+
+@pytest.mark.parametrize(("lane", "symbol", "reason", "result_factory", "expect_reopen"), [
+    ("next_open", "3714.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {
+         "official_event_review": {"events": [{"family": "reduction", "effective_date": day}]},
+         "event_validation_diagnostics": [{"stage": "official_corporate_action", "reason": "official_corporate_action_unexplained_benchmark"}],
+     }}]}, True),
+    ("next_open", "2890.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {
+         "official_event_review": {"events": [{"family": "rights", "notice": "權", "effective_date": day}]},
+         "event_validation_diagnostics": [],
+     }}]}, True),
+    ("next_open", "3706.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {
+         "official_event_review": {"events": [
+             {"family": "rights", "notice": "權息", "effective_date": str(date.fromisoformat(day) - timedelta(days=2))},
+             {"family": "rights", "notice": "權", "effective_date": day},
+         ]},
+         "event_validation_diagnostics": [{"stage": "official_rights_recovery", "reason": "twse_rights_single_cash_issue_required"}],
+     }}]}, True),
+    ("signal_close", "1815.TWO", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {
+         "official_event_review": {"events": [{"family": "rights", "notice": "除權息", "effective_date": day}]},
+     }}]}, True),
+    ("signal_close", "1808.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {
+         "official_event_review": {"events": [{"family": "reduction", "effective_date": day}]},
+     }}]}, True),
+    ("signal_close", "2345.TW", "adjustment_factor_unverified", lambda _day: {}, True),
+    ("signal_close", "3680.TWO", "adjustment_factor_unverified", lambda _day: {}, False),
+    ("signal_close", "2890.TW", "signal_price_anchor_mismatch", lambda _day: {}, True),
+    ("signal_close", "1808.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {"official_event_review": {"events": [
+         {"family": "reduction", "effective_date": day},
+         {"family": "reduction", "start_date": day, "effective_date": str(date.fromisoformat(day) + timedelta(days=1))},
+     ]}}}]}, False),
+    ("next_open", "3706.TW", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {"official_event_review": {"events": [
+         {"family": "rights", "notice": "權息", "effective_date": day},
+         {"family": "rights", "notice": "權", "effective_date": day},
+     ]}, "event_validation_diagnostics": [{"reason": "official_corporate_action_unexplained_benchmark"}]}}]}, False),
+    ("signal_close", "1815.TWO", "official_corporate_action_in_window",
+     lambda day: {"after": [{"outcome": {"official_event_review": {"events": [
+         {"family": "rights", "notice": "除權息", "effective_date": day},
+         {"family": "rights", "notice": "除息", "effective_date": str(date.fromisoformat(day) - timedelta(days=3)),
+          "cash_dividend": 2},
+     ]}}}]}, False),
+])
+def test_review_rules_policy_reopens_eligible_windows_once(replay_db, lane, symbol, reason, result_factory, expect_reopen):
+    db = replay_db
+    _, job = setup(db, lane=lane)
+    window, = active(db, job)
+    day = window.scope["expected_target_date"]
+    window.scope = window.scope | {"symbol": symbol}
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = result_factory(day)
+    db.commit()
+    db.autoflush = False
+    reconcile_job(db, job.id, now=NOW)
+    db.refresh(window)
+    if expect_reopen:
+        assert window.state == "pending" and window.attempt_count == 0
+        assert window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
+        assert "review_rules_policy" not in window.scope
+        claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
+        assert claim is not None and claim.work_id == window.id
+        finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
+        db.commit()
+        reconcile_job(db, job.id, now=NOW)
+        db.refresh(window)
+        assert window.attempt_count == 1 and window.scope["review_rules_policy"] == REVIEW_RULES_POLICY
+        assert "review_rules_policy_scheduled" not in window.scope
+    assert window.state == "needs_review" and window.retry_at is None
+
+
+@pytest.mark.parametrize("reason", ["adjustment_factor_unverified", "signal_price_anchor_mismatch"])
+def test_scheduled_review_survives_inventory_before_claim_and_during_price_wait(replay_db, reason):
+    from ai_stock_sentinel.daily_radar.forward_validation import forward_validation_candidates_from_runs
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+    from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult
+
+    db = replay_db
+    candidate, job = setup(db)
+    window, = active(db, job)
+    snapshot, = forward_validation_candidates_from_runs(db, market="TW", candidate_ids=[candidate.id])
+    outcome = bind_validation_input(snapshot, {"outcome": {"expected_target_date": str(DAY)}})["outcome"]
+    db.add(DailyRadarForwardValidationResult(
+        candidate_id=candidate.id, validation_version=window.scope["validation_version"],
+        window_days=5, signal_date=candidate.run.run_date, benchmark_symbol="TAIEX",
+        evaluation_as_of_date=DAY, status="skipped", skip_reason=reason, outcome=outcome,
+    ))
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    db.commit()
+    db.autoflush = False
+    item, = (i for i in inventory_items(db, as_of_date=DAY)
+             if i["return_basis"] == "signal_close" and i["window_days"] == 5)
+    assert (item["state"], item["reason"], item["next_action"]) == ("retryable", reason, "needs_review")
+
+    if db.get_bind().dialect.name == "postgresql":
+        assert_reconcile_skips_locked_window(db, job, window)
+    reconcile_job(db, job.id, now=NOW)
+    assert (window.state, window.attempt_count) == ("pending", 0)
+    rescan = NOW + timedelta(minutes=51)
+    reconcile_job(db, job.id, now=rescan)
+    assert job.scope["window_inventory_audited_at"] == rescan.isoformat()
+    assert (window.state, window.attempt_count) == ("pending", 0)
+    assert window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
+    assert "review_rules_policy" not in window.scope
+
+    claim = claim_work(db, job_id=job.id, slot="window", now=rescan)
+    assert claim is not None and claim.work_id == window.id
+    db.refresh(window)
+    assert window.attempt_count == 1
+    next_scan = rescan + timedelta(minutes=51)
+    retry_at = next_scan + timedelta(minutes=2)
+    finish_work(db, claim, state="waiting_provider", reason="validation_price_source_unavailable",
+                retry_at=retry_at, now=rescan)
+    db.commit()
+    reconcile_job(db, job.id, now=next_scan)
+    assert job.scope["window_inventory_audited_at"] == next_scan.isoformat()
+    assert (window.state, window.reason, aware(window.retry_at)) == (
+        "waiting_provider", "validation_price_source_unavailable", retry_at)
+    assert window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
+    assert "review_rules_policy" not in window.scope
+    assert claim_work(db, job_id=job.id, slot="window", now=next_scan) is None
+
+    claim = claim_work(db, job_id=job.id, slot="window", now=retry_at)
+    assert claim is not None and claim.work_id == window.id
+    finish_work(db, claim, state="needs_review", reason=reason, now=retry_at)
+    db.commit()
+    reconcile_job(db, job.id, now=retry_at + timedelta(minutes=51))
+    assert (window.state, window.reason, window.retry_at, window.attempt_count) == ("needs_review", reason, None, 2)
+    assert window.scope["review_rules_policy"] == REVIEW_RULES_POLICY
+    assert "review_rules_policy_scheduled" not in window.scope
+
+
+@pytest.mark.parametrize("already_reviewed", [False, True])
+def test_reduction_with_face_value_change_stays_parked_during_stock_day_cooldown(replay_db, already_reviewed):
+    from ai_stock_sentinel.calibration.research_prices import STOCK_URL
+    from ai_stock_sentinel.daily_radar.forward_validation import forward_validation_candidates_from_runs, upsert_forward_validation_results
+    from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION
+    from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
+    from ai_stock_sentinel.daily_radar.work_queue import ensure_work
+
+    db = replay_db
+    candidate, job = setup(db)
+    window, = active(db, job)
+    snapshot, = forward_validation_candidates_from_runs(db, market="TW", candidate_ids=[candidate.id])
+    cal = calendar(candidate.run.run_date, DAY)
+    events = [
+        {"family": "reduction", "effective_date": "2026-06-04", "start_date": "2026-06-02",
+         "action": {"type": "cash_reduction", "halt_start": "2026-06-02", "effective_date": "2026-06-04"}},
+        {"family": "face_value", "effective_date": str(DAY)},
+    ]
+    official = OfficialPriceEvidence({}, {}, events, event_coverage=frozenset(map(str, cal.sessions)),
+                                     retryable_price_dates=frozenset({str(DAY)}))
+    row, = _collect_locked_signal_prices(
+        [snapshot], None, calendar=cal, request=SimpleNamespace(windows=[5], benchmark_symbol="TAIEX"),
+        collect_official=lambda *args: official, fetch_prices=lambda *args, **kwargs: {},
+    )
+    reason = "official_corporate_action_in_window"
+    assert row["skip_reason"] == reason and row["outcome"]["official_event_review"]["events"] == events
+    upsert_forward_validation_results(db, [row])
+    request = {"provider": "twse", "url": STOCK_URL, "parser_version": PARSER_VERSION,
+               "params": {"date": "20260601", "stockNo": "2330"}}
+    deadline = NOW + timedelta(hours=2)
+    capture = ensure_work(db, identity={"request": request}, stage="source-capture", lane="source",
+                          scope={"request": request}, run_date=None, input_revision="a" * 64,
+                          state="waiting_provider", retry_at=deadline)
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"after": [row], "source_dependencies": {capture.work_key: deadline.isoformat()}}
+    if already_reviewed:
+        window.result = window.result | {"review_rules_policy": REVIEW_RULES_POLICY}
+    db.commit()
+    rescan = NOW + timedelta(minutes=51)
+    for now in (NOW, rescan):
+        reconcile_job(db, job.id, now=now)
+        assert (window.state, window.reason, window.retry_at, window.attempt_count) == ("needs_review", reason, None, 0)
+        assert "review_rules_policy_scheduled" not in window.scope
+    assert job.scope["window_inventory_audited_at"] == rescan.isoformat()

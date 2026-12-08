@@ -78,6 +78,17 @@ def excluded_actions(prior, symbol, signal, sessions, through):
                            for f in values.values()) for fact in values.values()), key=fingerprint)
 
 
+def _dividend_cash_cell(raw, code):
+    cash = '(每股配發現金股利)除息'
+    others = {'A. 按普通股股東持股比例每千股無償配股': '股', 'B. 員工紅利轉增資': '股',
+              'C. (有償) 現金增資': '股', '每股認購金額': '元／股', '按股東持股比例每千股認購': '股'}
+    rows_detail = rights._report_rows(raw, ['股票代號', cash, *others])
+    if (len(rows_detail) != 1 or str(rows_detail[0]['股票代號']).strip() != code
+            or any(rights._amount(rows_detail[0][k], unit) for k, unit in others.items())):
+        raise ValueError('next_open_prior_action_scope_unverified')
+    return rows_detail[0][cash]
+
+
 def _events(symbol, start, end, provider, *, record_detail=None, record_rights=None):
     code = symbol.split('.')[0]
     days = (start, end)
@@ -118,15 +129,9 @@ def _events(symbol, start, end, provider, *, record_detail=None, record_rights=N
                         raise ValueError('next_open_prior_action_scope_unverified')
                     raw, detail = provider.capture_twse_report(rights.RIGHTS_DETAIL,
                         {'response': 'json', 'STK_NO': code, 'T1': day.strftime('%Y%m%d')})
-                    cash = '(每股配發現金股利)除息'
-                    others = {'A. 按普通股股東持股比例每千股無償配股': '股', 'B. 員工紅利轉增資': '股',
-                              'C. (有償) 現金增資': '股', '每股認購金額': '元／股', '按股東持股比例每千股認購': '股'}
-                    rows_detail = rights._report_rows(raw, ['股票代號', cash, *others])
-                    if (len(rows_detail) != 1 or str(rows_detail[0]['股票代號']).strip() != code
-                            or any(rights._amount(rows_detail[0][k], unit) for k, unit in others.items())):
-                        raise ValueError('next_open_prior_action_scope_unverified')
-                    item['cash_dividend'] = rights._amount(rows_detail[0][cash], '元／股')
-                    item['cash_terms'] = actions._decimal_text(rows_detail[0][cash], '元／股')
+                    cash_cell = _dividend_cash_cell(raw, code)
+                    item['cash_dividend'] = rights._amount(cash_cell, '元／股')
+                    item['cash_terms'] = actions._decimal_text(cash_cell, '元／股')
                     if record_detail is not None:
                         record_detail(day, detail)
                 if record_rights and family == "rights" and notice in {"權", "除權", "權息"}:
@@ -162,7 +167,7 @@ def _events(symbol, start, end, provider, *, record_detail=None, record_rights=N
                         raise ValueError('next_open_prior_action_scope_unverified')
                     item['cash_dividend'] = actions._numeric(row['現金股利'])
                     item['cash_terms'] = actions._decimal_text(row['現金股利'])
-                if record_rights and family == "rights" and notice in {"權", "除權"}:
+                if record_rights and family == "rights" and notice in {"權", "除權", "除權息"}:
                     record_rights(symbol, day, row, source)
                 events.append(item)
     else:

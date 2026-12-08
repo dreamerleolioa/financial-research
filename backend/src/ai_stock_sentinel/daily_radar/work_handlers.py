@@ -372,7 +372,7 @@ class WorkHandlers:
                 return settle_later(db, accepted, current, latest)
             save_calendar(db, calendar)
             db.flush()
-            from ai_stock_sentinel.daily_radar.rights_price_replay import MIXED_ISSUE_POLICY
+            from ai_stock_sentinel.daily_radar.rights_price_replay import MIXED_ISSUE_POLICY, REVIEW_RULES_POLICY
             saved = persisted_forward_validation_outcomes(db, current, windows=request.windows, as_of_date=asof,
                 validation_version=scope['validation_version'])
             state, reason, accepted_target = classify_window(current[0], saved[0] if saved else None,
@@ -384,6 +384,7 @@ class WorkHandlers:
                 'optional_suspension_waits': collector.optional_suspension_waits if reason == 'validation_price_source_unavailable' else {},
                 'reason': reason, 'result': {'before': before, 'after': saved, 'expected_target_date': str(accepted_target),
                                              **({'mixed_issue_policy': MIXED_ISSUE_POLICY} if reason == 'official_corporate_action_in_window' else {}),
+                                             **({'review_rules_policy': REVIEW_RULES_POLICY} if reason in {'official_corporate_action_in_window', 'adjustment_factor_unverified', 'signal_price_anchor_mismatch'} else {}),
                                              **({'collection_gap': collection_gap} if collection_gap else {})}}
         return Collected(apply)
 

@@ -195,6 +195,10 @@ def fence(db, claim, *, now=None):
 def finish_work(db, claim, *, state, result=None, reason=None, retry_at=None, now=None):
     row = fence(db, claim, now=now)
     now = database_now(db, now)
+    if state not in CLAIMABLE and row.scope.get("review_rules_policy_scheduled"):
+        scope = dict(row.scope)
+        scope["review_rules_policy"] = scope.pop("review_rules_policy_scheduled")
+        row.scope = scope
     row.state, row.result, row.reason, row.retry_at = state, deepcopy(result or {}), reason, retry_at
     row.lease_token = row.lease_expires_at = None
     row.updated_at = now
