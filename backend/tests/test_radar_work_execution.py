@@ -1,14 +1,71 @@
 from datetime import date
+from functools import partial
 import pytest
 from types import SimpleNamespace
+from unittest.mock import Mock
 from sqlalchemy import select, func
+from ai_stock_sentinel.calibration.research_prices import ResearchSourceError
+from ai_stock_sentinel.daily_radar import institutional_flow_provider
+from ai_stock_sentinel.daily_radar.institutional_flow_repository import get_completed_institutional_snapshot
+from ai_stock_sentinel.db.models import TaiwanInstitutionalFlow
 from ai_stock_sentinel.db.models import RadarWorkItem, RadarWorkAttempt, DailyRadarRun, DailyRadarPreparedRun
 from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job
 from ai_stock_sentinel.daily_radar.work_executor import advance_job
-from ai_stock_sentinel.daily_radar.work_handlers import Collected
+from ai_stock_sentinel.daily_radar.work_handlers import Collected, WorkHandlers
+from test_institutional_flow_archive import _twse_payload, _twse_row
 from test_next_open_history_repair import db as replay_db
 from test_radar_job_postgres import pg_engine
 from test_radar_jobs import db, NOW
+
+
+@pytest.mark.parametrize("primary_error", [
+    TimeoutError("temporary timeout"),
+    ResearchSourceError("research_source_http_error", retryable=True, http_status=504),
+], ids=["timeout", "http-504"])
+def test_collect_institutional_archives_twse_fallback_without_delay(db, monkeypatch, primary_error):
+    day = date(2026, 8, 24)
+    monkeypatch.setenv("DAILY_RADAR_DURABLE_EXECUTION_ENABLED", "true")
+    handler = WorkHandlers(db)
+    transport = Mock(side_effect=[primary_error, _twse_payload(_twse_row(), trade_date=day)])
+    handler.getter.getter = transport
+    delays = []
+    monkeypatch.setattr(
+        institutional_flow_provider, "OfficialTaiwanInstitutionalReportProvider",
+        partial(institutional_flow_provider.OfficialTaiwanInstitutionalReportProvider, sleep=delays.append),
+    )
+    claim = SimpleNamespace(stage="institutional", run_date=day, scope={"market": "TW"})
+
+    result = handler.collect(claim).apply(db)
+    db.commit()
+
+    assert [(call.args[0], call.kwargs["timeout"]) for call in transport.call_args_list] == [
+        (institutional_flow_provider.TWSE_T86_URL, 20),
+        (institutional_flow_provider.TWSE_T86_FALLBACK_URL, 20),
+    ]
+    assert all(delay == 0 for delay in delays)
+    snapshot = get_completed_institutional_snapshot(db, market="TW", trade_date=day)
+    assert snapshot is not None
+    assert result["state"] == "ready"
+    assert snapshot.id == result["result"]["snapshot_id"]
+    flow = db.scalars(select(TaiwanInstitutionalFlow).where(
+        TaiwanInstitutionalFlow.snapshot_id == snapshot.id
+    )).one()
+    assert (flow.symbol, flow.foreign_net_shares) == ("2330.TW", 1000)
+
+
+def test_collect_institutional_attempts_tpex_only_once(db):
+    day = date(2026, 8, 24)
+    handler = WorkHandlers(db)
+    handler.getter = Mock(side_effect=TimeoutError("temporary timeout"))
+    claim = SimpleNamespace(stage="institutional", run_date=day, scope={"market": "TWO"})
+
+    with pytest.raises(institutional_flow_provider.OfficialInstitutionalReportError):
+        handler.collect(claim)
+
+    handler.getter.assert_called_once()
+    assert handler.getter.call_args.args == (institutional_flow_provider.TPEX_3I_URL,)
+    assert handler.getter.call_args.kwargs["timeout"] == 20
+    assert get_completed_institutional_snapshot(db, market="TWO", trade_date=day) is None
 
 
 def test_claim_commits_before_collect_and_domain_acceptance_is_atomic(db):

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 from urllib.error import HTTPError
-from daily_radar_http import get, post, diagnostic_json, request_deadline
+from daily_radar_http import get, post, diagnostic_json, request_deadline, retry_transient_http
 
 
 # Actions runs this script directly from a checkout without installing the backend.
@@ -89,12 +89,12 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
     out.mkdir(parents=True, exist_ok=True)
     deadline = clock() + max_seconds
     work_request_seconds = min(180, max_seconds / 2)
-    def call(fn, path, *args, until=None, request_limit=180):
-        seconds = min(request_limit, (deadline if until is None else until) - clock())
-        if seconds <= 0:
-            raise TimeoutError('radar_driver_budget_exhausted')
-        with request_deadline(seconds):
-            return fn(endpoint + path, token, *args, timeout=seconds)
+    def call(fn, path, *args, until=None, request_limit=180, can_retry=None, on_retry=None):
+        def attempt(timeout):
+            with request_deadline(timeout):
+                return fn(endpoint + path, token, *args, timeout=timeout)
+        return retry_transient_http(attempt, deadline=deadline if until is None else until,
+                                    request_limit=request_limit, clock=clock, can_retry=can_retry, on_retry=on_retry)
     capability = call(read, '/capabilities')
     if capability.get('enabled') is not True or capability.get('version') != 'radar-durable-v1':
         raise ValueError('radar_durable_execution_not_ready')
@@ -181,6 +181,16 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                                            'slot': slot, 'request_number': advanced}
         checkpoint()
 
+    def released(job, slot):
+        in_flight.pop((job['job_id'], slot), None)
+        checkpoint()
+
+    def can_retry_advance(job):
+        if advanced >= max_work:
+            return False
+        released(job, 'normal')
+        return True
+
     def record(job, slot, status, error):
         nonlocal internal_failure_seen, settled_windows
         in_flight.pop((job['job_id'], slot), None)
@@ -209,7 +219,7 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         from radar_window_driver import advance_windows
         pending, budget_exhausted = advance_windows(pending, endpoint=endpoint, token=token, write=write,
             limit=max(0, max_work - advanced), deadline=deadline, seconds=work_request_seconds, clock=clock,
-            record=record, submitted=submitted, owner=owner, prior_requests=advanced,
+            record=record, submitted=submitted, released=released, owner=owner, prior_requests=advanced,
             window_batch=owner == 'validation' and capability.get('validation_window_batch') is True)
     else:
         while pending and advanced < max_work:
@@ -224,7 +234,8 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                 path += '?owner=' + owner if owner else ''
                 if publication_batch:
                     path += '&max_publication=8'
-                status = call(write, path, {}, request_limit=work_request_seconds)
+                status = call(write, path, {}, request_limit=work_request_seconds,
+                              can_retry=lambda: can_retry_advance(job), on_retry=lambda: submitted(job, 'normal'))
                 if status.get('effective_run_date') != job['run_date'] or status.get('requested_run_date') != job['run_date']:
                     raise ValueError('radar_job_date_mismatch')
             except Exception as exc:

@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 
+from ai_stock_sentinel.calibration.research_prices import ResearchSourceError
 from ai_stock_sentinel.daily_radar.institutional_flow import (
     InstitutionalFlowRow,
     InstitutionalReport,
@@ -40,6 +41,7 @@ from ai_stock_sentinel.daily_radar.institutional_flow_service import (
     refresh_taiwan_institutional_flows,
 )
 from ai_stock_sentinel.daily_radar.market_session import MarketSessionResult
+from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
 from ai_stock_sentinel.db.models import (
     TaiwanInstitutionalFlow,
     TaiwanInstitutionalReportSnapshot,
@@ -327,6 +329,43 @@ class _Response:
 
     def json(self) -> Mapping[str, Any]:
         return self._payload
+
+
+def test_twse_t86_routes_prefer_rwd() -> None:
+    assert TWSE_T86_URL == "https://www.twse.com.tw/rwd/zh/fund/T86"
+    assert TWSE_T86_FALLBACK_URL == "https://www.twse.com.tw/fund/T86"
+
+
+def test_official_institutional_provider_propagates_source_dependency_busy() -> None:
+    busy = SourceDependencyBusy(["twse"], "2026-08-24T08:00:00+00:00")
+    getter = MagicMock(side_effect=busy)
+    sleep = MagicMock()
+    provider = OfficialTaiwanInstitutionalReportProvider(
+        request_get=getter, max_attempts=2, sleep=sleep,
+    )
+
+    with pytest.raises(SourceDependencyBusy) as caught:
+        provider.fetch_market(market="TW", trade_date=date(2026, 8, 24))
+
+    assert caught.value is busy
+    getter.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_official_institutional_provider_stops_on_nonretryable_source_error() -> None:
+    error = ResearchSourceError("research_source_http_error", retryable=False, http_status=404)
+    getter = MagicMock(side_effect=error)
+    sleep = MagicMock()
+    provider = OfficialTaiwanInstitutionalReportProvider(
+        request_get=getter, max_attempts=2, sleep=sleep,
+    )
+
+    with pytest.raises(OfficialInstitutionalReportError) as caught:
+        provider.fetch_market(market="TW", trade_date=date(2026, 8, 24))
+
+    assert caught.value.__cause__ is error
+    getter.assert_called_once()
+    sleep.assert_not_called()
 
 
 def test_official_institutional_provider_retries_with_twse_fallback_route() -> None:

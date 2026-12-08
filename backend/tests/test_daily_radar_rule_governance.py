@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import gc
 import json
 import re
-from datetime import date, datetime, timezone
+import tracemalloc
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from weakref import WeakValueDictionary
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1166,6 +1170,7 @@ def test_daily_radar_monthly_report_aggregates_watermarks_and_bounds_detail_to_s
         session.commit()
 
     statements: list[tuple[str, object]] = []
+    query_modes = []
 
     def capture_sql(conn, cursor, statement, parameters, context, executemany):
         statements.append((statement, parameters))
@@ -1174,6 +1179,11 @@ def test_daily_radar_monthly_report_aggregates_watermarks_and_bounds_detail_to_s
     try:
         started_at = perf_counter()
         with Session(engine) as session:
+            @event.listens_for(session, "do_orm_execute")
+            def capture_query_mode(state):
+                if state.is_select:
+                    query_modes.append((state.is_orm_statement, state.execution_options.get("yield_per")))
+
             report = build_monthly_rule_review_report(
                 session,
                 market="TW",
@@ -1233,6 +1243,254 @@ def test_daily_radar_monthly_report_aggregates_watermarks_and_bounds_detail_to_s
         "daily_radar_runs.run_date >= ?" in statement
         for statement in detail_statements
     )
+    monthly_sql, replay_sql = (select_statements[index][0] for index in (0, 3))
+    for statement in (monthly_sql, replay_sql):
+        projection = re.split(r"\s+FROM\s+", statement, maxsplit=1)[0]
+        assert not re.search(
+            r"(?:SELECT |, )daily_radar_(?:candidates\.input_snapshot|forward_validation_results\.outcome)"
+            r"(?: AS |,|$)", projection,
+        )
+        for column in ("validation_projection", "explanation", "data_dates", "daily_radar_runs.errors"):
+            assert column not in projection
+    assert re.search(
+        r"CASE WHEN \(forward_windows\.window_days = \?\) THEN daily_radar_candidates\.input_snapshot END",
+        replay_sql,
+    )
+    assert replay_sql.count("daily_radar_candidates.input_snapshot") == 1
+    assert query_modes[0][0] is False
+    assert query_modes[3] == (False, 30)
+
+
+def _price_history(run_date: date, days: int, *, last_close: float, daily_move: float) -> list[dict[str, Any]]:
+    bars = []
+    bar_date = run_date
+    while len(bars) < days:
+        if bar_date.weekday() < 5:
+            close = last_close - daily_move * len(bars)
+            bars.append({
+                "date": bar_date.isoformat(), "open": close - 1, "high": close + 1,
+                "low": close - 2, "close": close, "volume": 2_000_000 - len(bars),
+            })
+        bar_date -= timedelta(days=1)
+    return list(reversed(bars))
+
+
+def _monthly_replay_engine(
+    *, history_days: int = 60, days: tuple[int, ...] = (5, 12),
+    candidates_per_day: int = 2, wide_pool_size: int = 21,
+):
+    engine = _sqlite_engine()
+    Base.metadata.create_all(engine, tables=[
+        DailyRadarRun.__table__, DailyRadarCandidate.__table__, DailyRadarForwardValidationResult.__table__,
+    ])
+    with Session(engine) as session:
+        for month in range(1, 7):
+            for day in days:
+                run_date = date(2026, month, day)
+                while run_date.weekday() >= 5:
+                    run_date += timedelta(days=1)
+                history = _price_history(run_date, history_days, last_close=101.0, daily_move=0.1)
+                benchmark_history = _price_history(run_date, history_days, last_close=20_000.0, daily_move=2.0)
+                run = _add_run(session)
+                run.run_date = run_date
+                # Cross the top-20 cutoff on one day. Other dates independently elect their own top 20.
+                pool_size = wide_pool_size if (month, day) == (5, 5) else candidates_per_day
+                for index in range(pool_size):
+                    symbol = f"{2300 + index}.TW"
+                    record = _replay_record(symbol, positive_days=(5, 1, 2)[index % 3])
+                    record.update(record_date=run_date.isoformat(), price_history=history)
+                    record["data_dates"] = dict.fromkeys(record["data_dates"], run_date.isoformat())
+                    scored = score_daily_radar_record(
+                        record,
+                        market_context={
+                            "market": {"regime": "constructive", "data_date": run_date.isoformat()},
+                            "benchmark": {"symbol": "TAIEX", "price_history": benchmark_history},
+                        },
+                        prefilter_result={"prefilter_status": "accepted", "prefilter_reasons": []},
+                    )
+                    candidate = DailyRadarCandidate(
+                        run_id=run.id, **{key: scored[key] for key in (
+                            "symbol", "name", "primary_bucket", "secondary_buckets", "observation_score",
+                            "bucket_scores", "risk_labels", "matched_rules", "explanation", "repeat_status",
+                            "score_breakdown", "input_snapshot", "data_dates",
+                        )},
+                    )
+                    session.add(candidate)
+                    session.flush()
+                    for window in (5, 10, 20):
+                        excess = month - index + (window - day) / 10
+                        skipped = month == 6 and index == 1 and window == 10 and day == 12
+                        session.add(DailyRadarForwardValidationResult(
+                            candidate_id=candidate.id, signal_date=run_date, window_days=window,
+                            target_date=run_date + timedelta(days=window),
+                            validation_version=FORWARD_VALIDATION_VERSION, benchmark_symbol="TAIEX",
+                            status="skipped" if skipped else "validated",
+                            skip_reason="missing_price" if skipped else None,
+                            outcome={} if skipped else {
+                                "forward_return_pct": excess + 1, "excess_return_vs_benchmark_pct": excess,
+                                "max_adverse_excursion_pct": -abs(excess), "hit_above_threshold": excess > 0,
+                                "detail": {"preserved_by_public_loader": True},
+                            },
+                        ))
+        session.commit()
+    return engine
+
+
+def _materialized_monthly_context(session, *, market, benchmark_symbol, validation_version, cohort, **kwargs):
+    rows = validation_rows_from_results(
+        session,
+        market=market,
+        start_date=None,
+        end_date=None,
+        selected_months=cohort["selected_months"],
+        benchmark_symbol=benchmark_symbol,
+        validation_version=validation_version,
+    )
+    assert all(row["candidate_snapshot"]["input_snapshot"] for row in rows)
+    assert all("detail" in row["outcome"] for row in rows if row["status"] == "validated")
+    return rule_governance_module._prepare_daily_radar_replay_context(rows, cohort=cohort, **kwargs)
+
+
+@pytest.mark.parametrize("variant", ["complete", "mismatch", "capacity"])
+def test_streamed_monthly_report_matches_full_replay(variant, monkeypatch) -> None:
+    engine = _monthly_replay_engine(wide_pool_size=251 if variant == "capacity" else 21)
+    options = dict(market="TW", year=2026, month=6, min_sample_count=1, min_validated_coverage=0.75)
+    with Session(engine) as session:
+        candidate_ids = list(session.scalars(select(DailyRadarCandidate.id).order_by(DailyRadarCandidate.id)))
+        if variant == "mismatch":
+            # A top-20 member on the 21-stock date fails baseline verification.
+            candidate = session.scalars(
+                select(DailyRadarCandidate).join(DailyRadarRun)
+                .where(DailyRadarRun.run_date == date(2026, 5, 5), DailyRadarCandidate.symbol == "2300.TW")
+            ).one()
+            candidate.observation_score += 1
+        elif variant == "capacity":
+            # A late oversized day cancels even earlier baseline mismatches.
+            session.get(DailyRadarCandidate, candidate_ids[0]).observation_score += 1
+            for candidate_id in (candidate_ids[1], candidate_ids[-1]):
+                candidate = session.get(DailyRadarCandidate, candidate_id)
+                candidate.input_snapshot = {**candidate.input_snapshot, "versions": {}}
+        session.flush()
+        session.expunge_all()
+        with monkeypatch.context() as reference:
+            def full_loader(*args, **kwargs):
+                kwargs.pop("include_replay_input", None)
+                return validation_rows_from_results(*args, **kwargs)
+
+            reference.setattr(rule_governance_module, "validation_rows_from_results", full_loader)
+            reference.setattr(
+                rule_governance_module, "_stream_daily_radar_replay_context", _materialized_monthly_context,
+            )
+            expected = build_monthly_rule_review_report(session, **options)
+
+        checked_ids = []
+        check_input = rule_governance_module._is_complete_daily_radar_replay_input
+
+        def check_once(row):
+            checked_ids.append(row["candidate_id"])
+            return check_input(row)
+
+        monkeypatch.setattr(rule_governance_module, "_is_complete_daily_radar_replay_input", check_once)
+        actual = build_monthly_rule_review_report(session, **options)
+
+    assert actual.json_report == expected.json_report
+    assert actual.markdown_report == expected.markdown_report
+    coverage = actual.json_report["replay_coverage"]
+    assert actual.json_report["cohort"]["cohort_complete"] is True
+    assert coverage["selected_samples"] == (273 if variant == "capacity" else 43)
+    assert coverage["ranking_pool_status"] == {
+        "complete": "complete", "mismatch": "incomplete", "capacity": "capacity_exceeded",
+    }[variant]
+    assert coverage["exclusion_reasons"] == {
+        "complete": {}, "mismatch": {"baseline_replay_mismatch": 1}, "capacity": {"replay_input_incomplete": 2},
+    }[variant]
+    active = next(
+        row for row in actual.json_report["ablation_summary"] if row["method"] == "same_input_counterfactual_replay"
+    )
+    assert active["baseline_selected_count"] == {"complete": 42, "mismatch": 41, "capacity": 0}[variant]
+    if variant == "complete":
+        assert any(
+            item.get("primary_bucket_changed_count", 0)
+            for group in actual.json_report["ablation_summary"]
+            for item in group["bucket_impacts"].values()
+        )
+        assert any(group["selection_membership_changed_count"] for group in actual.json_report["ablation_summary"])
+        assert any(config["training"]["before"] != config["training"]["after"]
+                   for config in actual.json_report["candidate_configs"])
+    elif variant == "mismatch":
+        assert {config["eligibility_reason"] for config in actual.json_report["candidate_configs"]} == {
+            "replay_ranking_pool_incomplete",
+        }
+    assert Counter(checked_ids) == dict.fromkeys(candidate_ids, 1)
+
+
+def test_monthly_report_bounds_live_raw_snapshots_across_months(monkeypatch) -> None:
+    class RawSnapshot(str):
+        """Weak-referenceable JSON text returned by the SQLite cursor."""
+
+    live = WeakValueDictionary()
+    seen = peak = 0
+
+    def track_snapshots(cursor, row):
+        nonlocal seen, peak
+        for index, column in enumerate(cursor.description):
+            if column[0] == "input_snapshot" and row[index] is not None:
+                snapshot = RawSnapshot(row[index])
+                seen += 1
+                live[seen] = snapshot
+                peak = max(peak, len(live))
+                return (*row[:index], snapshot, *row[index + 1:])
+        return row
+
+    engine = _monthly_replay_engine(
+        history_days=180, days=(5, 12, 19, 26), candidates_per_day=3, wide_pool_size=3,
+    )
+    peaks = {}
+    with Session(engine) as session:
+        connection = session.connection().connection.driver_connection
+        with monkeypatch.context() as patch:
+            patch.setattr(connection, "row_factory", track_snapshots)
+            for month in (1, 3, 6):
+                seen = peak = 0
+                report = build_monthly_rule_review_report(
+                    session, market="TW", year=2026, month=month, min_sample_count=1,
+                )
+                assert seen == report.json_report["replay_coverage"]["replay_eligible_samples"] == month * 12
+                assert not live
+                peaks[month] = peak
+
+    print(f"Peak live raw snapshots by month count: {peaks}")
+    assert peaks[6] < 72, peaks
+    assert max(peaks.values()) <= 15, peaks
+
+
+def test_monthly_report_peak_memory_below_retained_price_histories() -> None:
+    engine = _monthly_replay_engine(history_days=180, days=(5, 12, 19, 26), candidates_per_day=5, wide_pool_size=5)
+    with Session(engine) as session:
+        gc.collect()
+        tracemalloc.start()
+        try:
+            # Measure exactly one snapshot per candidate, without window duplicates or ORM objects.
+            snapshots = list(session.scalars(select(DailyRadarCandidate.__table__.c.input_snapshot)))
+            retained_bytes, _ = tracemalloc.get_traced_memory()
+            assert len(snapshots) == 120
+            del snapshots
+        finally:
+            tracemalloc.stop()
+    with Session(engine) as session:
+        gc.collect()
+        tracemalloc.start()
+        try:
+            report = build_monthly_rule_review_report(session, market="TW", year=2026, month=6, min_sample_count=1)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert report.json_report["replay_coverage"]["replay_eligible_samples"] == 120
+    print(
+        f"Python allocations: streamed peak {peak_bytes / 2**20:.2f} MiB, "
+        f"unique snapshots retained {retained_bytes / 2**20:.2f} MiB"
+    )
+    assert peak_bytes < retained_bytes / 2
 
 
 def test_monthly_report_checks_capacity_before_loading_optimizer_snapshots(

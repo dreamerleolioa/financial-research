@@ -84,7 +84,12 @@ class WorkHandlers:
         if institutional_snapshot_is_complete(current):
             return Collected(lambda db: {'state': 'ready', 'result': {'reused': True}})
         self.db.rollback()
-        report = OfficialTaiwanInstitutionalReportProvider(request_get=self.getter, max_attempts=1).fetch_market(market=market, trade_date=claim.run_date)
+        report = OfficialTaiwanInstitutionalReportProvider(
+            request_get=self.getter,
+            timeout=20,
+            max_attempts=2 if market == "TW" else 1,
+            retry_backoff_seconds=0,
+        ).fetch_market(market=market, trade_date=claim.run_date)
         _validate_report_identity(report, market=market, trade_date=claim.run_date)
         def apply(db):
             row = archive_institutional_report(db, report)

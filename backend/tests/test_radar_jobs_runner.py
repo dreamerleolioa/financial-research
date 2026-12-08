@@ -1,5 +1,155 @@
+from io import BytesIO
+import json
+from unittest.mock import Mock
+from urllib.error import HTTPError
+
 import pytest
 from run_daily_radar_jobs import run
+
+
+@pytest.mark.parametrize(('deadline', 'request_limit'), [(10, 1), (1, 10)])
+@pytest.mark.parametrize('elapsed', [0.75, 0.875])
+def test_transient_http_skips_backoff_when_budget_cannot_fit(deadline, request_limit, elapsed):
+    from daily_radar_http import retry_transient_http
+
+    now = 0
+    failure = HTTPError('https://example.test', 502, 'temporary', {}, BytesIO())
+    def attempt(timeout):
+        nonlocal now
+        assert timeout == 1
+        now += elapsed
+        raise failure
+
+    sleep = Mock()
+    with pytest.raises(HTTPError) as caught:
+        retry_transient_http(attempt, deadline=deadline, request_limit=request_limit,
+                             clock=lambda: now, sleep=sleep)
+    assert caught.value is failure
+    sleep.assert_not_called()
+    failure.close()
+
+
+def test_transient_http_oversleep_preserves_original_status():
+    from daily_radar_http import retry_transient_http
+
+    now = 0
+    stream = BytesIO()
+    failure = HTTPError('https://example.test', 504, 'temporary', {}, stream)
+    attempt = Mock(side_effect=failure)
+    def oversleep(delay):
+        nonlocal now
+        assert stream.closed and delay == 0.25
+        now = 1
+
+    on_retry = Mock()
+    with pytest.raises(HTTPError) as caught:
+        retry_transient_http(attempt, deadline=1, request_limit=10, clock=lambda: now, sleep=oversleep,
+                             on_retry=on_retry)
+    assert caught.value is failure
+    attempt.assert_called_once_with(1)
+    on_retry.assert_not_called()
+
+
+def test_transient_http_denied_retry_leaves_error_open_for_caller():
+    from daily_radar_http import retry_transient_http
+
+    failure = HTTPError('https://example.test', 502, 'temporary', {}, BytesIO())
+    sleep, on_retry = Mock(), Mock()
+    with pytest.raises(HTTPError) as caught:
+        retry_transient_http(Mock(side_effect=failure), deadline=10, request_limit=10, clock=lambda: 0,
+                             can_retry=lambda: False, on_retry=on_retry, sleep=sleep)
+    assert caught.value is failure and not failure.closed
+    sleep.assert_not_called()
+    on_retry.assert_not_called()
+    failure.close()
+
+
+def test_transient_http_exhausted_initial_budget_skips_request():
+    from daily_radar_http import retry_transient_http
+
+    attempt = Mock()
+    with pytest.raises(TimeoutError, match='radar_driver_budget_exhausted'):
+        retry_transient_http(attempt, deadline=5, request_limit=15, clock=lambda: 5)
+    attempt.assert_not_called()
+
+
+def test_sequential_call_retries_transient_http(tmp_path):
+    stream = BytesIO()
+    read = Mock(side_effect=[
+        HTTPError('https://example.test', 502, 'temporary', {}, stream),
+        {'enabled': True, 'version': 'radar-durable-v1'}, {'jobs': []},
+    ])
+    result = run(endpoint='https://example.test', token='secret', output_dir=tmp_path,
+                 resume=True, read=read)
+    first, retry, pending = read.call_args_list
+    assert first.args == retry.args and first.args[0].endswith('/capabilities')
+    assert pending.args != retry.args and stream.closed
+    assert result['status'] == 'recorded_or_advanced' and result['errors'] == []
+
+
+def uploaded_report(tmp_path):
+    key = 'a' * 64
+    report = {'state': 'complete', 'step': 3, 'alerts': {'signal_close': {}, 'next_open': {}}}
+    (tmp_path / 'jobs.json').write_text(json.dumps({'status': 'recorded_or_advanced', 'gap_reports': {key: report}}))
+    (tmp_path / f'readiness-{key}.json').write_text('{}')
+    return key
+
+
+def test_acknowledge_uploaded_retries_transient_http(tmp_path):
+    from radar_gap_driver import acknowledge_uploaded
+
+    key = uploaded_report(tmp_path)
+    stream = BytesIO()
+    write = Mock(side_effect=[HTTPError('https://example.test', 502, 'temporary', {}, stream), {}])
+    acknowledge_uploaded('https://example.test', 'secret', tmp_path, write=write)
+    first, retry = write.call_args_list
+    assert first.args == retry.args == (f'https://example.test/internal/daily-radar/gap-reports/{key}/ack?step=3',
+                                       'secret', {})
+    assert stream.closed and 0 < retry.kwargs['timeout'] < first.kwargs['timeout'] <= 15
+
+
+def test_acknowledge_uploaded_closes_all_exhausted_503_streams(tmp_path):
+    from radar_gap_driver import acknowledge_uploaded
+
+    uploaded_report(tmp_path)
+    streams = [BytesIO(b'private') for _ in range(3)]
+    for stream in streams:
+        stream.read = Mock(wraps=stream.read)
+    errors = [HTTPError('https://example.test', 503, 'temporary', {}, stream) for stream in streams]
+    write = Mock(side_effect=errors)
+    with pytest.raises(HTTPError) as caught:
+        acknowledge_uploaded('https://example.test', 'secret', tmp_path, write=write)
+    assert caught.value is errors[-1] and caught.value.code == 503
+    assert write.call_count == 3
+    for stream in streams:
+        assert stream.closed
+        stream.read.assert_not_called()
+
+
+@pytest.mark.parametrize('limit', [150, 1])
+def test_sequential_advance_counts_transient_attempts_against_work_limit(tmp_path, limit):
+    day = '2026-11-06'
+    read = Mock(side_effect=[{'enabled': True, 'version': 'radar-durable-v1'},
+                             {'jobs': [{'job_id': 7, 'run_date': day}]}])
+    checkpoints = []
+    def write(url, *args, **kwargs):
+        assert url.endswith('/jobs/7/advance')
+        checkpoints.append(json.loads((tmp_path / 'jobs.json').read_text())['advanced_requests'])
+        if len(checkpoints) == 1:
+            raise HTTPError(url, 502, 'temporary', {}, BytesIO())
+        return {'requested_run_date': day, 'effective_run_date': day, 'runnable_now': True}
+
+    result = run(endpoint='https://example.test', token='', output_dir=tmp_path, resume=True,
+                 max_work=limit, read=read, write=write)
+    assert checkpoints == list(range(1, limit + 1))
+    assert result['advanced_requests'] == limit
+    if limit == 1:
+        assert result['status'] == 'failed'
+        error, = result['errors']
+        assert error['http_status'] == 502
+    else:
+        assert result['status'] == 'recorded_or_advanced'
+        assert result['errors'] == [] and result['stop_reason'] == 'work_limit'
 
 
 def test_resume_uses_stored_dates_and_stops_without_progress(tmp_path):
