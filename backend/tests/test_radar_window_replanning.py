@@ -233,6 +233,7 @@ def test_another_job_attaches_unresolved_existing_window_conflict(db, monkeypatc
 
 @pytest.mark.parametrize(("lane", "source", "params", "paid", "expect_retry", "capture_case"), [
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "waiting_provider"),
+    ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2330"}, True, True, "v2_wait"),
     ("signal_close", "MI_5MINS_HIST", {"date": "20260601"}, True, True, "waiting_provider"),
     ("signal_close", "STOCK_DAY", {"date": "20260601", "stockNo": "2890"}, True, False, "waiting_provider"),
     ("signal_close", "STOCK_DAY", {"date": "20260501", "stockNo": "2330"}, True, False, "waiting_provider"),
@@ -261,7 +262,7 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     reason = "official_corporate_action_in_window"
     cooldown = NOW + timedelta(minutes=2)
     window.state, window.reason, window.retry_at = "needs_review", reason, None
-    captured.state = {"expired": "ready", "legacy": "pending", "mixed_issue": "waiting_provider",
+    captured.state = {"expired": "ready", "legacy": "pending", "mixed_issue": "waiting_provider", "v2_wait": "waiting_provider",
                       "two_distributions": "waiting_provider"}.get(capture_case, capture_case)
     captured.retry_at = cooldown + timedelta(minutes=3)
     expected_retry = NOW if capture_case == "ready" else captured.retry_at
@@ -312,6 +313,8 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     }
     if capture_case == "legacy":
         window.result = window.result | {"source_dependencies": window.result["source_dependencies"] | {gate.work_key: cooldown.isoformat()}}
+    if capture_case == "v2_wait":
+        window.scope = window.scope | {"review_rules_policy": "radar-review-rules-v2"}
     db.commit()
     db.autoflush = False  # Match the production session during reconciliation.
 
@@ -321,6 +324,9 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
     db.refresh(window)
     if expect_retry:
         assert window.state == "waiting_provider" and aware(window.retry_at) == expected_retry
+        if capture_case == "v2_wait":
+            assert window.scope["rights_price_wait_replayed"] is True
+            assert "review_rules_policy_scheduled" not in window.scope
         if expected_retry > NOW:
             assert claim_work(db, job_id=job.id, owner="validation", slot="window", now=NOW) is None
         claim = claim_work(db, job_id=job.id, owner="validation", slot="window", now=expected_retry)
@@ -331,6 +337,143 @@ def test_reconcile_parked_action_with_price_wait_once(replay_db, lane, source, p
         reconcile_job(db, job.id, now=expected_retry)
         db.refresh(window)
     assert window.state == "needs_review" and window.retry_at is None
+
+
+@pytest.mark.parametrize(("policy_location", "expected"), [
+    (None, "pending"), ("result", "needs_review"), ("scope", "needs_review"), ("scheduled", "needs_review"),
+])
+def test_inventory_collects_unrecorded_reduction_only_before_policy_review(db, policy_location, expected):
+    from ai_stock_sentinel.daily_radar.forward_validation import forward_validation_candidates_from_runs
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+    from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult
+
+    candidate, job = setup(db)
+    window, = active(db, job)
+    snapshot, = forward_validation_candidates_from_runs(db, market="TW", candidate_ids=[candidate.id])
+    reason = "official_corporate_action_in_window"
+    event = {"family": "reduction", "effective_date": "2026-06-04"}
+    outcome = bind_validation_input(snapshot, {"outcome": {"official_event_review": {"events": [event]}}})["outcome"]
+    db.add(DailyRadarForwardValidationResult(
+        candidate_id=candidate.id, validation_version=window.scope["validation_version"],
+        window_days=5, signal_date=candidate.run.run_date, benchmark_symbol="TAIEX",
+        evaluation_as_of_date=DAY, status="skipped", skip_reason=reason, outcome=outcome))
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"after": [{"outcome": outcome}]}
+    v2 = "radar-review-rules-v2"
+    if policy_location == "result":
+        window.result = window.result | {"review_rules_policy": v2}
+    elif policy_location == "scope":
+        window.scope = window.scope | {"review_rules_policy": v2}
+    elif policy_location == "scheduled":
+        window.scope = window.scope | {"review_rules_policy_scheduled": v2}
+    db.commit()
+    rescan = NOW + timedelta(minutes=51)
+    reconcile_job(db, job.id, now=rescan)
+    assert job.scope["window_inventory_audited_at"] == rescan.isoformat()
+    assert (window.state, window.reason) == (expected, reason)
+
+
+@pytest.mark.parametrize(("symbol", "lane", "reason", "notices", "reopen"), [
+    ("3260.TWO", "signal_close", "official_corporate_action_in_window", ["除權息"], True),
+    ("3260.TWO", "next_open", "official_corporate_action_in_window", ["除權息"], True),
+    ("3706.TW", "next_open", "official_corporate_action_in_window", ["權息", "權"], True),
+    ("3706.TW", "next_open", "official_corporate_action_in_window", ["權", "權息"], False),
+    ("3706.TW", "signal_close", "official_corporate_action_in_window", ["權息", "權"], False),
+    ("1808.TW", "signal_close", "official_corporate_action_in_window", ["息", "減資"], True),
+    ("1808.TW", "next_open", "official_corporate_action_in_window", ["息", "減資"], True),
+    ("3680.TWO", "signal_close", "adjustment_factor_unverified", [], False),
+    ("9933.TW", "signal_close", "signal_price_anchor_mismatch", [], False),
+    ("3714.TW", "next_open", "official_corporate_action_in_window", ["減資"], False),
+    ("1815.TWO", "signal_close", "official_corporate_action_in_window", ["除權息"], False),
+    ("3034.TW", "signal_close", "official_corporate_action_in_window", ["權息"], False),
+    ("3034.TW", "next_open", "official_corporate_action_in_window", ["權息", "息"], False),
+    ("1808.TW", "signal_close", "official_corporate_action_in_window", ["權", "減資"], False),
+    ("1808.TW", "next_open", "official_corporate_action_in_window", ["減資", "減資"], False),
+])
+def test_v3_reopens_only_new_rules_after_v2(db, symbol, lane, reason, notices, reopen):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.calibration.research_prices import TPEX
+    from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore
+
+    _, job = setup(db, lane=lane)
+    window, = active(db, job)
+    events = []
+    for i, notice in enumerate(notices):
+        day = str(date(2026, 6, 3) + timedelta(days=i))
+        if notice == "減資":
+            events.append({"family": "reduction", "effective_date": day})
+        else:
+            events.append({"family": "rights", "effective_date": day, "notice": notice}
+                          | ({"cash_dividend": 1.5} if notice == "息" else {}))
+    observations = [{"request_hash": "b" * 64}] if symbol == "3034.TW" else []
+    if symbol == "3260.TWO":
+        fields = ["除權息日期", "代號", "權/息", "現金股利", "每仟股無償配股", "現金增資股數", "現金增資認購價", "按持股比例仟股認購"]
+        raw = {"stat": "OK", "date": "20260601~20260608", "tables": [{"fields": fields, "totalCount": 1,
+               "data": [["115/06/03", "3260", "除權息", "18.00773559", "0", "20000000", "290", "46.22447459"]]}]}
+        _, receipt = SourceSnapshotStore(db.get_bind()).record(
+            {"provider": "tpex", "url": TPEX + actions.TPEX_DISTRIBUTIONS, "parser_version": PARSER_VERSION,
+             "params": {"response": "json", "startDate": "2026/06/01", "endDate": "2026/06/08"}}, raw, db=db)
+        observations.append(receipt)
+    v2 = {"review_rules_policy": "radar-review-rules-v2"}
+    window.scope = window.scope | {"symbol": symbol} | (v2 if lane == "next_open" else {})
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"after": [{"outcome": {"official_event_review": {"events": events},
+                     "event_validation_diagnostics": [{"reason": "official_corporate_action_unexplained_benchmark"}]}}],
+                     "source_observations": observations} | (v2 if lane == "signal_close" else {})
+    db.commit()
+    reconcile_job(db, job.id, now=NOW)
+    db.refresh(window)
+    if reopen:
+        assert window.state == "pending"
+        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v3"
+        claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
+        assert claim and claim.work_id == window.id
+        finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
+        db.commit()
+        reconcile_job(db, job.id, now=NOW)
+        db.refresh(window)
+        assert window.scope["review_rules_policy"] == "radar-review-rules-v3"
+    assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(reopen))
+    assert "review_rules_policy_scheduled" not in window.scope
+
+
+@pytest.mark.parametrize(("free_shares", "expected_state"), [("0 股", "needs_review"), ("100 股", "pending")])
+def test_v3_checks_archived_distribution_before_reopening_next_open(db, free_shares, expected_state):
+    from ai_stock_sentinel.calibration.twse_rights_recovery import RIGHTS_DETAIL, TWSE
+    from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore
+    from test_signal_mixed_distribution import BONUS, CASH, FREE, ISSUE
+
+    _, job = setup(db, lane="next_open")
+    window, = active(db, job)
+    store = SourceSnapshotStore(db.get_bind())
+    events, observations = [], []
+    for day, notice in [(date(2026, 6, 3), "權息"), (date(2026, 6, 4), "權")]:
+        row = {"股票代號": "3706", CASH: "0 元／股", FREE: "0 股", BONUS: "0 股", ISSUE: "1000 股",
+               "每股認購金額": "35 元／股", "按股東持股比例每千股認購": "34 股"}
+        if notice == "權息":
+            row.update({CASH: "2 元／股", FREE: free_shares,
+                        "a. 公開承銷": "0 股", "b. 員工認購": "0 股", "c. 原股東認購": "1000 股"})
+        raw = {"stat": "OK", "fields": list(row), "data": [list(row.values())]}
+        _, receipt = store.record({"provider": "twse", "url": TWSE + RIGHTS_DETAIL, "parser_version": PARSER_VERSION,
+                                   "params": {"response": "json", "STK_NO": "3706", "T1": day.strftime("%Y%m%d")}},
+                                  raw, db=db)
+        observations.append(receipt)
+        events.append({"family": "rights", "notice": notice, "effective_date": str(day)})
+
+    reason = "official_corporate_action_in_window"
+    window.scope = window.scope | {"symbol": "3706.TW", "review_rules_policy": "radar-review-rules-v2"}
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"source_observations": observations,
+                     "after": [{"outcome": {"official_event_review": {"events": events}}}]}
+    db.commit()
+    reconcile_job(db, job.id, now=NOW)
+    db.refresh(window)
+    assert window.state == expected_state
+    if expected_state == "needs_review":
+        assert (window.reason, window.retry_at) == (reason, None)
+        assert "review_rules_policy_scheduled" not in window.scope
+    else:
+        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v3"
 
 
 @pytest.mark.parametrize("paid", [True, False])

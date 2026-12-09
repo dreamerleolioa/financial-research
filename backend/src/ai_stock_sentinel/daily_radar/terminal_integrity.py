@@ -1,7 +1,8 @@
 """Reason-specific contracts for persisted terminal validation outcomes."""
 from datetime import datetime
+from math import isclose
 import re
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ai_stock_sentinel.calibration.forward_validation import number, parse_date
 from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
@@ -25,28 +26,108 @@ def _source(proof):
 def valid_companion_cash_issues(proof, reason, symbol, days, effective):
     if "companion_cash_issues" not in proof:
         return True
-    issues = proof["companion_cash_issues"]
+    return (reason == actions.STOCK_DISTRIBUTION and symbol.endswith(".TW")
+            and _valid_companion_details(proof, proof["companion_cash_issues"], symbol, days, (effective,),
+                                         ("previous_close", "subscription_price", "subscription_shares_per_thousand")))
+
+
+def valid_companion_cash_dividends(proof, reason, symbol, days, effective, halt_dates):
+    if "companion_cash_dividends" not in proof:
+        return "companion_cash_dividend_reports" not in proof
+    return (reason == actions.CASH_REDUCTION_HALT and symbol.endswith(".TW")
+            and isinstance(halt_dates, (list, tuple, set, frozenset))
+            and _valid_companion_details(proof, proof["companion_cash_dividends"], symbol, days, (effective, *halt_dates),
+                                         ("previous_close", "cash_per_share"), canonical_url=True))
+
+
+def _valid_companion_details(proof, companions, symbol, days, excluded, amount_fields, *, canonical_url=False):
     sources = proof.get("sources")
-    if (reason != actions.STOCK_DISTRIBUTION or not symbol.endswith(".TW") or not isinstance(issues, list) or not issues
-            or not isinstance(sources, list)):
+    if not isinstance(companions, list) or not companions or not isinstance(sources, list):
         return False
-    seen = {effective}
-    for issue in issues:
-        if not isinstance(issue, dict):
+    seen = set()
+    for item in companions:
+        if not isinstance(item, dict):
             return False
-        day, source = issue.get("effective_date"), issue.get("source")
-        if (not isinstance(day, str) or day not in days or day in seen
+        day, source = item.get("effective_date"), item.get("source")
+        if (not isinstance(day, str) or day not in days or day in seen or day in excluded
                 or not _source(source) or source not in sources
-                or any((number(issue.get(k)) or 0) <= 0 for k in
-                       ("previous_close", "subscription_price", "subscription_shares_per_thousand"))):
+                or any((number(item.get(k)) or 0) <= 0 for k in amount_fields)):
             return False
         url = urlsplit(source["source_url"])
         query = parse_qsl(url.query, keep_blank_values=True)
         expected = {"response": "json", "STK_NO": symbol.split(".")[0], "T1": day.replace("-", "")}
-        if (url.scheme != "https" or url.hostname != "www.twse.com.tw" or url.fragment
-                or url.path != twse.RIGHTS_DETAIL or len(query) != len(expected) or dict(query) != expected):
+        if canonical_url:
+            if source["source_url"] != f"{twse.TWSE}{twse.RIGHTS_DETAIL}?{urlencode(expected)}":
+                return False
+        elif (url.scheme != "https" or url.hostname != "www.twse.com.tw" or url.fragment
+              or url.path != twse.RIGHTS_DETAIL or len(query) != len(expected) or dict(query) != expected):
             return False
         seen.add(day)
+    return True
+
+
+def _companion_dividend_reports_match(proof, code):
+    from ai_stock_sentinel.daily_radar.next_open_action_scope import _dividend_cash_cell
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    dividends = proof["companion_cash_dividends"]
+    reports = proof.get("companion_cash_dividend_reports")
+    if not isinstance(reports, dict) or reports.keys() != {d["source"]["source_url"] for d in dividends}:
+        return False
+    try:
+        for dividend in dividends:
+            source = dividend["source"]
+            raw = reports[source["source_url"]]
+            if not isinstance(raw, dict) or fingerprint(raw) != source["snapshot_sha256"]:
+                return False
+            cash = float(actions._decimal_text(_dividend_cash_cell(raw, code), "元／股"))
+            if cash <= 0 or not isclose(cash, number(dividend["cash_per_share"]), rel_tol=0, abs_tol=1e-7):
+                return False
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return False
+    return True
+
+
+def _locked_dividends_match(row, symbol, proof):
+    from ai_stock_sentinel.daily_radar.price_acceptance import PRICE_EVIDENCE, verify_price_lock
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    code = symbol.split(".")[0]
+    if not _companion_dividend_reports_match(proof, code):
+        return False
+    payload = row["outcome"]
+    if "reviewed_official_window" not in payload:
+        # The scheduler selects these dates from the archived window alongside its SQL projection.
+        return row.get("window_session_dates") == proof["session_dates"]
+    window = payload.get("reviewed_official_window")
+    if not isinstance(window, dict):
+        return False
+    try:
+        # Initial replay precedes locking. Once either lock field exists, require the complete lock.
+        if PRICE_EVIDENCE in payload or "reviewed_official_window_sha256" in payload:
+            if not isinstance(payload.get(PRICE_EVIDENCE), dict) or "reviewed_official_window_sha256" not in payload:
+                return False
+            verify_price_lock(row | {"symbol": symbol}, symbol=symbol, basis="next_open")
+        calls = window["event_replay"]["calls"]
+        closes = {bar["date"]: number(bar["close"]) for bar in window["stock"]}
+        for dividend in proof["companion_cash_dividends"]:
+            day, source = dividend["effective_date"], dividend["source"]
+            params = {"response": "json", "STK_NO": code, "T1": day.replace("-", "")}
+            request = {"method": "capture_twse_report", "args": [twse.RIGHTS_DETAIL, params], "kwargs": {}}
+            for call in calls:
+                if call["request"] != request or call.get("failed"):
+                    continue
+                raw, receipt = call["value"]
+                if (receipt["source_url"] == source["source_url"]
+                        and receipt["snapshot_sha256"] == source["snapshot_sha256"] == fingerprint(raw)):
+                    break
+            else:
+                return False
+            previous = max(d for d in closes if d < day)
+            if not isclose(closes[previous], number(dividend["previous_close"]), rel_tol=0, abs_tol=0.005):
+                return False
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return False
     return True
 
 
@@ -116,9 +197,13 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
     if (not actions.valid_precision_version(proof, event, reason) or proof.get('session_dates') != days
             or event.get('symbol') != candidate['symbol'] or effective not in sessions
             or not valid_companion_cash_issues(proof, reason, candidate["symbol"], days, str(effective))
+            or not valid_companion_cash_dividends(proof, reason, candidate["symbol"], days, str(effective),
+                                                 proof.get("halt_dates"))
             or previous is None or previous <= 0 or ratio is None or cash is None or cash < 0
             or not isinstance(sources, list) or not sources or not all(_source(s) for s in sources)
             or not isinstance(adjusted, list) or any(d not in days or d >= str(effective) for d in adjusted)):
+        return False
+    if "companion_cash_dividends" in proof and not _locked_dividends_match(row, candidate["symbol"], proof):
         return False
     if reason == actions.STOCK_DISTRIBUTION:
         from ai_stock_sentinel.daily_radar.reviewed_action_sequence import has_first_session_reference

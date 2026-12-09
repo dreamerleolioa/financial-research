@@ -37,6 +37,10 @@ from ai_stock_sentinel.db.models import (
 )
 
 logger = logging.getLogger(__name__)
+_EXPECTED_NON_OPERATIONAL_ERROR_CODES = frozenset({
+    "active_etf_holdings_not_published",
+    "active_etf_holdings_no_supported_equities",
+})
 _PERCENT_QUANTUM = Decimal("0.0001")
 _MIN_SCALE_SAMPLE = 5
 _LIKELY_SCALE_RESIDUAL_PCT = Decimal("0.5000")
@@ -87,10 +91,11 @@ def refresh_active_etf_holdings(
                 snapshots.append(future.result())
             except ActiveEtfProviderError as exc:
                 error_code = str(exc)
-                if error_code == "active_etf_holdings_not_published":
+                if error_code in _EXPECTED_NON_OPERATIONAL_ERROR_CODES:
                     logger.info(
-                        "Active ETF holdings not published fund_code=%s",
+                        "Active ETF snapshot skipped fund_code=%s code=%s",
                         fund_code,
+                        error_code,
                     )
                 else:
                     logger.exception(

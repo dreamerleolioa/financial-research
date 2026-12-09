@@ -350,7 +350,9 @@ def _distribution_matches_monthly(event, notice, terms, *, has_companions):
 
 
 def _recovery_matches_official_events(outcome, events, days, *, rights_terms=None):
-    from ai_stock_sentinel.daily_radar.terminal_integrity import _source, valid_companion_cash_issues
+    from ai_stock_sentinel.daily_radar.terminal_integrity import (
+        _source, valid_companion_cash_dividends, valid_companion_cash_issues,
+    )
 
     scope = {str(day) for day in days[1:]}
     notices = [e for e in events or () if e["effective_date"] in scope]
@@ -366,9 +368,32 @@ def _recovery_matches_official_events(outcome, events, days, *, rights_terms=Non
     event = proof["event"]
     effective = event["effective_date"]
     expected = ("reduction" if event["type"] == "cash_reduction" else "rights", effective)
-    if not valid_companion_cash_issues(proof, outcome.get("skip_reason"), outcome["symbol"], scope, effective):
+    reason, symbol = outcome.get("skip_reason"), outcome["symbol"]
+    if (not valid_companion_cash_issues(proof, reason, symbol, scope, effective)
+            or not valid_companion_cash_dividends(proof, reason, symbol, scope, effective, proof.get("halt_dates"))):
         return False
     companions = proof.get("companion_cash_issues", [])
+    if dividends := proof.get("companion_cash_dividends"):
+        signal, target = str(days[0]), str(days[-1])
+        notices = [e for e in events or () if signal < e["effective_date"]
+                   and e.get("start_date", e["effective_date"]) <= target]
+        monthly = {e["effective_date"]: e for e in notices}
+        if (event["type"] != "cash_reduction" or event.get("symbol") != symbol or len(monthly) != len(notices)
+                or monthly.keys() != {effective, *(d["effective_date"] for d in dividends)}):
+            return False
+        main = monthly[effective]
+        if (main.get("family") != "reduction" or main.get("action", event) != event
+                or main.get("start_date", event["halt_start"]) != event["halt_start"]):
+            return False
+        for dividend in dividends:
+            notice = monthly[dividend["effective_date"]]
+            previous, cash = number(notice.get("previous_close")), number(notice.get("cash_dividend"))
+            if (notice.get("family") != "rights" or notice.get("notice") != "息"
+                    or previous is None or previous <= 0 or cash is None or cash <= 0
+                    or not isclose(previous, number(dividend["previous_close"]), rel_tol=0, abs_tol=0.005)
+                    or not isclose(cash, number(dividend["cash_per_share"]), rel_tol=0, abs_tol=1e-7)):
+                return False
+        return True
     if event["type"] != "stock_distribution":
         return [(e["family"], e["effective_date"]) for e in notices] == [expected] and not companions
     monthly = {e["effective_date"]: e for e in notices}
@@ -410,6 +435,7 @@ def _next_open_window_events(official, dates):
 
 def _next_open_action_settleable(official, dates, symbol):
     from ai_stock_sentinel.daily_radar.rights_terms import supported_cash_issue_window
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import reduction_with_cash_dividends
 
     if supported_cash_issue_window(official.events, dates[0], dates[-1],
                                    lambda event: official.rights_terms.get(event["effective_date"])):
@@ -430,6 +456,8 @@ def _next_open_action_settleable(official, dates, symbol):
         ))
     if not symbol.endswith(".TW"):
         return False
+    if reduction_with_cash_dividends(events, symbol):
+        return True
     distributions = 0
     pending = False
     for event in events:
@@ -455,8 +483,8 @@ def _action_waits_for_vendor_prices(official, days, yahoo, benchmark, *, symbol,
     events = _next_open_window_events(official, dates)
     if not events:
         return source_unavailable and (not yahoo or not benchmark)
-    if len(events) == 1 and events[0]["family"] == "reduction":
-        event = events[0]
+    event = next((e for e in events if e["family"] == "reduction"), None)
+    if event is not None:
         if halt_start := (event.get("action") or {}).get("halt_start"):
             stock_dates = [d for d in dates if not halt_start <= d < event["effective_date"]]
             stock_gap = vendor_missing_suffix_length(yahoo, stock_dates)

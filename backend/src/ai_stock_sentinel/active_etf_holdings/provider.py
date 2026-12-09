@@ -242,6 +242,8 @@ def parse_moneydj_holdings_html(
             )
         )
     if not holdings:
+        if skipped_count > 0:
+            raise ActiveEtfProviderError("active_etf_holdings_no_supported_equities")
         raise ActiveEtfProviderError("active_etf_holdings_empty")
 
     raw_hash = hashlib.sha256(payload_bytes).hexdigest()

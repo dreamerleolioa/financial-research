@@ -16,6 +16,7 @@ from ai_stock_sentinel.daily_radar.price_acceptance import (
     quotes_match,
     research_rows,
 )
+from ai_stock_sentinel.daily_radar.rights_terms import cash_issue_notice
 from ai_stock_sentinel.daily_radar.terminal_integrity import _source
 
 
@@ -23,7 +24,7 @@ def _issue(event, terms, symbol, previous):
     day = event["effective_date"]
     if (
         event["family"] != "rights"
-        or event.get("notice") not in {"權", "除權", "權息"}
+        or not cash_issue_notice(event.get("notice"), symbol)
         or terms.get("date") != day
         or terms.get("kind") != "cash_rights_issue"
         or terms.get("symbol") != symbol
@@ -36,7 +37,7 @@ def _issue(event, terms, symbol, previous):
         return None
     cash = number((terms.get("cash_disclosure") or {}).get("declared_cash_per_share", terms.get("cash_per_share", 0)))
     if (cash is None or not 0 <= cash < previous
-            or (cash > 0) != (event.get("notice") == "權息")):
+            or (cash > 0) != (event.get("notice") in {"權息", "除權息"})):
         return None
     factor = (previous - cash + price * rate) / (1 + rate) / previous
     receipt = terms["source"]
@@ -121,6 +122,19 @@ def _matches_basis(observed, raw, factors):
     )
 
 
+def _matches_tpex_dividend(cash, expected, later_factors):
+    if cash is None:
+        return False
+    # exDailyQ gives the full cash amount. Yahoo can round to six places
+    # after adjusting the dividend for a subsequent issue.
+    amount, reported = Decimal(str(expected)), Decimal(str(cash))
+    for scale in (1, *later_factors):
+        scaled = amount * Decimal(str(scale))
+        if cash == expected * scale or reported == scaled.quantize(Decimal(".000001"), rounding=ROUND_HALF_UP):
+            return True
+    return False
+
+
 def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, dividends, terms):
     dates = {r["date"] for r in stock}
     index = _provider_index(vendor_benchmark, dates)
@@ -146,8 +160,12 @@ def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, divide
         expected = dividends.get(day, 0.0)
         if cash == expected:
             continue
-        term = next((t for t in terms if t["date"] == day and t.get("cash_disclosure")), {})
+        term = next((t for t in terms if t["date"] == day), {})
         disclosure = term.get("cash_disclosure")
+        if term.get("symbol", "").endswith(".TWO") and term.get("cash_per_share") and not disclosure:
+            if not _matches_tpex_dividend(cash, expected, _subsequent_factors(day, factors)):
+                return None
+            continue
         if disclosure and cash is not None:
             if cash == term["cash_per_share"] or Decimal(str(cash)) == Decimal(disclosure["declared_cash_per_share"]).quantize(
                     Decimal(".000001"), rounding=ROUND_HALF_UP):

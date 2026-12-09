@@ -38,7 +38,7 @@ def test_active_etf_workflow_has_bounded_weekday_refresh_slots() -> None:
     assert "timeout-minutes: 20" in text
 
 
-def test_active_etf_workflow_only_allows_explicitly_unpublished_partial_results() -> None:
+def test_active_etf_workflow_checks_refresh_response() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
 
     assert "secrets.ZEABUR_BACKEND_URL" in text
@@ -52,8 +52,9 @@ def test_active_etf_workflow_only_allows_explicitly_unpublished_partial_results(
     assert "--data '{}'" in text
     assert '.status == "completed"' in text
     assert '.status == "partial"' in text
-    assert 'all(.code == "active_etf_holdings_not_published")' in text
-    assert 'select(.code == "active_etf_holdings_not_published")' in text
+    assert 'all(expected_holding_error)' in text
+    assert '.code == "active_etf_holdings_not_published"' in text
+    assert '.code == "active_etf_holdings_no_supported_equities"' in text
     assert '((.verified_snapshots // 0) == 0)' in text
     assert '((.conflicted_snapshots // 0) == 0)' in text
     assert '(.single_source_snapshots // 0)' in text
@@ -84,6 +85,26 @@ def test_active_etf_workflow_gate_rejects_operational_failures_and_count_mismatc
     }
 
     assert _workflow_gate_accepts(unpublished_payload) is True
+    unsupported_error = {"fund_code": "00422A", "code": "active_etf_holdings_no_supported_equities"}
+    assert _workflow_gate_accepts({**unpublished_payload, "errors": [unsupported_error]})
+    mixed_payload = {
+        **unpublished_payload,
+        "selected_funds": 31,
+        "errors": [*unpublished_payload["errors"], unsupported_error],
+    }
+    assert _workflow_gate_accepts(mixed_payload)
+    assert not _workflow_gate_accepts({**mixed_payload, "selected_funds": 30})
+    assert not _workflow_gate_accepts({
+        **mixed_payload,
+        "errors": [unsupported_error, {"fund_code": "00409A", "code": "unknown_error"}],
+    })
+    assert not _workflow_gate_accepts({**unpublished_payload, "errors": [], "selected_funds": 29})
+    completed_payload = {**unpublished_payload, "status": "completed", "selected_funds": 29}
+    assert _workflow_gate_accepts({**completed_payload, "errors": []})
+    assert not _workflow_gate_accepts({
+        **completed_payload,
+        "errors": [{"fund_code": "00422A", "code": "active_etf_snapshot_fetch_failed"}],
+    })
     assert (
         _workflow_gate_accepts(
             {

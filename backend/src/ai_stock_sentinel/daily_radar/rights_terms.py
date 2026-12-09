@@ -4,6 +4,16 @@ from ai_stock_sentinel.calibration import twse_rights_recovery as twse
 from ai_stock_sentinel.calibration.official_corporate_actions import _numeric
 
 
+def cash_issue_notice(notice, symbol=None):
+    if notice in {"權", "除權"}:
+        return True
+    if notice == "權息":
+        return symbol is None or symbol.endswith(".TW")
+    if notice == "除權息":
+        return symbol is None or symbol.endswith(".TWO")
+    return False
+
+
 def read_terms(symbol, day, row, receipt, capture, *, disclosures=None):
     mixed_notice = (
         (symbol.endswith(".TW") and row.get("權/息") == "權息")
@@ -70,7 +80,7 @@ def read_terms(symbol, day, row, receipt, capture, *, disclosures=None):
         "subscription_shares_per_thousand": shares,
         "source": receipt,
     }
-    if disclosures and result.get("issued_shares"):
+    if symbol.endswith(".TW") and disclosures and result.get("issued_shares"):
         from ai_stock_sentinel.daily_radar.disclosed_rights import mixed_issue_disclosure
         proof = mixed_issue_disclosure(symbol, day, result, disclosures)
         if not proof:
@@ -94,7 +104,11 @@ def supported_cash_issue_window(events, signal, target, terms_for):
         seen.add(day)
         if event.get("notice") in {"息", "除息"} and (event.get("cash_dividend") or 0) > 0:
             continue
-        if event.get("notice") not in {"權", "除權", "權息"} or (terms_for(event) or {}).get("kind") != "cash_rights_issue":
+        notice = event.get("notice")
+        if not cash_issue_notice(notice):
+            return False
+        terms = terms_for(event) or {}
+        if terms.get("kind") != "cash_rights_issue" or not cash_issue_notice(notice, terms.get("symbol")):
             return False
         issue = True
     return issue
