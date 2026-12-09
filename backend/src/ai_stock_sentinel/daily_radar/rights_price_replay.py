@@ -15,10 +15,16 @@ from ai_stock_sentinel.daily_radar.source_work import provider_gate_identity
 from ai_stock_sentinel.daily_radar.work_queue import aware
 
 MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
-REVIEW_RULES_POLICY = "radar-review-rules-v2"
+PREVIOUS_REVIEW_RULES_POLICY = "radar-review-rules-v2"
+REVIEW_RULES_POLICY = "radar-review-rules-v3"
+REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, REVIEW_RULES_POLICY)
 REVIEW_RULES_REASONS = {
     "official_corporate_action_in_window", "adjustment_factor_unverified", "signal_price_anchor_mismatch",
 }
+
+
+class _UnrecordedReport(ValueError):
+    pass
 
 
 def _recorded_terms_reader(db, result, symbol, signal, target):
@@ -26,7 +32,9 @@ def _recorded_terms_reader(db, result, symbol, signal, target):
 
     def capture(provider, url, params):
         key = fingerprint({'provider': provider, 'url': url, 'params': params, 'parser_version': PARSER_VERSION})
-        proof = proofs.get(key) or {}
+        if key not in proofs:
+            raise _UnrecordedReport
+        proof = proofs[key]
         snapshot = db.get(RadarSourceSnapshot, proof['snapshot_id']) if proof.get('snapshot_id') else None
         if snapshot is None or snapshot.request_hash != key or snapshot.payload_hash != proof.get('snapshot_sha256'):
             raise ValueError('rights_report_not_in_review')
@@ -38,7 +46,7 @@ def _recorded_terms_reader(db, result, symbol, signal, target):
     def tpex_report(path, params):
         return capture('tpex', TPEX + path, params)
 
-    def terms_for(event):
+    def terms_for(event, *, missing=None):
         if event.get("notice") not in {"權", "權息", "除權", "除權息"}:
             return None
         try:
@@ -52,6 +60,8 @@ def _recorded_terms_reader(db, result, symbol, signal, target):
             matching = [r for d, r in rows if d == day and r['權/息'] == event['notice']]
             if len(matching) == 1:
                 return read_terms(symbol, day, matching[0], receipt, None)
+        except _UnrecordedReport:
+            return missing
         except (ValueError, KeyError, TypeError):
             return None
 
@@ -68,7 +78,7 @@ def _recorded_cash_issue(db, result, symbol, signal, target):
         return False
 
 
-def _review_window_events(outcome, signal, target):
+def _review_window_events(outcome, signal, target, symbol=None):
     events = (outcome.get("official_event_review") or {}).get("events") or []
     if any(not e.get("effective_date") or e.get("start_date", e["effective_date"]) <= target < e["effective_date"]
            for e in events):
@@ -76,7 +86,8 @@ def _review_window_events(outcome, signal, target):
     inside = [e for e in events if signal < e["effective_date"] <= target]
     if (len({e["effective_date"] for e in inside}) != len(inside)
             or any(e.get("family") not in {"rights", "reduction"} for e in inside)
-            or len(inside) > 1 and any(e["family"] == "reduction" for e in inside)):
+            or len(inside) > 1 and any(e["family"] == "reduction" for e in inside)
+            and not signal_action_evidence.reduction_with_cash_dividends(inside, symbol)):
         return []
     return inside
 
@@ -86,7 +97,7 @@ def _recorded_settleable_action(db, result, symbol, signal, target):
         return True
     terms_for = _recorded_terms_reader(db, result, symbol, signal, target)
     for row in result.get('after', []):
-        inside = _review_window_events(row.get("outcome") or {}, str(signal), str(target))
+        inside = _review_window_events(row.get("outcome") or {}, str(signal), str(target), symbol)
         if not inside:
             continue
         scope = {e["effective_date"] for e in inside}
@@ -96,13 +107,38 @@ def _recorded_settleable_action(db, result, symbol, signal, target):
     return False
 
 
-def _review_rules_replay_due(db, window, scope, result):
-    if (scope.get("review_rules_policy") == REVIEW_RULES_POLICY
-            or result.get("review_rules_policy") == REVIEW_RULES_POLICY):
+def _v3_action_replay(inside, symbol, lane, signal, target, terms_for):
+    if symbol.endswith(".TWO") and any(e.get("notice") == "除權息" for e in inside):
+        return supported_cash_issue_window(inside, signal, target, lambda e: terms_for(e, missing=e))
+    if not symbol.endswith(".TW") or len(inside) < 2:
+        return False
+    if any(e["family"] == "reduction" for e in inside):
+        return True  # _review_window_events already verified the companions.
+    if lane != "next_open" or sum(e.get("notice") == "權息" for e in inside) != 1:
+        return False
+    dist_event = next(e for e in inside if e.get("notice") == "權息")
+    dist_terms = terms_for(dist_event, missing={"kind": "stock_distribution"})
+    if not dist_terms or dist_terms.get("kind") != "stock_distribution":
+        return False
+    for event in inside:
+        if event.get("notice") == "權息":
+            continue
+        if event.get("notice") != "權":
+            return False
+        # Old reviews can lack the detail entirely. A captured, contradictory
+        # detail is evidence against replaying this window.
+        terms = terms_for(event, missing={"kind": event.get("kind", "cash_rights_issue")})
+        if not terms or terms.get("kind") != "cash_rights_issue":
+            return False
+    return any(event["effective_date"] > dist_event["effective_date"] for event in inside)
+
+
+def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2):
+    if REVIEW_RULES_POLICY in (scope.get("review_rules_policy"), result.get("review_rules_policy")):
         return False
     symbol = scope.get("symbol", "")
     if window.reason in {"adjustment_factor_unverified", "signal_price_anchor_mismatch"}:
-        return window.lane == "signal_close" and symbol.endswith(".TW")
+        return not reviewed_v2 and window.lane == "signal_close" and symbol.endswith(".TW")
     if window.reason != "official_corporate_action_in_window":
         return False
     signal, target = scope.get("signal_date"), scope.get("expected_target_date")
@@ -110,8 +146,12 @@ def _review_rules_replay_due(db, window, scope, result):
     terms_for = _recorded_terms_reader(db, result, symbol, start, end)
     for row in result.get("after", []):
         outcome = row.get("outcome") or {}
-        inside = _review_window_events(outcome, signal, target)
+        inside = _review_window_events(outcome, signal, target, symbol)
         if not inside:
+            continue
+        if _v3_action_replay(inside, symbol, window.lane, signal, target, terms_for):
+            return True
+        if reviewed_v2:
             continue
         if len(inside) > 1:
             if not symbol.endswith(".TW") or not any(e.get("notice") == "權息" for e in inside):
@@ -154,7 +194,7 @@ def _mixed_issue_replay_due(db, scope, result):
         return False
     signal, target = scope.get("signal_date"), scope.get("expected_target_date")
     for row in result.get("after", []):
-        inside = _review_window_events(row.get("outcome") or {}, signal, target)
+        inside = _review_window_events(row.get("outcome") or {}, signal, target, scope["symbol"])
         mixed_count = sum(e.get("family") == "rights" and e.get("notice") == "權息" for e in inside)
         if not mixed_count:
             continue
@@ -210,8 +250,12 @@ def reopen_reviewed_action(db, window, now):
     if not all(scope.get(k) for k in ('symbol', 'signal_date', 'expected_target_date')):
         return
     waits = result.get('source_dependencies') or {}
-    mixed_issue = window.reason == 'official_corporate_action_in_window' and _mixed_issue_replay_due(db, scope, result)
-    review_rules = _review_rules_replay_due(db, window, scope, result)
+    policies = (scope.get('review_rules_policy'), result.get('review_rules_policy'))
+    reviewed_v2 = PREVIOUS_REVIEW_RULES_POLICY in (*policies, scope.get('review_rules_policy_scheduled'))
+    review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2)
+    mixed_issue = (REVIEW_RULES_POLICY not in policies and not reviewed_v2
+                   and window.reason == 'official_corporate_action_in_window'
+                   and _mixed_issue_replay_due(db, scope, result))
     price_wait = (window.reason == 'official_corporate_action_in_window' and window.lane == 'signal_close'
                   and bool(waits) and not scope.get('rights_price_wait_replayed'))
     if not mixed_issue and not review_rules and not price_wait:

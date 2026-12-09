@@ -1,8 +1,8 @@
 """Official evidence for a signal-close window excluded by an exchange action."""
 
-from datetime import date
+from datetime import date, timedelta
 from math import isclose
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from ai_stock_sentinel.calibration import official_corporate_actions as actions
 from ai_stock_sentinel.calibration import twse_rights_recovery as twse
@@ -13,6 +13,7 @@ from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 KEY = "signal_close_action_evidence"
 VERSION = "signal-close-exchange-action-v1"
 MIXED_VERSION = "signal-close-mixed-distribution-v2"
+REDUCTION_WITH_DIVIDENDS_VERSION = "signal-close-reduction-with-dividends-v2"
 
 
 def _covers_sources(sources, reason, symbol, day, halt, dates):
@@ -179,6 +180,19 @@ def window_events(events, dates):
             or event.get("start_date", event["effective_date"]) <= dates[-1] < event["effective_date"]]
 
 
+def reduction_with_cash_dividends(events, symbol):
+    if not symbol or not symbol.endswith(".TW") or len(events) < 2:
+        return False
+    reductions = [e for e in events if e.get("family") == "reduction"]
+    if len(reductions) != 1:
+        return False
+    reduction, = reductions
+    resume = reduction["effective_date"]
+    halt = (reduction.get("action") or {}).get("halt_start") or reduction.get("start_date") or resume
+    return all(e.get("family") == "rights" and e.get("notice") == "息" and (number(e.get("cash_dividend")) or 0) > 0
+               and not halt <= e["effective_date"] <= resume for e in events if e is not reduction)
+
+
 def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
     terminals = []
     companions = []
@@ -210,9 +224,14 @@ def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
         return None
     terminal, = terminals
     event, reason, _, terms = terminal
-    if companions and not (symbol and symbol.endswith(".TW") and reason == actions.STOCK_DISTRIBUTION
-                           and event.get("notice") == "權息" and (number(terms.get("cash_per_share")) or 0) > 0):
-        return None
+    if companions:
+        if reason == actions.CASH_REDUCTION_HALT:
+            if (not reduction_with_cash_dividends(events, symbol)
+                    or any(t.get("kind") in {"cash_rights_issue", "stock_distribution"} for _, t in companions)):
+                return None
+        elif not (symbol and symbol.endswith(".TW") and event.get("notice") == "權息"
+                  and (number(terms.get("cash_per_share")) or 0) > 0):
+            return None
     return terminal, companions
 
 
@@ -284,23 +303,34 @@ def classify_action(candidate, sessions, official):
         "stock_closes": {r["date"]: r["close"] for r in stock},
         "sources": [distinct[k] for k in sorted(distinct)],
     }
-    if mixed:
+    reduction_dividends = reason == actions.CASH_REDUCTION_HALT and bool(companions)
+    if mixed or reduction_dividends:
         from ai_stock_sentinel.daily_radar.mixed_distribution_evidence import MARKET_PATHS, PRICE_PATHS
+        market_paths = MARKET_PATHS if mixed else {twse.REDUCTION, twse.EX_RIGHTS}
+        main_detail = twse.RIGHTS_DETAIL if mixed else actions.TWSE_REDUCTION_DETAIL
         proof["action_reports"] = {
             r.source["source_url"]: r.payload for r in official.report_sources
             if r.start_date <= dates[-1] and dates[0] <= r.end_date
-            and (urlsplit(r.source["source_url"]).path in MARKET_PATHS
-                 or r.detail and r.start_date == effective and urlsplit(r.source["source_url"]).path == twse.RIGHTS_DETAIL)
+            and (urlsplit(r.source["source_url"]).path in market_paths
+                 or r.detail and r.start_date == effective and urlsplit(r.source["source_url"]).path == main_detail)
         }
         companion_dividend_days = {ev["effective_date"] for ev, _ in companions if ev.get("notice") == "息"}
-        captured_days = set()
+        dividend_sources = {}
         for report in official.report_sources:
             if (report.detail and report.start_date in companion_dividend_days and report.payload is not None
                     and urlsplit(report.source["source_url"]).path == twse.RIGHTS_DETAIL):
                 proof["action_reports"][report.source["source_url"]] = report.payload
-                captured_days.add(report.start_date)
-        if captured_days != companion_dividend_days:
+                dividend_sources[report.start_date] = report.source
+        if dividend_sources.keys() != companion_dividend_days:
             return None
+    if reduction_dividends:
+        proof["version"] = REDUCTION_WITH_DIVIDENDS_VERSION
+        proof["companion_cash_dividends"] = [
+            {"effective_date": ev["effective_date"], "previous_close": ev.get("previous_close"),
+             "cash_per_share": ev["cash_dividend"], "source": dividend_sources[ev["effective_date"]]}
+            for ev, _ in sorted(companions, key=lambda pair: pair[0]["effective_date"])
+        ]
+    if mixed:
         for source in companion_issue_sources:
             url = source["source_url"]
             if url not in official.cash_issue_detail_payloads:
@@ -315,9 +345,80 @@ def classify_action(candidate, sessions, official):
     return None
 
 
+def _replay_reduction_with_dividends(proof, symbol, dates, active):
+    from ai_stock_sentinel.daily_radar.next_open_action_scope import _action_event
+    from ai_stock_sentinel.daily_radar.terminal_integrity import valid_companion_cash_dividends
+
+    code = symbol.split(".")[0]
+    first, last = date.fromisoformat(dates[0]), date.fromisoformat(dates[-1])
+    window = {first + timedelta(days=i) for i in range(1, (last - first).days + 1)}
+    fields = {twse.EX_RIGHTS: "資料日期", twse.REDUCTION: "恢復買賣日期"}
+    inventory = {path: {} for path in fields}
+    details = {}
+    reports = proof["action_reports"]
+    sources = {s["source_url"]: s for s in proof["sources"]}
+    if (not valid_companion_cash_dividends(proof, actions.CASH_REDUCTION_HALT, symbol, active[1:],
+                                           proof["action"]["effective_date"], ())
+            or len(sources) != len(proof["sources"])
+            or any(url not in reports for url in sources if urlsplit(url).path in fields)):
+        return False
+    for url, raw in reports.items():
+        uri = urlsplit(url)
+        path = uri.path
+        query = parse_qsl(uri.query, keep_blank_values=True)
+        params = dict(query)
+        source = sources[url]
+        if (uri._replace(query="").geturl() != twse.TWSE + path or len(params) != len(query)
+                or source["snapshot_sha256"] != fingerprint(raw)):
+            return False
+        if path in (twse.RIGHTS_DETAIL, actions.TWSE_REDUCTION_DETAIL):
+            key = (path, frozenset(params.items()))
+            if key in details:
+                return False
+            details[key] = raw, source
+            continue
+        if (path not in fields or set(params) - {"response"} != {"startDate", "endDate"}
+                or params.get("response", "json") != "json"):
+            return False
+        start, end = (date.fromisoformat(params[k]) for k in ("startDate", "endDate"))
+        observed = {d: None for d in window if start <= d <= end}
+        for day, row in twse._dated_rows(raw, params, fields[path], [], allow_empty_status=path == twse.REDUCTION):
+            if day in observed and str(row["股票代號"]).strip() == code:
+                if observed[day] is not None:
+                    return False
+                observed[day] = twse.market_event_facts(path, row)
+        # Overlapping snapshots must also agree on the absence of an event.
+        if any(inventory[path][d] != observed[d] for d in inventory[path].keys() & observed.keys()):
+            return False
+        inventory[path].update(observed)
+    if any(rows.keys() != window for rows in inventory.values()):
+        return False
+
+    def capture(path, params):
+        return details.pop((path, frozenset(params.items())))
+
+    def notices(path):
+        return [(day, row) for day, row in inventory[path].items() if row is not None]
+
+    action, _ = actions._twse_reduction_with_dividends(code, notices(twse.REDUCTION), notices(twse.EX_RIGHTS), capture)
+    if (details or not action or not action.companion_cash_dividends or _action_event(symbol, action) != proof["action"]
+            or [d.evidence() for d in action.companion_cash_dividends] != proof["companion_cash_dividends"]):
+        return False
+    for dividend in action.companion_cash_dividends:
+        day = str(dividend.effective_date)
+        previous = active[active.index(day) - 1]
+        if not isclose(proof["stock_closes"][previous], dividend.previous_close, rel_tol=0, abs_tol=PRICE_ABS_TOL):
+            return False
+    return True
+
+
 def matches(proof, reason, symbol, dates, *, published_close=None):
-    if (not isinstance(proof, dict) or proof.get("version") not in (VERSION, MIXED_VERSION)
+    if (not isinstance(proof, dict) or proof.get("version") not in (VERSION, MIXED_VERSION, REDUCTION_WITH_DIVIDENDS_VERSION)
             or reason != proof.get("reason")):
+        return False
+    reduction_dividends = proof["version"] == REDUCTION_WITH_DIVIDENDS_VERSION
+    if (reduction_dividends != ("companion_cash_dividends" in proof)
+            or reduction_dividends and (reason != actions.CASH_REDUCTION_HALT or not symbol.endswith(".TW"))):
         return False
     if proof.get("sha256") != fingerprint({k: v for k, v in proof.items() if k != "sha256"}):
         return False
@@ -360,7 +461,12 @@ def matches(proof, reason, symbol, dates, *, published_close=None):
             if not reports:
                 return False
             replay = proof | {"action_reports": reports}
-        if _reported_action(replay, symbol, day, reason, dates) != action:
+        if reduction_dividends:
+            if (not _replay_reduction_with_dividends(proof, symbol, dates, active)
+                    or published_close is not None and not isclose(
+                        closes[dates[0]], number(published_close), rel_tol=1e-7, abs_tol=PRICE_ABS_TOL)):
+                return False
+        elif _reported_action(replay, symbol, day, reason, dates) != action:
             return False
     except (KeyError, ValueError, TypeError, IndexError, AttributeError, ArithmeticError):
         return False

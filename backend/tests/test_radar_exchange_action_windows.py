@@ -108,10 +108,11 @@ def reduction_window(*, report_end="2026-06-08"):
 
 
 def test_signal_cash_reduction_needs_exact_halt_and_official_evidence():
-    from ai_stock_sentinel.daily_radar.signal_action_evidence import classify_action, matches
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import VERSION, classify_action, matches
 
     days, source = reduction_window()
     reason, proof = classify_action(CANDIDATE, days, source)
+    assert proof["version"] == VERSION and "companion_cash_dividends" not in proof
     assert matches(proof, reason, CANDIDATE["symbol"], days)
     from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 
@@ -160,6 +161,7 @@ def test_reduction_with_dividend_after_resumption_stays_in_review():
             "official_price_report": evidence.stock[resumed]["official_price_report"]}},
         benchmark=evidence.benchmark | {dividend_day: evidence.benchmark[resumed] | {"date": dividend_day}},
     )
+    # The listing alone cannot establish a pure dividend without its captured detail.
     assert classify_action(CANDIDATE, days, evidence) is None
     row, = _collect_locked_signal_prices(
         [CANDIDATE], None, calendar=SimpleNamespace(sessions=days, through=days[-1]),
@@ -168,6 +170,360 @@ def test_reduction_with_dividend_after_resumption_stays_in_review():
     )
     assert (row["status"], row["skip_reason"]) == ("skipped", "official_corporate_action_in_window")
     assert row["outcome"]["official_event_review"]["events"] == evidence.events
+
+
+def reduction_dividend_window(*, dividend_days=("2026-09-23",), notice="息", detail_changes=None):
+    import json
+    from pathlib import Path
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from test_signal_mixed_distribution import CASH, FREE, BONUS, ISSUE, receipt
+
+    dates = ["2026-09-22", "2026-09-23", "2026-10-01", "2026-11-10", "2026-11-11",
+             "2026-11-12", "2026-11-23", "2026-11-24"]
+    days = list(map(date.fromisoformat, dates))
+    closes = dict(zip(dates, (35, 33.5, 32, 31, None, None, 36.25, 34.75), strict=True))
+    stock, index, yahoo = [], [], []
+    for day, close in closes.items():
+        month = day[:7].replace("-", "") + "01"
+        params = {"response": "json", "date": month}
+        index.append(bar(day, 22000, "twse_index_history") | {"official_price_report":
+            receipt("/indicesReport/MI_5MINS_HIST", params, month)})
+        if close is not None:
+            stock.append(bar(day, close, "twse_stock_day") | {"official_price_report":
+                receipt("/exchangeReport/STOCK_DAY", params | {"stockNo": "1808"}, month)})
+            price = close / 0.8 if day < "2026-11-23" else close
+            cash = (1.875 if day < "2026-11-23" else 1.5) if day in dividend_days else 0
+            yahoo.append(bar(day, price, "yfinance") | {"volume": 1000, "stock_splits": 0, "dividends": cash})
+        elif day == "2026-11-12":
+            yahoo.append(bar(day, 0, "yfinance") | {"volume": 0, "stock_splits": 0.8, "dividends": 2})
+    benchmark = [r | {"price_source": "yfinance", "stock_splits": 0, "dividends": 0} for r in index]
+    reduction_detail = json.loads((Path(__file__).parent / "fixtures/next_open_corporate_actions.json").read_text())[
+        "twse-reduction-detail-example"]
+    reduction_detail["data"][0][:5] = ["1808", "潤隆", "115/11/11", "800 股", "2.00 元/股"]
+
+    def capture(path, params):
+        if path == actions.TWSE_REDUCTION_DETAIL:
+            assert params == {"response": "json", "STK_NO": "1808", "FILE_DATE": "20261102"}
+            raw = reduction_detail
+        elif path == twse.RIGHTS_DETAIL:
+            assert params["STK_NO"] == "1808" and str(date.fromisoformat(params["T1"])) in dividend_days
+            row = {"股票代號": "1808", CASH: "1.50 元／股", FREE: "0 股", BONUS: "0 股", ISSUE: "0 股",
+                   "每股認購金額": "0 元／股", "按股東持股比例每千股認購": "0 股"} | (detail_changes or {})
+            raw = {"stat": "OK", "fields": list(row), "data": [list(row.values())]}
+        else:
+            first, last = (str(date.fromisoformat(params[k])) for k in ("startDate", "endDate"))
+            raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
+                   "fields": ["恢復買賣日期", "股票代號", "停止買賣前收盤價格", "減資原因", "詳細資料"], "data": []}
+            if path == twse.REDUCTION and first <= "2026-11-23" <= last:
+                raw["data"].append(["115/11/23", "1808", "31.00", "退還股款", "1808,20261102"])
+            if path == twse.EX_RIGHTS:
+                raw["fields"] = ["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料"]
+                for day in dividend_days:
+                    if first <= day <= last:
+                        previous = max(d for d, close in closes.items() if d < day and close is not None)
+                        raw["data"].append(["115/" + day[5:].replace("-", "/"), "1808", str(closes[previous]),
+                                            notice, "1808," + day.replace("-", "")])
+        return raw, receipt(path, params, raw)
+
+    def history(symbol, *, start_date, end_date, max_rows=None):
+        rows = index if symbol == "TAIEX" else stock
+        return [r for r in rows if str(start_date) <= r["date"] <= str(end_date)][:max_rows]
+
+    def fetch(symbols, *, start_date, end_date):
+        return {symbol: [r for r in (benchmark if symbol == "TAIEX" else yahoo)
+                         if str(start_date) <= r["date"] <= str(end_date)] for symbol in symbols}
+
+    provider = SimpleNamespace(official_research_history=history, capture_twse_report=capture, fetch=fetch, diagnostics=[])
+    candidate = dict(CANDIDATE, symbol="1808.TW", record_date=dates[0], data_dates={"ohlcv": dates[0]},
+                     input_snapshot={"ohlcv": {"close": 35}})
+    evidence = OfficialPriceCollector(provider, return_basis="signal_close").collect("1808.TW", days[0], days[-1])
+    return SimpleNamespace(candidate=candidate, days=days, dates=dates, yahoo=yahoo, benchmark=benchmark,
+                           provider=provider, official=evidence, calendar=SimpleNamespace(sessions=days, through=days[-1]))
+
+
+def prove_reduction_dividends(case):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    return actions.prove_window("1808.TW", case.days[0], len(case.days) - 1, case.days[-1],
+                                yahoo_rows=case.yahoo, benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+
+
+@pytest.mark.parametrize(("before_cash", "dividend_days"), [
+    (1.875, ("2026-09-23",)), (1.5, ("2026-09-23", "2026-11-24")),
+])
+def test_reduction_dividends_settle_on_both_lanes_and_replay_offline(before_cash, dividend_days):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open, _recovery_matches_official_events
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+    from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
+
+    case = reduction_dividend_window(dividend_days=dividend_days)
+    case.yahoo[1]["dividends"] = before_cash
+    reason, proof = prove_reduction_dividends(case)
+    assert reason == actions.CASH_REDUCTION_HALT
+    assert proof["halt_dates"] == ["2026-11-11", "2026-11-12"]
+    assert proof["event"] == {"effective_date": "2026-11-23", "halt_start": "2026-11-11", "type": "cash_reduction",
+                              "symbol": "1808.TW", "share_ratio": 0.8, "cash_per_share": 2, "previous_close": 31}
+    reason, signal_proof = signal.classify_action(case.candidate, case.days, case.official)
+    assert reason == actions.CASH_REDUCTION_HALT and signal_proof["version"] != signal.VERSION
+    assert "companion_cash_dividend_reports" not in signal_proof
+    assert signal.matches(signal_proof, reason, "1808.TW", case.dates, published_close=35)
+    expected = [("2026-09-23", 35, 1.5)]
+    if "2026-11-24" in dividend_days:
+        expected.append(("2026-11-24", 36.25, 1.5))
+    for evidence in (proof, signal_proof):
+        dividends = evidence["companion_cash_dividends"]
+        assert [(d["effective_date"], d["previous_close"], d["cash_per_share"]) for d in dividends] == expected
+        assert all(d["source"] in evidence["sources"] for d in dividends)
+    signal_row, = _collect_locked_signal_prices(
+        [case.candidate], None, calendar=case.calendar,
+        request=SimpleNamespace(windows=[len(case.days) - 1], benchmark_symbol="TAIEX"),
+        collect_official=lambda *args: case.official, fetch_prices=lambda *args, **kwargs: {})
+    next_row = _evaluate_locked_next_open(
+        case.candidate, case.days, yahoo=case.yahoo, benchmark=case.benchmark, official=case.official,
+        provider=case.provider, as_of_date=case.days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    for lane, row in (("signal_close", signal_row), ("next_open", next_row)):
+        assert (row["status"], row["skip_reason"]) == ("skipped", actions.CASH_REDUCTION_HALT)
+        assert terminal_evidence_matches(case.candidate, row, basis=lane, sessions=case.days[1:], as_of_date=case.days[-1])
+    assert _recovery_matches_official_events(next_row, case.official.events, case.days)
+    for key, value in (("cash_dividend", 1.51), ("previous_close", 34.99), ("notice", "權")):
+        changed = [dict(e, **{key: value}) if e["effective_date"] == "2026-09-23" else e for e in case.official.events]
+        assert not _recovery_matches_official_events(next_row, changed, case.days)
+
+
+def test_reduction_dividend_summary_round_trip_and_tampering(db):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar.forward_validation import (
+        persisted_forward_validation_outcomes, upsert_forward_validation_results,
+    )
+    from ai_stock_sentinel.daily_radar.readiness import classify_window
+    from ai_stock_sentinel.daily_radar.research_validation import (
+        RESEARCH_TERMINAL_REASONS, _evaluate_locked_next_open,
+    )
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_daily_radar_validation_read import add_candidate, add_run
+    from test_signal_mixed_distribution import FREE
+
+    case = reduction_dividend_window()
+    candidate = case.candidate
+    stored = add_candidate(db, add_run(db, case.days[0]), candidate["symbol"])
+    candidate["candidate_id"] = stored.id
+    row = _evaluate_locked_next_open(
+        candidate, case.days, yahoo=case.yahoo, benchmark=case.benchmark, official=case.official,
+        provider=case.provider, as_of_date=case.days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    write = upsert_forward_validation_results(db, [row], terminal_skip_reasons=RESEARCH_TERMINAL_REASONS)
+    assert write["terminal_skipped_count"] == 1
+    db.commit()
+    summary, = persisted_forward_validation_outcomes(
+        db, [candidate], windows=[row["window_days"]], as_of_date=case.days[-1],
+        validation_version=row["validation_version"])
+    assert "reviewed_official_window" not in summary["outcome"]
+    assert "reviewed_official_window_sha256" in summary["outcome"]
+
+    def classify(result):
+        return classify_window(candidate, result, basis="next_open", window=row["window_days"],
+                               as_of_date=case.days[-1], calendar=case.calendar)[:2]
+
+    for result in (summary, row):
+        assert classify(result) == ("terminal", actions.CASH_REDUCTION_HALT)
+        for defect in ("amount", "report", "extra_report", "missing_report", "non_cash"):
+            altered = deepcopy(result)
+            proof = altered["outcome"][actions.PROVENANCE_KEY]
+            dividend, = proof["companion_cash_dividends"]
+            reports = proof["companion_cash_dividend_reports"]
+            source = dividend["source"]
+            url = source["source_url"]
+            if defect == "amount":
+                dividend["cash_per_share"] += 1
+            elif defect == "report":
+                reports[url]["title"] = "changed"
+            elif defect == "extra_report":
+                reports["extra"] = reports[url]
+            elif defect == "missing_report":
+                del proof["companion_cash_dividend_reports"]
+            else:
+                raw = reports[url]
+                raw["data"][0][raw["fields"].index(FREE)] = "1 股"
+                receipt = next(s for s in proof["sources"] if s["source_url"] == url)
+                receipt["snapshot_sha256"] = source["snapshot_sha256"] = fingerprint(raw)
+            assert classify(altered) == ("retryable", "terminal_evidence_unverified"), defect
+
+
+@pytest.mark.parametrize("defect", ["cash_per_share", "previous_close", "detail_cash", "missing_window",
+                                    "missing_lock", "missing_window_hash", "null_lock"])
+def test_locked_next_open_reduction_dividends_reject_tampering(defect):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
+    from ai_stock_sentinel.daily_radar.price_acceptance import PRICE_EVIDENCE, lock_reviewed_next_open
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+    from test_signal_mixed_distribution import CASH
+
+    case = reduction_dividend_window()
+    row = _evaluate_locked_next_open(
+        case.candidate, case.days, yahoo=case.yahoo, benchmark=case.benchmark, official=case.official,
+        provider=case.provider, as_of_date=case.days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+
+    def matches(row):
+        return terminal_evidence_matches(case.candidate, row, basis="next_open", sessions=case.days[1:],
+                                         as_of_date=case.days[-1])
+
+    assert matches(row)
+    payload = row["outcome"]
+    dividend, = payload[actions.PROVENANCE_KEY]["companion_cash_dividends"]
+    if defect == "missing_window":
+        del payload["reviewed_official_window"]
+    elif defect == "missing_lock":
+        del payload[PRICE_EVIDENCE]
+    elif defect == "missing_window_hash":
+        del payload["reviewed_official_window_sha256"]
+    elif defect == "null_lock":
+        payload[PRICE_EVIDENCE] = None
+    elif defect == "detail_cash":
+        calls = payload["reviewed_official_window"]["event_replay"]["calls"]
+        detail = next(call["value"][0] for call in calls if call["request"]["args"][0] == twse.RIGHTS_DETAIL)
+        detail["data"][0][detail["fields"].index(CASH)] = "2.25 元／股"
+    else:
+        dividend[defect] = 2.25 if defect == "cash_per_share" else 34.99
+    assert not matches(row)
+    if defect in {"cash_per_share", "previous_close"}:
+        # Even a fresh lock over the altered claim must agree with the original exchange data.
+        assert not matches(lock_reviewed_next_open(row, case.official))
+    if defect in {"cash_per_share", "previous_close", "detail_cash"}:
+        # The intermediate proof must reject the same tampering before either lock field exists.
+        del payload[PRICE_EVIDENCE]
+        del payload["reviewed_official_window_sha256"]
+        assert not matches(row)
+
+
+@pytest.mark.parametrize(("day", "cash"), [("2026-09-23", 1.874999), ("2026-09-23", 0),
+                                           ("2026-11-24", 1.875), ("2026-11-12", 2.1), ("2026-11-10", 1.5)])
+def test_reduction_dividends_reject_unexplained_yahoo_cash(day, cash):
+    case = reduction_dividend_window(dividend_days=("2026-09-23", "2026-11-24"))
+    next(row for row in case.yahoo if row["date"] == day)["dividends"] = cash
+    with pytest.raises(ValueError, match="official_corporate_action_provider_event_mismatch"):
+        prove_reduction_dividends(case)
+
+
+def test_reduction_dividends_reject_duplicate_vendor_marker_and_wrong_reference_close():
+    case = reduction_dividend_window()
+    case.yahoo.append(dict(case.yahoo[1]))
+    with pytest.raises(ValueError, match="official_corporate_action_provider_event_mismatch"):
+        prove_reduction_dividends(case)
+    case.yahoo.pop()
+    signal_bar, = case.provider.official_research_history("1808.TW", start_date=case.days[0], end_date=case.days[0])
+    signal_bar.update(dict.fromkeys(("open", "high", "low", "close"), 35.01))
+    with pytest.raises(ValueError, match="official_corporate_action_reference_close_mismatch"):
+        prove_reduction_dividends(case)
+
+
+@pytest.mark.parametrize("day", ["2026-11-11", "2026-11-12", "2026-11-23"])
+def test_reduction_dividends_require_a_distinct_trading_session(day):
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import classify_action
+    case = reduction_dividend_window(dividend_days=(day,))
+    assert classify_action(case.candidate, case.days, case.official) is None
+    if day == "2026-11-23":
+        assert prove_reduction_dividends(case) is None
+    else:
+        with pytest.raises(ValueError, match="official_corporate_action_event_outside_sessions"):
+            prove_reduction_dividends(case)
+
+
+@pytest.mark.parametrize("defect", ["empty", "duplicate", "halt", "resumption", "other_stock", "extra_parameter",
+                                    "duplicate_parameter", "port", "missing_receipt", "zero", "unrelated_reason"])
+def test_next_open_reduction_dividends_require_bound_detail_receipts(defect):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar.research_validation import _recovery_matches_official_events
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+    case = reduction_dividend_window()
+    reason, proof = prove_reduction_dividends(case)
+    dividends = proof["companion_cash_dividends"]
+    dividend, = dividends
+    source = dividend["source"]
+    if defect == "empty":
+        dividends.clear()
+    elif defect == "duplicate":
+        dividends.append(dict(dividend))
+    elif defect in {"halt", "resumption"}:
+        dividend["effective_date"] = "2026-11-12" if defect == "halt" else "2026-11-23"
+        source["source_url"] = source["source_url"].replace("20260923", dividend["effective_date"].replace("-", ""))
+    elif defect == "missing_receipt":
+        proof["sources"].remove(source)
+    elif defect == "zero":
+        dividend["cash_per_share"] = 0
+    elif defect == "unrelated_reason":
+        reason = actions.STOCK_DISTRIBUTION
+    else:
+        old, new = {"other_stock": ("1808", "1809"), "extra_parameter": ("?response=", "?extra=1&response="),
+                    "duplicate_parameter": ("?response=", "?response=json&response="),
+                    "port": (".com.tw/", ".com.tw:8443/")}[defect]
+        source["source_url"] = source["source_url"].replace(old, new)
+    row = {"symbol": "1808.TW", "evaluation_as_of_date": case.dates[-1], "skip_reason": reason,
+           "outcome": {"return_basis": "next_open", "price_basis": "unadjusted_price",
+                       "expected_target_date": case.dates[-1], actions.PROVENANCE_KEY: proof}}
+    assert not terminal_evidence_matches(case.candidate, row, basis="next_open", sessions=case.days[1:], as_of_date=case.days[-1])
+    assert not _recovery_matches_official_events(row, case.official.events, case.days)
+
+
+@pytest.mark.parametrize(("notice", "changes"), [
+    ("權", {}), ("息", {"A. 按普通股股東持股比例每千股無償配股": "1 股"}),
+    ("息", {"C. (有償) 現金增資": "1 股"}), ("息", {"B. 員工紅利轉增資": "1 股"}),
+    ("息", {"每股認購金額": "1 元／股"}), ("息", {"按股東持股比例每千股認購": "1 股"}),
+    ("息", {"(每股配發現金股利)除息": "0 元／股"}),
+])
+def test_reduction_dividends_require_pure_dividend_terms(notice, changes):
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import classify_action
+    case = reduction_dividend_window(notice=notice, detail_changes=changes)
+    assert prove_reduction_dividends(case) is None
+    assert classify_action(case.candidate, case.days, case.official) is None
+
+
+@pytest.mark.parametrize("defect", ["hash", "cash", "close", "shares", "missing_detail", "missing_listing",
+                                    "unexplained_dividend", "unexplained_reduction", "summary", "date"])
+def test_reduction_dividends_replay_rejects_incomplete_or_conflicting_reports(defect):
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    case = reduction_dividend_window()
+    reason, proof = signal.classify_action(case.candidate, case.days, case.official)
+    reports = proof["action_reports"]
+    path = ("TWTAUU?response=json&startDate=202610" if defect == "unexplained_reduction" else
+            "TWT49U?response=json&startDate=202609" if defect in {"close", "unexplained_dividend", "missing_listing"}
+            else "TWT49UDetail?")
+    url, report = next((u, r) for u, r in reports.items() if path in u)
+    if defect in {"missing_detail", "missing_listing"}:
+        del reports[url]
+    elif defect == "unexplained_dividend":
+        report["data"].append(["115/09/24", "1808", "33.5", "息", "1808,20260924"])
+    elif defect == "unexplained_reduction":
+        report["data"].append(["115/10/01", "1808", "33.5", "退還股款", "1808,20260925"])
+    elif defect in {"summary", "date"}:
+        proof["companion_cash_dividends"][0].update(
+            {"cash_per_share": 2} if defect == "summary" else {"effective_date": "2026-11-11"})
+    else:
+        field, value = {"hash": ("(每股配發現金股利)除息", "1.500 元／股"), "cash": ("(每股配發現金股利)除息", "1.6 元／股"),
+                        "close": ("除權息前收盤價", "34"), "shares": ("C. (有償) 現金增資", "1 股")}[defect]
+        report["data"][0][report["fields"].index(field)] = value
+    if defect != "hash":
+        next(s for s in proof["sources"] if s["source_url"] == url)["snapshot_sha256"] = fingerprint(report)
+    proof["sha256"] = fingerprint({k: v for k, v in proof.items() if k != "sha256"})
+    assert not signal.matches(proof, reason, "1808.TW", case.dates)
+
+
+def test_reduction_dividends_retry_official_and_vendor_suffix_gaps():
+    from dataclasses import replace
+    from ai_stock_sentinel.daily_radar.research_validation import _action_waits_for_vendor_prices
+    from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
+    case = reduction_dividend_window()
+    official = replace(case.official, stock={}, retryable_price_dates=frozenset(case.dates))
+    row, = _collect_locked_signal_prices(
+        [case.candidate], None, calendar=case.calendar,
+        request=SimpleNamespace(windows=[len(case.days) - 1], benchmark_symbol="TAIEX"),
+        collect_official=lambda *args: official, fetch_prices=lambda *args, **kwargs: {})
+    assert row["skip_reason"] == "validation_price_source_unavailable"
+    for stock, benchmark, waits in ((case.yahoo[:-1], case.benchmark, True), (case.yahoo, case.benchmark[:-1], True),
+                                    (case.yahoo[:-1], case.benchmark[:1] + case.benchmark[2:], False)):
+        assert _action_waits_for_vendor_prices(case.official, case.days, stock, benchmark,
+                                              symbol="1808.TW", source_unavailable=False) is waits
 
 
 def test_listed_pure_distribution_with_next_month_dividend_stays_in_review():
@@ -334,14 +690,21 @@ def test_listed_cash_issue_reuses_legacy_signal_price_lock(db):
         detail.update(previous)
 
 
-def test_otc_subscription_uses_raw_next_open_and_verifies_index_and_cash():
+@pytest.mark.parametrize("notice", ["除權", "權"])
+def test_otc_subscription_uses_raw_next_open_and_verifies_index_and_cash(notice):
     from ai_stock_sentinel.daily_radar.rights_prices import accept_rights_prices
+    from ai_stock_sentinel.daily_radar.rights_terms import read_terms, supported_cash_issue_window
 
     candidate, stock, evidence = rights_window("8042.TWO")
-    evidence.events[0]["notice"] = "除權"
+    evidence.events[0]["notice"] = notice
     evidence.rights_terms[str(TARGET)]["source"]["source_url"] = (
         "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate=2026/06/03&endDate=2026/06/04"
     )
+    raw = {"權/息": notice, "現金股利": "0", "每仟股無償配股": "0", "現金增資股數": "1000",
+           "現金增資認購價": "50", "按持股比例仟股認購": "100"}
+    terms = read_terms(candidate["symbol"], TARGET, raw, evidence.rights_terms[str(TARGET)]["source"], None)
+    assert terms["kind"] == "cash_rights_issue"
+    assert supported_cash_issue_window(evidence.events, str(SIGNAL), str(TARGET), lambda event: terms)
     vendor = [
         r
         | {
@@ -378,6 +741,164 @@ def test_otc_subscription_uses_raw_next_open_and_verifies_index_and_cash():
     assert accept(vendor, bench[:-1]) is None
     assert accept([vendor[0], vendor[1] | {"stock_splits": 2}], bench) is None
     assert accept(vendor, [bench[0], bench[1] | {"low": 9900}]) is None
+
+
+@pytest.fixture
+def tpex_mixed_issue_row():
+    return {
+        "權/息": "除權息", "現金股利": "18.00773559", "每仟股無償配股": "0",
+        "現金增資股數": "20000000", "現金增資認購價": "290.00", "按持股比例仟股認購": "46.22447459",
+    }
+
+
+def test_tpex_mixed_issue_uses_exchange_terms_without_mops(tpex_mixed_issue_row):
+    from ai_stock_sentinel.daily_radar.rights_terms import read_terms
+
+    def unexpected_disclosure(*args):
+        pytest.fail("TPEX cash and subscription terms come from exDailyQ")
+
+    def read(row):
+        return read_terms("3260.TWO", date(2026, 9, 21), row, {}, None, disclosures=unexpected_disclosure)
+
+    terms = read(tpex_mixed_issue_row)
+    assert terms["kind"] == "cash_rights_issue"
+    assert terms["cash_per_share"] == 18.00773559
+    assert terms["issued_shares"] == 20000000
+    assert "cash_disclosure" not in terms
+    assert read(tpex_mixed_issue_row | {"每仟股無償配股": "10"}) is None
+
+
+@pytest.fixture
+def tpex_mixed_issue_window(tpex_mixed_issue_row):
+    from ai_stock_sentinel.daily_radar.rights_terms import read_terms
+
+    signal, target = date(2026, 9, 18), date(2026, 9, 21)
+    days = [signal, target]
+    symbol = "3260.TWO"
+    candidate = dict(CANDIDATE, symbol=symbol, record_date=str(signal), data_dates={"ohlcv": str(signal)},
+                     input_snapshot={"ohlcv": {"close": 396.50}})
+    receipt = {
+        "source_url": "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate=2026/09/18&endDate=2026/09/21",
+        "captured_at": "2026-09-21T10:00:00Z", "snapshot_sha256": "a" * 64,
+    }
+    terms = read_terms(symbol, target, tpex_mixed_issue_row, receipt, None)
+    stock = [bar(signal, 396.50, "tpex_test"), bar(target, 375., "tpex_test")]
+    event = {"family": "rights", "notice": "除權息", "effective_date": str(target), "previous_close": 396.50}
+    evidence = OfficialPriceEvidence(
+        {r["date"]: r for r in stock}, {str(day): bar(day, 10000) for day in days}, [event],
+        event_coverage=frozenset(map(str, days)), rights_terms={str(target): terms},
+    )
+    return candidate, days, stock, evidence
+
+
+@pytest.mark.parametrize("basis", ["next_open", "signal_close"])
+@pytest.mark.parametrize("issued", ["20000000", "0"])
+def test_tpex_mixed_issue_collected_from_exdailyq(tpex_mixed_issue_row, basis, issued):
+    from urllib.parse import urlencode
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.calibration.research_prices import TPEX
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector, PRICE_EVIDENCE
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    signal, target = date(2026, 9, 18), date(2026, 9, 21)
+    days = [signal, target]
+    symbol = "3260.TWO"
+    candidate = dict(CANDIDATE, symbol=symbol, record_date=str(signal), data_dates={"ohlcv": str(signal)},
+                     input_snapshot={"ohlcv": {"close": 396.50}})
+    stock = [bar(signal, 396.50, "tpex_test"), bar(target, 375, "tpex_test")]
+    index = [bar(day, 10000) for day in days]
+
+    def capture(path, params):
+        if path == actions.TPEX_DISTRIBUTIONS:
+            row = {"除權息日期": "115/09/21", "代號": "3260", "除權息前收盤價": "396.50",
+                   **tpex_mixed_issue_row, "現金增資股數": issued}
+            table = {"fields": list(row), "data": [list(row.values())], "totalCount": 1}
+        else:
+            assert path == actions.TPEX_REDUCTIONS
+            table = {"fields": ["恢復買賣日期", "股票代號", "最後交易日之收盤價格", "減資原因", "詳細資料"],
+                     "data": [], "totalCount": 0}
+        raw = {"stat": "OK", "date": "20260918~20260921", "tables": [table]}
+        return raw, {"source_url": f"{TPEX}{path}?{urlencode(params)}", "snapshot_sha256": fingerprint(raw),
+                     "captured_at": "2026-09-21T10:00:00Z"}
+
+    provider = SimpleNamespace(
+        official_research_history=lambda ticker, **_: index if ticker == "TAIEX" else stock,
+        capture_tpex_report=capture,
+        capture_rights_disclosures=lambda *args: pytest.fail("exDailyQ already contains the TPEX terms"),
+    )
+    official = OfficialPriceCollector(provider, return_basis=basis).collect(symbol, signal, target)
+    assert [event["notice"] for event in official.events] == ["除權息"]
+    if issued == "0":
+        assert official.rights_terms == {}
+    else:
+        assert official.rights_terms[str(target)]["kind"] == "cash_rights_issue"
+
+    if basis == "next_open":
+        yahoo = [row | {"price_source": "yfinance", "price_basis": "unadjusted_price", "stock_splits": 0,
+                        "corporate_actions_checked": True, "dividends": 18.007736 if row["date"] == str(target) else 0}
+                 for row in stock]
+        benchmark = [row | {"stock_splits": 0, "dividends": 0} for row in index]
+        result = _evaluate_locked_next_open(candidate, days, yahoo=yahoo, benchmark=benchmark, official=official,
+            provider=provider, as_of_date=target, benchmark_symbol="TAIEX", calendar=SimpleNamespace(sessions=days))
+        if issued == "0":
+            assert result["skip_reason"] == "official_corporate_action_in_window"
+        else:
+            assert result["status"] == "validated"
+            proof, = result["outcome"][PRICE_EVIDENCE]["rights_terms"]
+            assert (proof["symbol"], proof["date"], proof["kind"]) == (symbol, str(target), "cash_rights_issue")
+            assert (proof["issued_shares"], proof["cash_per_share"]) == (20000000, 18.00773559)
+            assert proof["source"]["source_url"] == TPEX + actions.TPEX_DISTRIBUTIONS
+    else:
+        adjusted = [bar(signal, 396.50 - 18.00773559, "yfinance"), bar(target, 375, "yfinance")]
+        result = accept_signal_close_prices(candidate, days, [r | {"open_observed": True} for r in adjusted], official)
+        assert result.reason == ("official_corporate_action_in_window" if issued == "0" else None)
+
+
+def test_tpex_mixed_issue_next_open_locks_raw_price_and_official_cash(tpex_mixed_issue_window):
+    from ai_stock_sentinel.daily_radar.rights_prices import accept_rights_prices
+    from ai_stock_sentinel.daily_radar.rights_terms import supported_cash_issue_window
+
+    candidate, days, stock, evidence = tpex_mixed_issue_window
+    vendor = [r | {"price_basis": "unadjusted_price", "corporate_actions_checked": True, "stock_splits": 0,
+                   "dividends": 0, "price_source": "yfinance"} for r in stock]
+    benchmark = [r | {"stock_splits": 0, "dividends": 0} for r in evidence.benchmark.values()]
+
+    def accept(cash):
+        return accept_rights_prices(candidate, days, [vendor[0], vendor[1] | {"dividends": cash}], evidence,
+                                    basis="next_open", vendor_benchmark=benchmark)
+
+    def supported():
+        return supported_cash_issue_window(evidence.events, *map(str, days),
+                                           lambda e: evidence.rights_terms.get(e["effective_date"]))
+
+    assert supported()
+    result = accept(18.007736)
+    assert result and result.stock[1]["open"] == stock[1]["open"]
+    assert result.stock[1]["dividends"] == 18.00773559
+    term, = result.proof["rights_terms"]
+    assert term["cash_per_share"] == 18.00773559
+    assert term["subscription_price"] == 290 and term["subscription_shares_per_thousand"] == 46.22447459
+    for incorrect in (18.007735, 18.01, 18.0077358):
+        assert accept(incorrect) is None
+    evidence.events[0]["notice"] = "權息"
+    assert not supported()
+    assert accept(18.007736) is None
+
+
+def test_tpex_mixed_issue_signal_close_checks_dividend_only_prices(tpex_mixed_issue_window):
+    from ai_stock_sentinel.daily_radar.rights_prices import accept_rights_prices
+
+    candidate, days, stock, evidence = tpex_mixed_issue_window
+    vendor = [bar(days[0], 396.50 - 18.00773559, "yfinance"), bar(days[1], stock[1]["close"], "yfinance")]
+    vendor = [r | {"open_observed": True} for r in vendor]
+    result = accept_rights_prices(candidate, days, vendor, evidence, basis="signal_close")
+    rate = 46.22447459 / 1000
+    factor = (396.50 - 18.00773559 + 290 * rate) / ((1 + rate) * 396.50)
+    assert result and result.stock[1]["close"] == pytest.approx(stock[1]["close"] / factor)
+    assert result.proof["rights_terms"][0]["cash_per_share"] == 18.00773559
+    vendor[0]["low"] -= .01
+    assert accept_rights_prices(candidate, days, vendor, evidence, basis="signal_close") is None
 
 
 def test_two_issues_verify_each_reference_and_the_rights_applicable_to_each_date():
@@ -896,6 +1417,26 @@ def test_later_issue_can_scale_either_verified_dividend_representation():
         assert result[0][1]['dividends'] == .47140374
 
 
+def test_tpex_dividend_rounds_half_up_after_a_later_issue():
+    from ai_stock_sentinel.daily_radar.rights_prices import _research_prices
+
+    later = date(2026, 6, 5)
+    stock = [bar(day, 100.) for day in [SIGNAL, TARGET, later]]
+    benchmark = [bar(day, 1000.) | {"dividends": 0, "stock_splits": 0} for day in [SIGNAL, TARGET, later]]
+    vendor = [r | {"price_basis": "unadjusted_price", "stock_splits": 0, "corporate_actions_checked": True,
+                   "dividends": 0} for r in stock]
+    cash = 18.00771
+    terms = [{"symbol": "3260.TWO", "date": str(TARGET), "kind": "cash_rights_issue", "cash_per_share": cash}]
+
+    def accept(reported):
+        vendor[1]["dividends"] = reported
+        return _research_prices(vendor, benchmark, stock, benchmark, {str(later): .95}, {str(TARGET): cash}, terms)
+
+    # 18.00771 × .95 = 17.1073245, exactly halfway between two six-place amounts.
+    assert accept(17.107325)[0][1]["dividends"] == cash
+    assert accept(17.107324) is None
+
+
 def test_signal_close_pure_distribution_and_reduction_retry_on_temporary_report_gap():
     from dataclasses import replace
     from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
@@ -1038,23 +1579,27 @@ def test_next_open_single_twse_cash_issue_on_entry_date_is_validated():
     assert accepted.stock[1]["close"] == 96.0
 
 
-def companion_window(issue_count=1, *, range_distribution_notice="權息"):
+def companion_window(issue_count=1, *, range_distribution_notice="權息",
+                     issue_sessions=(date(2026, 9, 10), date(2026, 9, 11)), issue_prices_from=None,
+                     dividend=3.0, official_cash="3 元／股"):
     from urllib.parse import urlencode
     from ai_stock_sentinel.calibration import twse_rights_recovery as twse
     from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
     from test_signal_mixed_distribution import CASH, FREE, BONUS, ISSUE
 
-    d0, d1, d2, d3, d4 = date(2026, 9, 4), date(2026, 9, 8), date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 11)
-    days = [d0, d1, d2, d3, d4]
-    stock_raw = [bar(d0, 92.5), bar(d1, 91.3), bar(d2, 80.3), bar(d3, 60.1), bar(d4, 59.0)]
+    d0, d1, d2 = date(2026, 9, 4), date(2026, 9, 8), date(2026, 9, 9)
+    d4 = issue_sessions[-1]
+    days = [d0, d1, d2, *issue_sessions]
+    stock_raw = [bar(d0, 92.5), bar(d1, 91.3), bar(d2, 80.3),
+                 *(bar(d, 60.1) for d in issue_sessions[:-1]), bar(d4, 59.0)]
     index_raw = [bar(d, 22000.0) | {"price_source": "twse_index_history", "official_price_report": {
-        "source_url": f"{twse.TWSE}/indicesReport/MI_5MINS_HIST?response=json&date=20260901",
+        "source_url": f"{twse.TWSE}/indicesReport/MI_5MINS_HIST?response=json&date={d:%Y%m}01",
         "captured_at": "2026-12-03T00:00:00+00:00", "snapshot_sha256": "1" * 64,
     }} for d in days]
-    for r in stock_raw:
+    for d, r in zip(days, stock_raw):
         r["price_source"] = "twse_stock_day"
         r["official_price_report"] = {
-            "source_url": f"{twse.TWSE}/exchangeReport/STOCK_DAY?response=json&date=20260901&stockNo=3706",
+            "source_url": f"{twse.TWSE}/exchangeReport/STOCK_DAY?response=json&date={d:%Y%m}01&stockNo=3706",
             "captured_at": "2026-12-03T00:00:00+00:00", "snapshot_sha256": "2" * 64,
         }
     dist_factor = 1 / 1.1
@@ -1066,15 +1611,14 @@ def companion_window(issue_count=1, *, range_distribution_notice="權息"):
                 | {"price_source": "yfinance", "price_basis": "unadjusted_price", "volume": 1000,
                    "stock_splits": split, "dividends": div, "corporate_actions_checked": True})
 
-    yahoo = [
-        scaled(stock_raw[0], dist_factor * issue_factor),
-        scaled(stock_raw[1], dist_factor * issue_factor),
-        scaled(stock_raw[2], issue_factor, split=1.1, div=3.0),
-        scaled(stock_raw[3], issue_factor),
-        scaled(stock_raw[4], 1.0),
-    ]
+    yahoo = []
+    for day, raw in zip(days, stock_raw):
+        price_factor = dist_factor if day < d2 else 1.0
+        if (issue_prices_from or d0) <= day < d4:
+            price_factor *= issue_factor
+        yahoo.append(scaled(raw, price_factor, split=1.1 if day == d2 else 0, div=dividend if day == d2 else 0))
     benchmark = [r | {"price_source": "yfinance", "dividends": 0, "stock_splits": 0, "volume": 1000} for r in index_raw]
-    conflict_dates = {str(d1), str(d2), str(d3)} if issue_count else {str(d1)}
+    conflict_dates = {r["date"] for r, raw in zip(yahoo[1:], stock_raw[1:]) if r["close"] != raw["close"]}
     marked = [r | ({"ohlc_conflict_fields": ["close"]} if r["date"] in conflict_dates else {}) for r in yahoo]
 
     def capture_twse(path, params):
@@ -1082,12 +1626,12 @@ def companion_window(issue_count=1, *, range_distribution_notice="權息"):
             raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
                    "fields": ["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料"],
                    "data": [["115年09月09日", "3706", "91.30", range_distribution_notice, "3706,20260909"],
-                            *([["115年09月11日", "3706", "60.10", "權", "3706,20260911"]] * issue_count)]}
+                            *([[f"115年{d4:%m月%d日}", "3706", "60.10", "權", f"3706,{d4:%Y%m%d}"]] * issue_count)]}
         elif path == twse.RIGHTS_DETAIL and params["T1"] == "20260909":
-            row = {"股票代號": "3706", CASH: "3 元／股", FREE: "100 股", BONUS: "0 股", ISSUE: "0 股",
+            row = {"股票代號": "3706", CASH: official_cash, FREE: "100 股", BONUS: "0 股", ISSUE: "0 股",
                    "每股認購金額": "0 元／股", "按股東持股比例每千股認購": "0 股"}
             raw = {"stat": "ok", "fields": list(row), "data": [list(row.values())]}
-        elif path == twse.RIGHTS_DETAIL and params["T1"] == "20260911":
+        elif path == twse.RIGHTS_DETAIL and params["T1"] == d4.strftime("%Y%m%d"):
             row = {"股票代號": "3706", CASH: "0 元／股", FREE: "0 股", BONUS: "0 股", ISSUE: "120,000,000 股",
                    "每股認購金額": "52 元／股", "按股東持股比例每千股認購": "65.75641004 股"}
             raw = {"stat": "ok", "fields": list(row), "data": [list(row.values())]}
@@ -1113,7 +1657,7 @@ def companion_window(issue_count=1, *, range_distribution_notice="權息"):
             str(d4): {"symbol": "3706.TW", "date": str(d4), "kind": "cash_rights_issue",
                       "subscription_price": 52.0, "subscription_shares_per_thousand": 65.75641004,
                       "source": capture_twse(twse.RIGHTS_DETAIL, {"response": "json", "STK_NO": "3706",
-                                                                  "T1": "20260911"})[1]},
+                                                                  "T1": d4.strftime("%Y%m%d")})[1]},
         },
     )
     eval_provider = SimpleNamespace(
@@ -1158,6 +1702,111 @@ def test_next_open_stock_distribution_with_companion_cash_rights_issue_settles()
     )
     assert (settled["status"], settled["skip_reason"]) == ("skipped", actions.STOCK_DISTRIBUTION)
     assert settled["outcome"][actions.PROVENANCE_KEY]["companion_cash_issues"] == proof["companion_cash_issues"]
+
+
+def november_companion_window(*, issue_prices_from=date(2026, 11, 25), dividend=2.975053, official_cash="3 元／股"):
+    return companion_window(issue_sessions=(date(2026, 11, 25), date(2026, 11, 26), date(2026, 11, 27)),
+                            issue_prices_from=issue_prices_from, dividend=dividend, official_cash=official_cash)
+
+
+@pytest.mark.parametrize(("issue_prices_from", "dividend"), [
+    (date(2026, 11, 25), 2.975053),
+    (date(2026, 9, 4), 3.0),
+])
+def test_november_companion_proves_distribution_and_terminal_evidence(issue_prices_from, dividend):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+
+    cand, days, yahoo, benchmark, marked, official, provider, _ = november_companion_window(
+        issue_prices_from=issue_prices_from, dividend=dividend)
+    reason, proof = actions.prove_window(cand["symbol"], days[0], len(days) - 1, days[-1], yahoo_rows=yahoo,
+                                         benchmark_rows=benchmark, marked_rows=marked, provider=provider)
+    assert reason == actions.STOCK_DISTRIBUTION
+    assert proof["event"]["effective_date"] == "2026-09-09"
+    assert proof["event"]["cash_per_share"] == 3.0
+    assert proof["distribution_precision"]["provider_cash_per_share"] == dividend
+    assert proof["yahoo_adjusted_dates"] == ["2026-09-08"]
+    assert proof["companion_cash_issues"] == [{
+        "effective_date": "2026-11-27", "previous_close": 60.10,
+        "subscription_price": 52.0, "subscription_shares_per_thousand": 65.75641004,
+        "source": official.rights_terms["2026-11-27"]["source"],
+    }]
+    row = {"evaluation_as_of_date": str(days[-1]), "skip_reason": reason,
+           "outcome": {"return_basis": "next_open", "price_basis": "unadjusted_price",
+                       "expected_target_date": str(days[-1]), actions.PROVENANCE_KEY: proof}}
+    assert terminal_evidence_matches(cand, row, basis="next_open", sessions=days[1:], as_of_date=days[-1])
+
+
+@pytest.mark.parametrize("official_cash", ["3 元／股", "3.0 元／股"])
+@pytest.mark.parametrize("dividend", [0, 2.975050, 2.975053, 2.975054, 2.98])
+def test_november_companion_scaled_dividend_rounding(dividend, official_cash):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+
+    cand, days, yahoo, benchmark, marked, _, provider, _ = november_companion_window(
+        dividend=dividend, official_cash=official_cash)
+
+    def prove():
+        return actions.prove_window(cand["symbol"], days[0], len(days) - 1, days[-1], yahoo_rows=yahoo,
+                                    benchmark_rows=benchmark, marked_rows=marked, provider=provider)
+
+    if dividend == 2.975053:
+        reason, proof = prove()
+        assert reason == actions.STOCK_DISTRIBUTION
+        assert proof["distribution_precision"]["cash_per_share_tolerance"] == str(actions.MAX_CASH_ROUNDING)
+        return
+    with pytest.raises(ValueError, match="^official_corporate_action_provider_event_mismatch$"):
+        prove()
+
+
+@pytest.mark.parametrize("bad_quote", ["return_to_raw", "high_outside_tolerance"])
+def test_november_companion_requires_all_four_prices_to_keep_the_factor(bad_quote):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+
+    cand, days, yahoo, benchmark, marked, official, provider, _ = november_companion_window(
+        issue_prices_from=date(2026, 9, 4), dividend=3.0)
+    if bad_quote == "return_to_raw":
+        raw = official.stock["2026-11-26"]
+        yahoo[-2].update({field: raw[field] for field in ("open", "high", "low", "close")})
+        marked[-2] = yahoo[-2].copy()
+    else:
+        yahoo[-2]["high"] += 0.00006
+    with pytest.raises(ValueError, match="^official_corporate_action_unexplained_price$"):
+        actions.prove_window(cand["symbol"], days[0], len(days) - 1, days[-1], yahoo_rows=yahoo,
+                             benchmark_rows=benchmark, marked_rows=marked, provider=provider)
+
+
+def test_two_companions_scale_cash_together_and_start_price_adjustments_independently():
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    # Nov 26 contributes 0.95 and Nov 27 contributes 0.9916844556 to the September dividend.
+    cand, days, yahoo, benchmark, marked, _, provider, _ = november_companion_window(
+        issue_prices_from=date(2026, 9, 8), dividend=2.826301)
+    capture = provider.capture_twse_report
+
+    def capture_both_issues(path, params):
+        if path == twse.RIGHTS_DETAIL and params["T1"] == "20261126":
+            raw, source = capture(path, params | {"T1": "20261127"})
+            raw["data"][0][raw["fields"].index("每股認購金額")] = "54.09 元／股"
+            raw["data"][0][raw["fields"].index("按股東持股比例每千股認購")] = "1000 股"
+            source["source_url"] = source["source_url"].replace("T1=20261127", "T1=20261126")
+        else:
+            raw, source = capture(path, params)
+            if path != twse.EX_RIGHTS:
+                return raw, source
+            raw["data"].insert(-1, ["115年11月26日", "3706", "60.10", "權", "3706,20261126"])
+        return raw, source | {"snapshot_sha256": fingerprint(raw)}
+
+    provider.capture_twse_report = capture_both_issues
+    # The Nov 27 factor starts first. Both apply on Nov 25, then only the Nov 27 factor remains.
+    for field in ("open", "high", "low", "close"):
+        yahoo[-3][field] *= 0.95
+    marked[-3] = yahoo[-3] | {"ohlc_conflict_fields": ["close"]}
+    reason, proof = actions.prove_window(cand["symbol"], days[0], len(days) - 1, days[-1], yahoo_rows=yahoo,
+                                         benchmark_rows=benchmark, marked_rows=marked, provider=provider)
+    assert reason == actions.STOCK_DISTRIBUTION
+    assert [issue["effective_date"] for issue in proof["companion_cash_issues"]] == ["2026-11-26", "2026-11-27"]
+    assert proof["distribution_precision"]["provider_cash_per_share"] == 2.826301
 
 
 @pytest.mark.parametrize(("range_notice", "expected"), [

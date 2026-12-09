@@ -237,6 +237,44 @@ def test_parse_moneydj_snapshot_reports_explicitly_unpublished_holdings() -> Non
         )
 
 
+@pytest.mark.parametrize(
+    ("rows", "error_code"),
+    [
+        (
+            "<tr><td>ASML HOLDING NV</td><td>2.85</td><td>236</td></tr>"
+            "<tr><td>SAP SE</td><td>1.76</td><td>310</td></tr>",
+            "active_etf_holdings_no_supported_equities",
+        ),
+        (
+            '<tr><td><a href="?etfid=TOPIX.TF">TOPIX INDEX</a></td>'
+            "<td>-0.02</td><td>-2</td></tr>",
+            "active_etf_holdings_no_supported_equities",
+        ),
+        ("", "active_etf_holdings_empty"),
+        ("<tr><td>ASML HOLDING NV</td><td>2.85</td></tr>", "active_etf_holding_row_invalid"),
+    ],
+    ids=["unlinked-european-equities", "futures-only", "header-only", "incomplete-unlinked-row"],
+)
+def test_parse_moneydj_snapshot_classifies_tables_without_supported_holdings(
+    rows: str,
+    error_code: str,
+) -> None:
+    html = f"""
+    <h1>(00422A.TW)-全部持股</h1>
+    <div>資料日期：2026/12/08</div>
+    <table>
+      <tr><th>持股名稱</th><th>投資比例(%)</th><th>持有股數</th></tr>
+      {rows}
+    </table>
+    """
+    with pytest.raises(ActiveEtfProviderError, match=f"^{error_code}$"):
+        parse_moneydj_holdings_html(
+            html,
+            fund=_fund("00422A", "主動摩根歐洲鑫收"),
+            fetched_at=datetime(2026, 12, 8, 6, tzinfo=timezone.utc),
+        )
+
+
 def test_parse_moneydj_snapshot_ignores_unrelated_empty_table() -> None:
     holdings_html = (FIXTURE_ROOT / "moneydj_00985a.html").read_text()
     html = """
@@ -464,23 +502,33 @@ def test_refresh_preserves_successes_and_reports_failed_funds(
     assert result.errors[0].code == "active_etf_snapshot_fetch_failed"
 
 
-def test_refresh_preserves_explicitly_unpublished_error_code(
+@pytest.mark.parametrize(
+    ("provider_code", "expected_code"),
+    [
+        ("active_etf_holdings_not_published", "active_etf_holdings_not_published"),
+        ("active_etf_holdings_no_supported_equities", "active_etf_holdings_no_supported_equities"),
+        ("active_etf_holdings_empty", "active_etf_snapshot_fetch_failed"),
+    ],
+)
+def test_refresh_classifies_provider_errors(
     etf_db_session: Session,
+    provider_code: str,
+    expected_code: str,
 ) -> None:
     good_fund = _fund()
-    unpublished_fund = _fund("00409A", "主動復華全球50")
+    other_fund = _fund("00409A", "主動復華全球50")
 
-    class PartiallyPublishedProvider(FakeProvider):
+    class PartialProvider(FakeProvider):
         def fetch_snapshot(self, fund: ActiveEtfFundDescriptor) -> ActiveEtfFundSnapshot:
             if fund.fund_code == "00409A":
-                raise ActiveEtfProviderError("active_etf_holdings_not_published")
+                raise ActiveEtfProviderError(provider_code)
             return self.snapshots[fund.fund_code]
 
     result = refresh_active_etf_holdings(
         etf_db_session,
-        provider=PartiallyPublishedProvider(
+        provider=PartialProvider(
             {"00985A": _snapshot(date(2026, 8, 28), [("2330.TW", "台積電", 100, "10")])},
-            funds=[good_fund, unpublished_fund],
+            funds=[good_fund, other_fund],
         ),
         max_workers=1,
     )
@@ -488,7 +536,7 @@ def test_refresh_preserves_explicitly_unpublished_error_code(
     assert result.status == "partial"
     assert result.snapshots_created == 1
     assert result.errors[0].fund_code == "00409A"
-    assert result.errors[0].code == "active_etf_holdings_not_published"
+    assert result.errors[0].code == expected_code
 
 
 def test_single_source_snapshot_is_retained_and_publishes_changes(

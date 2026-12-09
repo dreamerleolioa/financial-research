@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from html.parser import HTMLParser
-from math import isclose
+from itertools import combinations
+from math import isclose, prod
 import re
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
@@ -31,6 +32,7 @@ PRECISION_VERSION = "bounded-distribution-decimals-v1"
 MAX_OFFICIAL_SHARE_ROUNDING = Decimal("0.05")
 MAX_PROVIDER_RATIO_ROUNDING = Decimal("0.00000005")
 MAX_CASH_ROUNDING = Decimal("0.0000005")
+ADJUSTED_PRICE_TOLERANCE = 0.00005
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,20 @@ class CompanionCashIssue:
 
 
 @dataclass(frozen=True)
+class CompanionCashDividend:
+    effective_date: date
+    previous_close: float
+    cash_per_share: float
+    cash_terms: str
+    source: dict
+    detail: dict
+
+    def evidence(self):
+        return {"effective_date": str(self.effective_date), "previous_close": self.previous_close,
+                "cash_per_share": self.cash_per_share, "source": self.source}
+
+
+@dataclass(frozen=True)
 class Action:
     reason: str
     effective_date: date
@@ -59,6 +75,7 @@ class Action:
     distribution_terms: DistributionTerms | None = None
     reduction_shares_per_thousand: str | None = None
     companion_cash_issues: tuple[CompanionCashIssue, ...] = ()
+    companion_cash_dividends: tuple[CompanionCashDividend, ...] = ()
 
 
 def _numeric(value):
@@ -123,11 +140,8 @@ def _twse_action(symbol, sessions, capture):
         reductions.extend(matched)
         sources.append(report_source)
     if reductions:
-        if len(events) + len(reductions) != 1:
-            return None, []
-        resume, notice = reductions[0]
-        action, detail_source = _twse_reduction(code, resume, notice, capture)
-        return action, [*sources, detail_source] if action is not None else []
+        action, details = _twse_reduction_with_dividends(code, reductions, events, capture)
+        return (action, [*sources, *details]) if action else (None, [])
     if not events or len({day for day, _ in events}) != len(events):
         return None, []
 
@@ -176,6 +190,36 @@ def _twse_action(symbol, sessions, capture):
     if companion_issues:
         action = replace(action, companion_cash_issues=tuple(companion_issues))
     return action, [*sources, *detail_sources]
+
+
+def _twse_reduction_with_dividends(code, reductions, events, capture):
+    if (len(reductions) != 1 or len({day for day, _ in events}) != len(events)
+            or any(row.get("權/息") != "息" or row.get("詳細資料") != f"{code},{day:%Y%m%d}" for day, row in events)):
+        return None, []
+    resume, notice = reductions[0]
+    action, source = _twse_reduction(code, resume, notice, capture)
+    if action is None:
+        return None, []
+    if not events:
+        return action, [source]
+    from ai_stock_sentinel.daily_radar.next_open_action_scope import _dividend_cash_cell
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    dividends = []
+    for day, row in sorted(events, key=lambda item: item[0]):
+        detail, receipt = capture(rights.RIGHTS_DETAIL, {"response": "json", "STK_NO": code, "T1": day.strftime("%Y%m%d")})
+        if not isinstance(receipt, dict) or receipt.get("snapshot_sha256") != fingerprint(detail):
+            return None, []
+        try:
+            cash_terms = _decimal_text(_dividend_cash_cell(detail, code), "元／股")
+            previous = _numeric(row["除權息前收盤價"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None, []
+        cash = float(cash_terms)
+        if cash <= 0:
+            return None, []
+        dividends.append(CompanionCashDividend(day, previous, cash, cash_terms, receipt, detail))
+    return replace(action, companion_cash_dividends=tuple(dividends)), [source, *(d.source for d in dividends)]
 
 
 def _twse_reduction(code, resume, notice, capture):
@@ -385,6 +429,59 @@ def _match_ohlc(row, reference, factor=1, tolerance=0.005):
                for field in rights.OHLC)
 
 
+def _matching_companion_states(observed, raw, base_factor, later_factors, previous_states):
+    # A lock expires on its issue date. Indistinguishable products can leave several possible sets of locks.
+    required_states = {state.intersection(later_factors) for state in previous_states}
+    if frozenset() in required_states and _match_ohlc(observed, raw, tolerance=ADJUSTED_PRICE_TOLERANCE):
+        return {frozenset()}
+    matches = set()
+    for required in required_states:
+        factor = base_factor * prod(later_factors[day] for day in required)
+        if _match_ohlc(observed, raw, factor, tolerance=ADJUSTED_PRICE_TOLERANCE):
+            matches.add(required)
+            continue  # Any additional locks can still start on the next session.
+        pending = [day for day in later_factors if day not in required]
+        for count in range(1, len(pending) + 1):
+            for added in combinations(pending, count):
+                candidate = factor * prod(later_factors[day] for day in added)
+                if _match_ohlc(observed, raw, candidate, tolerance=ADJUSTED_PRICE_TOLERANCE):
+                    matches.add(required.union(added))
+    return matches
+
+
+def _verified_companion_dividends(action, sessions, halt, official_stock, yahoo_rows):
+    evidence, allowed_cash = {}, {}
+    for dividend in action.companion_cash_dividends:
+        day = str(dividend.effective_date)
+        if day in evidence or dividend.effective_date == action.effective_date:
+            return None
+        if dividend.effective_date not in sessions or day in halt:
+            raise ValueError("official_corporate_action_event_outside_sessions")
+        previous = max(d for d in official_stock if d < day)
+        if dividend.previous_close <= 0 or not isclose(official_stock[previous]["close"], dividend.previous_close,
+                                                       rel_tol=0, abs_tol=0.005):
+            raise ValueError("official_corporate_action_reference_close_mismatch")
+        cash = Decimal(dividend.cash_terms)
+        allowed_cash[day] = [cash]
+        if dividend.effective_date < action.effective_date:
+            allowed_cash[day].append(cash / Decimal(str(action.share_ratio)))
+        evidence[day] = dividend.evidence()
+
+    # Each active ex-date needs its own dividend, independently of the refund reported for the halt.
+    for row in yahoo_rows:
+        day = row.get("date")
+        if day not in evidence:
+            continue
+        amounts = allowed_cash.pop(day, ())
+        observed = number(row.get("dividends"))
+        if (number(row.get("stock_splits")) not in (0, 1) or observed is None
+                or not any(_distribution_match(observed, cash, Decimal(0), MAX_CASH_ROUNDING)[0] for cash in amounts)):
+            raise ValueError("official_corporate_action_provider_event_mismatch")
+    if allowed_cash:
+        raise ValueError("official_corporate_action_provider_event_mismatch")
+    return evidence
+
+
 def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchmark_rows, marked_rows, provider):
     """Return evidence only when every discrepancy and missing session is explained."""
     index_rows = provider.official_research_history("TAIEX", start_date=signal, end_date=as_of_date,
@@ -418,12 +515,38 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
     if any(row.get("date") in halt and (number(row.get("volume")) != 0 or row.get("ohlc_conflict_fields"))
            for row in yahoo_rows):
         raise ValueError("official_corporate_action_unverified_halt")
+    dividend_evidence = {}
+    if action.companion_cash_dividends:
+        dividend_evidence = _verified_companion_dividends(action, sessions, halt, official_stock, yahoo_rows)
+        if dividend_evidence is None:
+            return None
     active_days = set(official_stock)
     yahoo = rights._daily_rows((row for row in yahoo_rows if row.get("date") in active_days), active, "yfinance")
     event_date = str(action.effective_date)
     previous = max(day for day in official_stock if day < event_date)
     if not isclose(official_stock[previous]["close"], action.previous_close, rel_tol=0, abs_tol=0.005):
         raise ValueError("official_corporate_action_reference_close_mismatch")
+    companion_factors = {}
+    companion_evidence = []
+    for issue in sorted(action.companion_cash_issues, key=lambda issue: issue.effective_date):
+        issue_date = str(issue.effective_date)
+        if issue_date == event_date or issue_date in companion_factors:
+            return None
+        if issue.effective_date not in sessions:
+            raise ValueError("official_corporate_action_event_outside_sessions")
+        prev_day = max(d for d in official_stock if d < issue_date)
+        if issue.previous_close <= 0 or not isclose(official_stock[prev_day]["close"], issue.previous_close,
+                                                    rel_tol=0, abs_tol=0.005):
+            raise ValueError("official_corporate_action_reference_close_mismatch")
+        previous_close = Decimal(str(issue.previous_close))
+        subscription_price = Decimal(str(issue.subscription_price))
+        rate = Decimal(str(issue.subscription_shares_per_thousand)) / 1000
+        companion_factors[issue_date] = (previous_close + subscription_price * rate) / ((1 + rate) * previous_close)
+        companion_evidence.append({
+            "effective_date": issue_date, "previous_close": issue.previous_close,
+            "subscription_price": issue.subscription_price,
+            "subscription_shares_per_thousand": issue.subscription_shares_per_thousand, "source": issue.source,
+        })
     adjusted = []
     reduction_proof = None
     precision = None
@@ -443,6 +566,8 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
     split_seen = cash_seen = False
     for row in yahoo_rows:
         day = row.get("date")
+        if day in dividend_evidence:
+            continue
         split, cash = number(row.get("stock_splits")), number(row.get("dividends"))
         if day not in days:
             if (isinstance(day, str) and str(signal) < day < str(target)
@@ -468,58 +593,49 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
                 precision.update(provider_share_ratio=split, share_ratio_tolerance=str(tolerance))
                 precision["provider_cash_per_share"] = cash
             if has_cash and cash is not None:
-                cash_matches, tolerance = _distribution_match(cash, Decimal(terms.cash_per_share), cash_radius,
-                                                              MAX_CASH_ROUNDING)
+                official_cash = Decimal(terms.cash_per_share)
+                cash_matches, tolerance = _distribution_match(cash, official_cash, cash_radius, MAX_CASH_ROUNDING)
+                if not cash_matches and day == event_date:
+                    later_issues = [f for issue_date, f in companion_factors.items() if event_date < issue_date]
+                    if later_issues:
+                        later_product = prod(later_issues)
+                        tolerance = MAX_CASH_ROUNDING
+                        cash_matches = abs(Decimal(str(cash)) - official_cash * later_product) <= tolerance
                 precision.update(provider_cash_per_share=cash, cash_per_share_tolerance=str(tolerance))
-        if (has_split and (day not in event_days or split_seen or split is None
+        # Yahoo can post the paired refund and reverse split on a zero-volume session inside the proved halt.
+        event_day = day in event_days or (bool(dividend_evidence) and day in halt and has_split and has_cash)
+        if (has_split and (not event_day or split_seen or split is None
                            or not split_matches)
-                or has_cash and (day not in event_days or cash_seen or cash is None
+                or has_cash and (not event_day or cash_seen or cash is None
                                  or not cash_matches)):
             raise ValueError("official_corporate_action_provider_event_mismatch")
         split_seen |= has_split
         cash_seen |= has_cash
-    if action.reason == STOCK_DISTRIBUTION and not split_seen:
-        raise ValueError("official_corporate_action_provider_event_mismatch")
+    if action.reason == STOCK_DISTRIBUTION:
+        requires_cash = action.cash_per_share > 0 and any(event_date < day for day in companion_factors)
+        if not split_seen or (requires_cash and not cash_seen):
+            raise ValueError("official_corporate_action_provider_event_mismatch")
     price_ratio = precision["provider_share_ratio"] if precision is not None else action.share_ratio
     factor = 1 / price_ratio
     if precision is not None:
         precision["price_share_ratio"] = price_ratio
-    companion_factors = []
-    companion_evidence = []
-    seen_dates = {action.effective_date}
-    for issue in sorted(action.companion_cash_issues, key=lambda issue: issue.effective_date):
-        if issue.effective_date in seen_dates:
-            return None
-        seen_dates.add(issue.effective_date)
-        if issue.effective_date not in sessions:
-            raise ValueError("official_corporate_action_event_outside_sessions")
-        issue_date = str(issue.effective_date)
-        prev_day = max(d for d in official_stock if d < issue_date)
-        if issue.previous_close <= 0 or not isclose(official_stock[prev_day]["close"], issue.previous_close,
-                                                    rel_tol=0, abs_tol=0.005):
-            raise ValueError("official_corporate_action_reference_close_mismatch")
-        rate = issue.subscription_shares_per_thousand / 1000
-        issue_factor = (issue.previous_close + issue.subscription_price * rate) / (1 + rate) / issue.previous_close
-        companion_factors.append((issue_date, issue_factor))
-        companion_evidence.append({
-            "effective_date": issue_date, "previous_close": issue.previous_close,
-            "subscription_price": issue.subscription_price,
-            "subscription_shares_per_thousand": issue.subscription_shares_per_thousand, "source": issue.source,
-        })
     explained = set()
+    applied_states = {frozenset()}
     for day, observed in sorted(yahoo.items()):
         raw = official_stock[day]
         if observed.get("volume") == 0:
             raise ValueError("official_corporate_action_missing_trade")
-        if _match_ohlc(observed, raw):
-            continue
-        expected_factor = factor if day < event_date else 1.0
-        for issue_date, issue_factor in companion_factors:
-            if day < issue_date:
-                expected_factor *= issue_factor
-        if expected_factor == 1.0 or not _match_ohlc(observed, raw, expected_factor, tolerance=0.00005):
+        matches_raw = _match_ohlc(observed, raw)
+        base_factor = factor if day < event_date else 1.0
+        later_factors = {issue_date: float(f) for issue_date, f in companion_factors.items() if day < issue_date}
+        if later_factors:
+            applied_states = _matching_companion_states(observed, raw, base_factor, later_factors, applied_states)
+            matches = bool(applied_states)
+        else:
+            matches = matches_raw or _match_ohlc(observed, raw, base_factor, tolerance=ADJUSTED_PRICE_TOLERANCE)
+        if not matches:
             raise ValueError("official_corporate_action_unexplained_price")
-        if day != str(signal):
+        if not matches_raw and day != str(signal):
             explained.add(day)
             if day < event_date:
                 adjusted.append(day)
@@ -540,6 +656,9 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
                   "halt_start": str(action.halt_start) if action.halt_start else None},
         "sources": [*sources, *price_sources.values()],
         **({"companion_cash_issues": companion_evidence} if companion_evidence else {}),
+        **({"companion_cash_dividends": list(dividend_evidence.values()),
+            "companion_cash_dividend_reports": {d.source["source_url"]: d.detail for d in action.companion_cash_dividends}}
+           if dividend_evidence else {}),
         "session_dates": [str(day) for day in sessions],
         "halt_dates": sorted(halt),
         "yahoo_adjusted_dates": adjusted,

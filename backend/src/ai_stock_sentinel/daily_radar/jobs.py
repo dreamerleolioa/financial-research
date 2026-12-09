@@ -5,7 +5,9 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import String, cast, and_, case, func, select, update, or_, text, tuple_
 from ai_stock_sentinel.db.models import RadarJob, RadarWorkItem, RadarJobWork, RadarWorkAttempt, DailyRadarPreparedRun
-from ai_stock_sentinel.daily_radar.rights_price_replay import REVIEW_RULES_POLICY, REVIEW_RULES_REASONS, reopen_reviewed_action
+from ai_stock_sentinel.daily_radar.rights_price_replay import (
+    REVIEW_RULES_POLICIES, REVIEW_RULES_POLICY, REVIEW_RULES_REASONS, reopen_reviewed_action,
+)
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 from ai_stock_sentinel.daily_radar.work_queue import CLAIMABLE, ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
 
@@ -304,10 +306,11 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
                 work.result = {'manual_repair_required': True} if manual else {}
             if not manual and item['reason'] == 'official_corporate_action_in_window' and work.state == 'needs_review':
                 result = work.result or {}
+                policies = (result.get('review_rules_policy'), work.scope.get('review_rules_policy'),
+                            work.scope.get('review_rules_policy_scheduled'))
                 # A recorded source wait or policy replay is handled by reopen_reviewed_action.
                 if (not result.get('source_observations') and not result.get('source_dependencies')
-                        and REVIEW_RULES_POLICY not in (result.get('review_rules_policy'),
-                            work.scope.get('review_rules_policy'), work.scope.get('review_rules_policy_scheduled'))):
+                        and not any(policy in REVIEW_RULES_POLICIES for policy in policies)):
                     work.state, work.reason, work.retry_at = 'pending', item['reason'], now
             scheduled_review = (work.state in CLAIMABLE and not invalid_input and item['reason'] in REVIEW_RULES_REASONS
                                 and work.scope.get('review_rules_policy_scheduled') == REVIEW_RULES_POLICY

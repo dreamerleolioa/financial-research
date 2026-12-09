@@ -643,7 +643,7 @@ class OfficialPriceCollector:
         cash_issue_detail_payloads = {}
 
         def record_rights(ticker, day, row, source):
-            if row.get("權/息") in {"權息", "除權息"} and self.return_basis != "signal_close":
+            if row.get("權/息") == "權息" and self.return_basis != "signal_close":
                 return
             try:
                 result = read_terms(ticker, day, row, source, self.capture_twse_report,

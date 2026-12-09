@@ -29,9 +29,14 @@ logger = logging.getLogger("ai_stock_sentinel.daily_radar.maintenance_router")
 
 
 def _signal_close_terms_can_settle(official, events, dates, symbol):
+    from ai_stock_sentinel.daily_radar.signal_action_evidence import reduction_with_cash_dividends
+
     effective_dates = {event["effective_date"] for event in events}
-    if (not events or len(effective_dates) != len(events) or not effective_dates.issubset(dates[1:])
-            or any(event["family"] != "rights" for event in events)):
+    if not events or len(effective_dates) != len(events) or not effective_dates.issubset(dates[1:]):
+        return False
+    if reduction_with_cash_dividends(events, symbol):
+        return True
+    if any(event["family"] != "rights" for event in events):
         return False
     if len(events) == 1:
         return True
