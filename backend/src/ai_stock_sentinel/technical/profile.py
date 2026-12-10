@@ -87,6 +87,8 @@ def build_technical_profile_from_snapshot(
     current_price = _number_or_none(snapshot.get("current_price"))
     payload = build_technical_profile_payload(
         closes=closes,
+        opens=snapshot.get("recent_opens"),
+        open_dates=snapshot.get("recent_open_dates"),
         highs=_numbers(snapshot.get("recent_highs")),
         lows=_numbers(snapshot.get("recent_lows")),
         volumes=_numbers(snapshot.get("recent_volumes")),
@@ -122,6 +124,8 @@ def build_technical_profile_from_snapshot(
 def build_technical_profile_payload(
     *,
     closes: Sequence[float],
+    opens: Sequence[float] | None = None,
+    open_dates: Sequence[str] | None = None,
     highs: Sequence[float] | None = None,
     lows: Sequence[float] | None = None,
     volumes: Sequence[float] | None = None,
@@ -258,7 +262,32 @@ def build_technical_profile_payload(
         "intraday_estimate" if bar_date is not None and bar_date == observed_date and not is_final else
         "unknown"
     )
+    aligned_open = (
+        dates_available and isinstance(opens, Sequence) and not isinstance(opens, (str, bytes))
+        and len(opens) == len(dates) and _series_dates_align(dates, open_dates, len(dates))
+    )
+    ref_price = _positive_finite_number_or_none(close_values[-1]) if aligned_hilo else None
+    atr_value = _positive_finite_number_or_none(atr_data["atr"]) if atr_data else None
+    low_distance = ref_price - primary_low_20d if ref_price is not None and primary_low_20d is not None else None
     raw_indicators = {
+        **{
+            f"return_{period}d_pct": _change_pct(close_values[-1], close_values[-1 - period])
+            if len(close_values) > period else None
+            for period in (5, 10, 20, 60)
+        },
+        "distance_to_prior_low_20d_pct": _change_pct(ref_price, primary_low_20d),
+        "distance_to_prior_low_20d_atr": _rounded(low_distance / atr_value)
+        if low_distance is not None and atr_value else None,
+        "distance_to_prior_high_20d_pct": _change_pct(ref_price, primary_high_20d),
+        "range_position_60d_pct": _rounded((ref_price - low_60d) / (high_60d - low_60d) * 100, 2)
+        if ref_price is not None and low_60d is not None and high_60d is not None and high_60d > low_60d else None,
+        "distance_to_high_60d_pct": _change_pct(ref_price, high_60d),
+        "recent_ohlcv": _recent_ohlcv(
+            closes=close_values, dates=dates if dates_available else [],
+            opens=opens if aligned_open else None,
+            highs=high_values if aligned_hilo else None, lows=low_values if aligned_hilo else None,
+            volumes=volume_values if _series_dates_align(close_dates, volume_dates, len(close_values)) else None,
+        ),
         "input_context": {
             "version": "technical-input-v1",
             "formula_version": TECHNICAL_METRICS_VERSION,
@@ -310,8 +339,8 @@ def build_technical_profile_payload(
         "ma5": ma5,
         "ma20": ma20,
         "ma60": ma60,
-        "rsi14": rsi14,
-        "bias20": bias20,
+        "rsi14": _finite_number_or_none(rsi14),
+        "bias20": _finite_number_or_none(bias20),
         "volume_ratio": volume_ratio,
         "avg_volume_20": avg_volume_20,
         "avg_volume_60": avg_volume_60,
@@ -456,6 +485,46 @@ def build_technical_profile_payload(
             "caveats": caveats,
         },
     }
+
+
+def _rounded(value: Any, digits: int = 4) -> float | None:
+    number = _finite_number_or_none(value)
+    return round(number, digits) if number is not None else None
+
+
+def _change_pct(end: float | None, start: float | None) -> float | None:
+    baseline = _positive_finite_number_or_none(start)
+    last = _positive_finite_number_or_none(end)
+    return _rounded((last / baseline - 1) * 100, 2) if last is not None and baseline is not None else None
+
+
+def _recent_ohlcv(
+    *, closes: Sequence[float], dates: Sequence[str], opens: Sequence[float] | None,
+    highs: Sequence[float] | None, lows: Sequence[float] | None, volumes: Sequence[float] | None,
+) -> list[dict[str, Any]]:
+    bars = []
+    for i in range(max(0, len(closes) - 10), len(closes)):
+        volume = _finite_number_or_none(volumes[i]) if volumes is not None else None
+        if volume is not None and volume < 0:
+            volume = None
+        volume_ratio = None
+        if volume is not None and i >= 20:
+            window = _valid_volume_values(volumes[i - 20:i])
+            if window and len(window) == 20:
+                average = sum(window) / 20
+                if math.isfinite(average) and average > 0:
+                    volume_ratio = _rounded(volume / average)
+        bars.append({
+            "date": dates[i] if dates else None,
+            "open": _rounded(opens[i]) if opens is not None else None,
+            "high": _rounded(highs[i]) if highs is not None else None,
+            "low": _rounded(lows[i]) if lows is not None else None,
+            "close": _rounded(closes[i]),
+            "change_pct": _change_pct(closes[i], closes[i - 1]) if i else None,
+            "volume": _rounded(volume),
+            "volume_ratio_20": volume_ratio,
+        })
+    return bars
 
 
 def _completed_temporal_inputs(

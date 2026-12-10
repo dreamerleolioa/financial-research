@@ -9,7 +9,7 @@ import {
   buildTechnicalIndicatorsCopyText,
   COPY_STATUS_RESET_MS,
   getAnalyzeSymbolName,
-  type CopyStatus,
+  buildTechnicalIndicatorsNeutralPromptCopyText,
   writeClipboardText,
 } from "../lib/technicalIndicators";
 const ACTION_TAG_MAP: Record<string, { emoji: string; label: string; color: string }> = {
@@ -107,46 +107,53 @@ export default function AnalyzePage() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  const [technicalCopyStatus, setTechnicalCopyStatus] = useState<CopyStatus>("idle");
+  const [technicalCopyStatus, setTechnicalCopyStatus] = useState("");
+  const latestCopy = useRef(0);
   const technicalCopyResetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
+      latestCopy.current += 1;
       if (technicalCopyResetTimerRef.current != null) {
         window.clearTimeout(technicalCopyResetTimerRef.current);
       }
     };
   }, []);
 
-  function updateTechnicalCopyStatus(status: CopyStatus) {
+  function updateTechnicalCopyStatus(status: string) {
     if (technicalCopyResetTimerRef.current != null) {
       window.clearTimeout(technicalCopyResetTimerRef.current);
     }
 
     setTechnicalCopyStatus(status);
 
-    if (status !== "idle") {
+    if (status) {
       technicalCopyResetTimerRef.current = window.setTimeout(() => {
-        setTechnicalCopyStatus("idle");
+        setTechnicalCopyStatus("");
         technicalCopyResetTimerRef.current = null;
       }, COPY_STATUS_RESET_MS);
     }
   }
 
-  async function handleCopyTechnicalIndicators(): Promise<void> {
+  async function handleCopyTechnicalIndicators(withQuestions: boolean): Promise<void> {
     if (!result) return;
 
+    const request = ++latestCopy.current;
+    updateTechnicalCopyStatus("");
+    const label = withQuestions ? "數據＋中立提問框" : "客觀資料包";
+    const build = withQuestions ? buildTechnicalIndicatorsNeutralPromptCopyText : buildTechnicalIndicatorsCopyText;
     try {
-      await writeClipboardText(buildTechnicalIndicatorsCopyText(result, snapshot));
-      updateTechnicalCopyStatus("success");
+      await writeClipboardText(build(result, snapshot));
+      if (request === latestCopy.current) updateTechnicalCopyStatus(`已複製${label}`);
     } catch {
-      updateTechnicalCopyStatus("error");
+      if (request === latestCopy.current) updateTechnicalCopyStatus(`${label}複製失敗`);
     }
   }
 
   async function handleAnalyze() {
     if (!symbol.trim()) return;
-    updateTechnicalCopyStatus("idle");
+    latestCopy.current += 1;
+    updateTechnicalCopyStatus("");
 
     // 取消上一個尚未完成的請求
     abortControllerRef.current?.abort();
@@ -488,25 +495,24 @@ export default function AnalyzePage() {
         </section>
       )}
 
-      {(result?.technical_profile || result?.technical_indicators) && (
+      {result && (result.technical_indicators || result.technical_profile || typeof snapshot.symbol === "string") && (
         <TechnicalIndicatorsPanel
           result={result}
           snapshot={snapshot}
           actions={
-            <button
-              type="button"
-              onClick={() => void handleCopyTechnicalIndicators()}
-              className={`inline-flex min-h-10 items-center justify-center rounded-[10px] border px-3 text-xs font-medium transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.96] motion-reduce:transform-none ${
-                technicalCopyStatus === "success"
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
-                  : technicalCopyStatus === "error"
-                    ? "border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-300"
-                    : "border-border bg-card-hover text-text-secondary hover:border-indigo-200 hover:text-indigo-600 dark:hover:border-indigo-700 dark:hover:text-indigo-300"
-              }`}
-              aria-label="複製技術指標摘要"
-            >
-              {technicalCopyStatus === "success" ? "已複製" : technicalCopyStatus === "error" ? "複製失敗" : "複製指標"}
-            </button>
+            <div className="min-w-0">
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => void handleCopyTechnicalIndicators(false)}
+                  className="min-h-10 rounded-lg bg-accent px-3 text-xs font-semibold text-accent-contrast">
+                  複製客觀資料包
+                </button>
+                <button type="button" onClick={() => void handleCopyTechnicalIndicators(true)}
+                  className="min-h-10 rounded-lg border border-border bg-card px-3 text-xs font-medium text-text-secondary hover:border-accent">
+                  複製數據＋中立提問框
+                </button>
+              </div>
+              <p role="status" className="mt-1 text-xs text-text-muted">{technicalCopyStatus}</p>
+            </div>
           }
         />
       )}

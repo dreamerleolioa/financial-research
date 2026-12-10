@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(slots=True, frozen=True)
@@ -51,6 +51,8 @@ class InstitutionalFlowData:
     # 元資料
     source_provider: str = ""          # 實際命中的 provider 名稱
     warnings: list[str] = field(default_factory=list)  # 欄位漂移告警
+    daily_flows: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None
+    data_date: str | None = None
 
 
 class InstitutionalFlowError(Exception):

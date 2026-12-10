@@ -1,3 +1,4 @@
+import type { AnalyzeMarketContext, InstitutionalFlow, RecentBar } from "./analysisSchemas";
 import type { SharedContextReadPayload } from "./sharedContextTypes";
 
 export interface AnalysisErrorDetail {
@@ -6,6 +7,18 @@ export interface AnalysisErrorDetail {
 }
 
 export interface TechnicalIndicators {
+  rsi14?: number | null;
+  bias20?: number | null;
+  return_5d_pct?: number | null;
+  return_10d_pct?: number | null;
+  return_20d_pct?: number | null;
+  return_60d_pct?: number | null;
+  distance_to_prior_low_20d_pct?: number | null;
+  distance_to_prior_low_20d_atr?: number | null;
+  distance_to_prior_high_20d_pct?: number | null;
+  range_position_60d_pct?: number | null;
+  distance_to_high_60d_pct?: number | null;
+  recent_ohlcv?: RecentBar[] | null;
   input_context?: {
     version?: string;
     formula_version?: string;
@@ -248,6 +261,8 @@ export interface AnalyzeResponse {
     reference_type?: string | null;
   } | null;
   command_language_deprecated?: Record<string, unknown>;
+  institutional_flow?: InstitutionalFlow | null;
+  market_context?: AnalyzeMarketContext | null;
   institutional_flow_label: string | null;
   data_confidence: number | null;
   is_final: boolean;

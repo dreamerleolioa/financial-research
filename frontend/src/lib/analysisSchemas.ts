@@ -5,6 +5,87 @@ const nullableString = z.string().nullable();
 const nullableNumber = z.number().nullable();
 const recordSchema = z.record(z.string(), z.unknown());
 
+const recentBarSchema = z.object({
+  date: nullableString.optional(),
+  open: nullableNumber.optional(),
+  high: nullableNumber.optional(),
+  low: nullableNumber.optional(),
+  close: nullableNumber.optional(),
+  change_pct: nullableNumber.optional(),
+  volume: nullableNumber.optional(),
+  volume_ratio_20: nullableNumber.optional(),
+}).loose();
+
+const technicalIndicatorsSchema = z.object({
+  rsi14: nullableNumber.optional(),
+  bias20: nullableNumber.optional(),
+  return_5d_pct: nullableNumber.optional(),
+  return_10d_pct: nullableNumber.optional(),
+  return_20d_pct: nullableNumber.optional(),
+  return_60d_pct: nullableNumber.optional(),
+  distance_to_prior_low_20d_pct: nullableNumber.optional(),
+  distance_to_prior_low_20d_atr: nullableNumber.optional(),
+  distance_to_prior_high_20d_pct: nullableNumber.optional(),
+  range_position_60d_pct: nullableNumber.optional(),
+  distance_to_high_60d_pct: nullableNumber.optional(),
+  recent_ohlcv: z.array(recentBarSchema).nullable().optional(),
+}).loose();
+
+const institutionalFlowSchema = z.object({
+  provider: nullableString.optional(),
+  unit: nullableString.optional(),
+  data_date: nullableString.optional(),
+  flow_label: nullableString.optional(),
+  consecutive_buy_days: nullableNumber.optional(),
+  consecutive_sell_days: nullableNumber.optional(),
+  margin_delta: nullableNumber.optional(),
+  margin_balance_delta_pct: nullableNumber.optional(),
+  short_delta: nullableNumber.optional(),
+  short_balance_delta_pct: nullableNumber.optional(),
+  securities_lending_delta: nullableNumber.optional(),
+  foreign_consecutive_buy_days: nullableNumber.optional(),
+  trust_consecutive_buy_days: nullableNumber.optional(),
+  period_days: nullableNumber.optional(),
+  foreign_net: nullableNumber.optional(),
+  foreign_net_1d: nullableNumber.optional(),
+  foreign_net_5d: nullableNumber.optional(),
+  trust_net: nullableNumber.optional(),
+  trust_net_1d: nullableNumber.optional(),
+  trust_net_5d: nullableNumber.optional(),
+  dealer_net: nullableNumber.optional(),
+  dealer_net_1d: nullableNumber.optional(),
+  dealer_net_5d: nullableNumber.optional(),
+  three_party_net: nullableNumber.optional(),
+  three_party_net_1d: nullableNumber.optional(),
+  three_party_net_5d: nullableNumber.optional(),
+}).loose();
+
+const marketContextSchema = z.object({
+  index_symbol: nullableString.optional(),
+  data_date: nullableString.optional(),
+  freshness: nullableString.optional(),
+  regime: nullableString.optional(),
+  volatility_state: nullableString.optional(),
+  aligned_window_start: nullableString.optional(),
+  aligned_window_end: nullableString.optional(),
+  relative_strength_missing_reason: nullableString.optional(),
+  close: nullableNumber.optional(),
+  previous_close: nullableNumber.optional(),
+  ma20: nullableNumber.optional(),
+  ma60: nullableNumber.optional(),
+  daily_change_pct: nullableNumber.optional(),
+  stock_return_20d_pct: nullableNumber.optional(),
+  benchmark_return_20d_pct: nullableNumber.optional(),
+  relative_strength_20d_pct: nullableNumber.optional(),
+  above_ma20: z.boolean().nullable().optional(),
+  above_ma60: z.boolean().nullable().optional(),
+  market_risk_flags: z.array(z.string()).nullable().optional(),
+}).loose();
+
+export type RecentBar = z.infer<typeof recentBarSchema>;
+export type InstitutionalFlow = z.infer<typeof institutionalFlowSchema>;
+export type AnalyzeMarketContext = z.infer<typeof marketContextSchema>;
+
 const actionPlanSchema = z
   .object({
     action: nullableString.optional(),
@@ -173,7 +254,7 @@ export const analyzeResponseSchema = z
     stop_loss: nullableString,
     holding_period: nullableString,
     action_plan_tag: z.enum(["opportunity", "overheated", "neutral"]).nullable(),
-    technical_indicators: recordSchema.nullable().optional(),
+    technical_indicators: technicalIndicatorsSchema.nullable().optional(),
     technical_profile: technicalProfileSchema.nullable().optional(),
     action_plan: actionPlanSchema.nullable(),
     risk_state: nullableString.optional(),
@@ -182,6 +263,8 @@ export const analyzeResponseSchema = z
     observation_conditions: z.array(z.string()).optional(),
     risk_control_reference: riskControlReferenceSchema.nullable().optional(),
     command_language_deprecated: recordSchema.optional(),
+    institutional_flow: institutionalFlowSchema.nullable().optional(),
+    market_context: marketContextSchema.nullable().optional(),
     institutional_flow_label: nullableString,
     data_confidence: nullableNumber,
     is_final: z.boolean(),

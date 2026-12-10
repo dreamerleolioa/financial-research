@@ -12,6 +12,10 @@ import {
   getCandidateReasonHighlights,
   getCandidateWatchItems,
   getCandidateDisplayName,
+  getCandidateQuote,
+  getCandidateTrackingSummary,
+  formatMetric,
+  formatSignedPct,
   RESEARCH_STATUS_LABEL,
   formatScoreComparison,
   getCandidateDiscoverySources,
@@ -88,118 +92,94 @@ export function CandidateResearchCard({ candidate }: { candidate: DailyRadarCand
   );
 }
 
-export function DailyRadarCandidateList({
-  candidates,
-  onSelectCandidate,
-}: {
-  candidates: DailyRadarCandidate[];
+type RankedCandidate = { candidate: DailyRadarCandidate; rank: number };
+
+const tiers = [
+  { title: "優先觀察（今日前 3 檔）", first: 1, last: 3 },
+  { title: "延伸觀察（#4～#5）", first: 4, last: 5 },
+  { title: "其餘候選", first: 6, last: Infinity },
+];
+
+function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & {
   onSelectCandidate: (candidate: DailyRadarCandidate) => void;
 }) {
-  if (candidates.length === 0) {
-    return (
-      <div className="rounded-[14px] border border-border bg-surface-raised p-6 text-center text-sm text-text-faint shadow-panel">
-        目前此分類沒有通過濾網的觀察候選。
-      </div>
-    );
-  }
-
+  const name = getCandidateDisplayName(candidate);
+  const quote = getCandidateQuote(candidate);
+  const riskLabels = Array.from(new Set(candidate.risk_labels));
+  const volumeRatio = formatMetric(quote.volumeRatio);
+  const reasons = getCandidateReasonHighlights(candidate).slice(0, 2)
+    .map(reason => reason.replace(/。$/, "")).join(" · ");
   return (
-    <section className="overflow-hidden rounded-[14px] border border-border bg-surface-raised shadow-panel">
-      <div className="flex items-center justify-between gap-3 border-b border-border-subtle px-4 py-3">
+    <article data-daily-radar-candidate={candidate.symbol}
+      className="grid min-w-0 gap-3 px-4 py-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_auto] lg:items-center">
+      <div className="min-w-0">
+        <button type="button" aria-haspopup="dialog" onClick={() => onSelectCandidate(candidate)}
+          className="flex min-h-10 max-w-full flex-wrap items-baseline gap-x-2 text-left">
+          <span className="font-mono text-xs text-accent">#{rank}</span>
+          <strong className="break-words text-base text-text-primary">{name ?? candidate.symbol}</strong>
+          {name && <span className="font-mono text-xs text-text-muted">{candidate.symbol}</span>}
+        </button>
+        <div className="flex flex-wrap gap-x-3 text-xs tabular-nums text-text-secondary">
+          <span>收盤 {formatMetric(quote.close) ?? "—"}</span>
+          <span>漲跌 {formatSignedPct(quote.changePct)}</span>
+          <span>量比 {volumeRatio === null ? "—" : `${volumeRatio} 倍`}</span>
+        </div>
+      </div>
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-accent">{formatBucketLabel(candidate.primary_bucket)}</span>
+          <span className={`rounded-full px-2 py-0.5 text-xs ${getRepeatStatusClass(candidate.repeat_status)}`}>
+            {formatMembershipLabel(candidate)}
+          </span>
+        </div>
+        <p className="mt-1.5 text-sm font-medium text-text-primary">{reasons || getBucketResearchThesis(candidate.primary_bucket)}</p>
+        <p className="mt-1 text-xs leading-relaxed text-text-muted">{getCandidateTrackingSummary(candidate)}</p>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 lg:max-w-44 lg:flex-col lg:items-end">
+        <div className="flex flex-wrap gap-1">
+          {riskLabels.length ? riskLabels.map(risk => (
+            <span key={risk} className="rounded-md bg-amber-100 px-2 py-1 text-xs font-medium text-amber-900 dark:bg-amber-950 dark:text-amber-300">
+              {formatRiskLabel(risk)}
+            </span>
+          )) : <span className="text-xs text-text-faint">未觸發明確風險</span>}
+        </div>
+        <button type="button" aria-haspopup="dialog" className="ui-button-secondary min-h-10 px-3 text-xs"
+          onClick={() => onSelectCandidate(candidate)}>查看細節</button>
+      </div>
+    </article>
+  );
+}
+
+export function DailyRadarCandidateList({ candidates, onSelectCandidate }: {
+  candidates: RankedCandidate[];
+  onSelectCandidate: (candidate: DailyRadarCandidate) => void;
+}) {
+  if (!candidates.length) return (
+    <p className="rounded-xl border border-border bg-surface-raised p-6 text-center text-sm text-text-muted">
+      目前此分類沒有通過濾網的觀察候選。
+    </p>
+  );
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between">
         <div>
-          <h2 className="text-sm font-semibold text-text-primary">候選觀察清單</h2>
+          <h2 className="text-base font-semibold text-text-primary">候選觀察清單</h2>
           <p className="mt-1 text-xs text-text-muted">依系統內部排序排列；排序不代表勝率或交易建議。</p>
         </div>
-        <span className="ui-badge shrink-0">共 {candidates.length} 筆</span>
+        <span className="ui-badge">共 {candidates.length} 筆</span>
       </div>
-
-      <div className="hidden grid-cols-[minmax(180px,1.35fr)_minmax(120px,0.8fr)_minmax(150px,1fr)_minmax(150px,1fr)_auto] gap-4 border-b border-border-subtle bg-surface px-5 py-2.5 text-xs font-medium text-text-faint md:grid">
-        <span>標的</span>
-        <span>追蹤狀態</span>
-        <span>主要分類</span>
-        <span>風險</span>
-        <span className="text-right">操作</span>
-      </div>
-
-      <div className="grid gap-3 bg-canvas/45 p-3 md:block md:divide-y md:divide-border-subtle md:bg-transparent md:p-0">
-        {candidates.map((candidate) => {
-          const displayName = getCandidateDisplayName(candidate);
-          return (
-            <article
-              key={candidate.symbol}
-              data-daily-radar-candidate={candidate.symbol}
-              className="grid grid-cols-2 gap-x-4 gap-y-4 rounded-[12px] border border-border bg-surface-raised p-4 shadow-panel transition-colors hover:bg-card-hover focus-within:bg-card-hover md:grid-cols-[minmax(180px,1.35fr)_minmax(120px,0.8fr)_minmax(150px,1fr)_minmax(150px,1fr)_auto] md:items-center md:rounded-none md:border-0 md:px-5 md:py-4 md:shadow-none"
-            >
-              <div className="col-span-2 min-w-0 md:col-span-1">
-                <p className="text-xs font-medium text-text-faint md:hidden">標的</p>
-                <button
-                  type="button"
-                  aria-haspopup="dialog"
-                  onClick={() => onSelectCandidate(candidate)}
-                  className="mt-1 min-h-10 max-w-full rounded-[8px] text-left md:mt-0"
-                >
-                  <span className="block truncate text-sm font-semibold text-text-primary">
-                    {displayName ?? candidate.symbol}
-                  </span>
-                  {displayName && (
-                    <span className="mt-0.5 block font-mono text-xs font-medium text-text-muted">
-                      {candidate.symbol}
-                    </span>
-                  )}
-                </button>
-              </div>
-
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-text-faint md:hidden">追蹤狀態</p>
-                <span
-                  className={`mt-1 inline-flex rounded-full px-2.5 py-1 text-xs font-medium md:mt-0 ${getRepeatStatusClass(candidate.repeat_status)}`}
-                >
-                  {formatMembershipLabel(candidate)}
-                </span>
-                {formatObservationHistory(candidate) && <p className="mt-1 text-xs text-text-muted">{formatObservationHistory(candidate)}</p>}
-                {formatSignalStatus(candidate) && <p className="mt-1 text-xs text-text-secondary">{formatSignalStatus(candidate)}</p>}
-                {formatMediumTermObservation(candidate) && <p className="mt-1 text-xs text-text-secondary">{formatMediumTermObservation(candidate)}</p>}
-                <p className="mt-1 text-xs text-accent">{RESEARCH_STATUS_LABEL[candidate.research_status ?? "data_pending"]}</p>
-              </div>
-
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-text-faint md:hidden">主要分類</p>
-                <p className="mt-1 text-sm font-medium leading-snug text-text-secondary md:mt-0">
-                  {formatBucketLabel(candidate.primary_bucket)}
-                </p>
-              </div>
-
-              <div className="col-span-2 min-w-0 md:col-span-1">
-                <p className="text-xs font-medium text-text-faint md:hidden">風險</p>
-                <div className="mt-1 flex flex-wrap gap-1.5 md:mt-0">
-                  {candidate.risk_labels.length > 0 ? (
-                    candidate.risk_labels.map((risk) => (
-                      <span
-                        key={risk}
-                        className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
-                      >
-                        {formatRiskLabel(risk)}
-                      </span>
-                    ))
-                  ) : (
-                    <span className="text-xs text-text-faint">未觸發明確風險</span>
-                  )}
-                </div>
-              </div>
-
-              <div className="col-span-2 flex flex-wrap justify-end gap-2 md:col-span-1 md:flex-nowrap">
-                <button
-                  type="button"
-                  onClick={() => onSelectCandidate(candidate)}
-                  className="ui-button-primary min-h-10 px-3 text-xs"
-                >
-                  查看細節
-                </button>
-              </div>
-            </article>
-          );
-        })}
-      </div>
+      {tiers.map(({ title, first, last }) => {
+        const rows = candidates.filter(({ rank }) => rank >= first && rank <= last);
+        if (!rows.length) return null;
+        return (
+          <section key={title} className="overflow-hidden rounded-xl border border-border bg-surface-raised shadow-panel">
+            <h3 className={`border-b border-border-subtle px-4 py-2 text-sm font-semibold ${first === 1 ? "bg-accent-soft text-accent" : "bg-surface text-text-secondary"}`}>{title}</h3>
+            <div className="divide-y divide-border-subtle">
+              {rows.map(row => <CandidateRow key={row.candidate.symbol} {...row} onSelectCandidate={onSelectCandidate} />)}
+            </div>
+          </section>
+        );
+      })}
     </section>
   );
 }

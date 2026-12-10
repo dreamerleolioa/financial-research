@@ -8,7 +8,7 @@ test("Radar distinguishes a constructive medium trend from waiting for consolida
   run.candidates[0].input_snapshot.timing_status = "wait_for_consolidation";
   await installApiMocks(page, { dailyRadar: run });
   await page.goto("/daily-radar");
-  await expect(page.getByText("中期趨勢符合 · 短期等待整理", { exact: true }).first()).toBeVisible();
+  await expect(page.locator("[data-daily-radar-candidate]").getByText(/中期趨勢符合 · 短期等待整理/)).toBeVisible();
 });
 
 test("Radar separates returning membership from signal strength and shows prior dates", async ({ page }) => {
@@ -24,7 +24,7 @@ test("Radar separates returning membership from signal strength and shows prior 
   await page.goto("/daily-radar");
   await expect(page.getByText("重新列入觀察", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/上次 2026-09-24/).first()).toBeVisible();
-  await expect(page.getByText("觀察強度提升", { exact: true }).first()).toBeVisible();
+  await expect(page.locator("[data-daily-radar-candidate]").getByText(/觀察強度提升.*上次 2026-09-24/)).toBeVisible();
 });
 
 test("Radar avoids claiming a selection gap when its trading calendar is unknown", async ({ page }) => {

@@ -73,6 +73,8 @@ def fetch_institutional_flow(
     try:
         data = _r.fetch_institutional_flow(symbol=symbol, days=days)
         result = asdict(data)
+        if isinstance(result["daily_flows"], tuple):
+            result["daily_flows"] = list(result["daily_flows"])
         logger.info(
             "[fetch_institutional_flow] 成功（symbol=%s, provider=%s, flow_label=%s）",
             symbol,

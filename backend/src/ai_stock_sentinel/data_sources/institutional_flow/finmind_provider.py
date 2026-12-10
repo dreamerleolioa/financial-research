@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from datetime import date, timedelta
 
@@ -234,6 +235,8 @@ class FinMindProvider:
             flow_label=flow_label,
             source_provider=self.name,
             warnings=warnings,
+            daily_flows=inst_summary["daily_flows"],
+            data_date=inst_summary["data_date"],
         )
 
     def _fetch_dataset(self, *, dataset: str, stock_id: str, start_date: date, end_date: date) -> list[dict]:
@@ -316,37 +319,50 @@ def _investor_key(name_field: str) -> str | None:
 
 
 def _summarize_institutional_rows(rows: list[dict], days: int) -> dict:
-    from collections import defaultdict
-
     warnings: list[str] = []
-    daily: dict[str, dict[str, float]] = defaultdict(lambda: {"foreign": 0.0, "trust": 0.0, "dealer": 0.0})
     buy_totals = {"foreign": 0.0, "trust": 0.0, "dealer": 0.0}
     sell_totals = {"foreign": 0.0, "trust": 0.0, "dealer": 0.0}
     recent_dates = sorted({row.get("date", "") for row in rows if row.get("date")}, reverse=True)[:days]
-    recent_date_set = set(recent_dates)
+    daily: dict[str, dict[str, float | None]] = {day: {} for day in reversed(recent_dates)}
 
     for row in rows:
-        if row.get("date") not in recent_date_set:
+        if row.get("date") not in daily:
             continue
         key = _investor_key(str(row.get("name", "")))
         if key is None:
             continue
-        buy = _safe_float(row.get("buy", 0)) or 0
-        sell = _safe_float(row.get("sell", 0)) or 0
+        buy = _safe_float(row.get("buy"))
+        sell = _safe_float(row.get("sell"))
+        actors = daily[row["date"]]
+        previous_net = actors.get(key, 0.0)
+        if buy is None or sell is None or not math.isfinite(buy) or not math.isfinite(sell):
+            actors[key] = None
+            continue
         buy_totals[key] += buy
         sell_totals[key] += sell
-        daily[row.get("date", "")][key] += buy - sell
+        if previous_net is not None:
+            actors[key] = previous_net + (buy - sell)
 
     for key, label in {"foreign": "外資", "trust": "投信", "dealer": "自營商"}.items():
-        if buy_totals[key] == 0 and sell_totals[key] == 0:
+        if not any(key in actors for actors in daily.values()):
             warnings.append(f"FinMind: {label}欄位未找到")
 
-    daily_totals = [(dt, sum(values.values())) for dt, values in sorted(daily.items(), reverse=True)]
+    daily_flows = [
+        {
+            "date": day,
+            **{f"{actor}_net": actors[actor] / 1000 if actors.get(actor) is not None else None for actor in buy_totals},
+            "three_party_net": sum(actors.values()) / 1000 if all(actors.get(key) is not None for key in buy_totals) else None,
+        }
+        for day, actors in daily.items()
+    ]
+    daily_totals = [row["three_party_net"] for row in reversed(daily_flows)]
     consecutive_buy_days = _calc_consecutive_days(daily_totals, positive=True, max_days=days)
     consecutive_sell_days = _calc_consecutive_days(daily_totals, positive=False, max_days=days)
     net_by_actor = {key: (buy_totals[key] - sell_totals[key]) / 1000 for key in buy_totals}
 
     return {
+        "daily_flows": daily_flows,
+        "data_date": recent_dates[0] if recent_dates else None,
         "foreign_buy": buy_totals["foreign"] / 1000 if buy_totals["foreign"] else None,
         "investment_trust_buy": buy_totals["trust"] / 1000 if buy_totals["trust"] else None,
         "dealer_buy": buy_totals["dealer"] / 1000 if buy_totals["dealer"] else None,
@@ -361,9 +377,11 @@ def _summarize_institutional_rows(rows: list[dict], days: int) -> dict:
     }
 
 
-def _calc_consecutive_days(daily_totals: list[tuple[str, float]], *, positive: bool, max_days: int) -> int:
+def _calc_consecutive_days(daily_totals: list[float | None], *, positive: bool, max_days: int) -> int | None:
     count = 0
-    for _, value in daily_totals[:max_days]:
+    for value in daily_totals[:max_days]:
+        if value is None:
+            return None
         if (positive and value > 0) or (not positive and value < 0):
             count += 1
         else:

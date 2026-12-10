@@ -1,4 +1,8 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { parseAnalyzeResponse } from "../src/lib/analysisSchemas";
+import {
+  buildTechnicalIndicatorsCopyText, buildTechnicalIndicatorsNeutralPromptCopyText,
+} from "../src/lib/technicalIndicators";
 import {
   activeEtfDaily,
   authenticate,
@@ -477,6 +481,51 @@ test("Active ETF tracking rejects evidence attached to the wrong comparison date
   await expect(page.getByText("新增持股", { exact: true })).toHaveCount(0);
 });
 
+test("Packet boundary preserves missing columns, explicit zero and unknown units", () => {
+  const result = parseAnalyzeResponse({
+    ...quickAnalyzeResult, symbol_name: null,
+    snapshot: { symbol: "3661.TW", current_price: 3100, previous_close: 3000, price_limit_status: "normal", daily_bar_date: "2026-05-04" },
+    technical_indicators: { ma5: 3100, recent_ohlcv: [{ date: null, close: 3100, change_pct: 0 }] },
+    institutional_flow: { foreign_net_1d: 0, margin_delta: 30, unexpected: "internal sentinel" },
+    market_context: { relative_strength_missing_reason: "insufficient_aligned_dates" },
+    phase1_observation: null, action_plan: { action: "internal sentinel" },
+  });
+  const packet = buildTechnicalIndicatorsCopyText(result, result.snapshot);
+  expect(packet).toMatch(/^# 3661\.TW｜客觀市場資料包/);
+  expect(packet.split("\n")[1]).toMatch(/缺口：.*行情交易日/);
+  expect(packet).not.toContain("行情日 2026-05-04");
+  expect(packet).toContain("原始快照日漲跌 +3.33%");
+  expect(packet).toContain("外資 0 / —");
+  expect(packet).toContain("（單位未提供）");
+  expect(packet).toContain("融資餘額變化：30（—");
+  expect(packet).toContain("未提供（對齊交易日不足）");
+  expect(packet).toContain("| — | — | — | — | 3100.00 | 0.00% | — |");
+  expect(packet).not.toMatch(/漲停|跌停|internal sentinel|NaN|undefined|30 張/);
+  const prompt = buildTechnicalIndicatorsNeutralPromptCopyText(result, result.snapshot);
+  expect(prompt.endsWith("\n\n" + packet)).toBe(true);
+  expect(prompt).not.toMatch(/(?:RSI|BIAS|R:R)\d*\s*[<>≤≥]|否決|買進|賣出|必買|推薦/);
+});
+
+test("Packet boundary accepts legacy responses and rejects malformed new numeric columns", () => {
+  const legacy = { ...quickAnalyzeResult, technical_indicators: null, institutional_flow: undefined, market_context: null };
+  const result = parseAnalyzeResponse(legacy);
+  const packet = buildTechnicalIndicatorsCopyText(result, result.snapshot);
+  expect(packet).toContain("技術指標：資料不足");
+  expect(packet).not.toMatch(/RSI14|BIAS20/);
+  for (const invalid of [
+    { technical_indicators: { return_5d_pct: "5" } },
+    { technical_indicators: { recent_ohlcv: [{ volume_ratio_20: false }] } },
+    { market_context: { above_ma20: 1 } }, { institutional_flow: { foreign_net_5d: "0" } },
+  ]) expect(() => parseAnalyzeResponse({ ...legacy, ...invalid })).toThrow();
+});
+
+async function expectAuditRow(page: Page, label: string, value: string) {
+  const detail = page.locator("details[open]").filter({ has: page.getByText("進階技術明細與資料核對", { exact: true }) });
+  const row = detail.getByText(label, { exact: true }).locator("..");
+  await expect(row).toBeVisible();
+  await expect(row).toContainText(value);
+}
+
 test("Analyze deterministic research supports copy without retired feature requests", async ({
   page,
   context,
@@ -492,42 +541,77 @@ test("Analyze deterministic research supports copy without retired feature reque
   await page.getByRole("button", { name: "開始分析" }).click();
 
   await expect(page.getByText("世芯-KY 3661.TW", { exact: true }).first()).toBeVisible();
-  await expect(page.getByText("漲停", { exact: true })).toBeVisible();
-  await expect(page.getByText("3120（TWSE MIS 即時）", { exact: true })).toBeVisible();
-  await expect(page.getByText("行情開／高／低", { exact: true })).toBeVisible();
-  await expect(page.getByText("3075 / 3155 / 3050", { exact: true })).toBeVisible();
-  await expect(page.getByText("20／60 日均成交量", { exact: true })).toBeVisible();
-  await expect(page.getByText("2,100 / 1,800", { exact: true })).toBeVisible();
-  await expect(page.getByText("MA20 5日斜率", { exact: true })).toBeVisible();
-  await expect(page.getByText("+1.234%", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "複製技術指標摘要" }).click();
-  await expect(page.getByRole("button", { name: "複製技術指標摘要" })).toContainText("已複製");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("3661.TW");
-  await expect
-    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toContain("行情開／高／低：3075 / 3155 / 3050");
-  await expect
-    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toContain("20／60 日均成交量：2,100 / 1,800");
-  await expect
-    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toContain("現價：3120（TWSE MIS 即時）（漲停）");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("MA20 5日斜率：+1.234%");
-  await expect(page.getByText("MACD 柱體單日增減", { exact: true })).toBeVisible();
-  await expect(page.getByText("+0.167", { exact: true })).toBeVisible();
-  await expect(page.getByText("+13,535,774", { exact: true })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("indicator-comparisons.png"), fullPage: true });
-  const indicatorCopy = await page.evaluate(() => navigator.clipboard.readText());
-  expect(indicatorCopy).toContain("MACD 柱體 3日淨變化／股價：-0.0456%");
-  expect(indicatorCopy).toContain("MACD 柱體單日增減：+0.167");
-  expect(indicatorCopy).toContain("MACD 三日分類資料日：2026-07-15");
-  expect(indicatorCopy).toContain("OBV 起算日（首筆歸零）：2025-07-17");
-  expect(indicatorCopy).toContain("OBV 單日增減（同序列）：+13,535,774");
-  expect(indicatorCopy).toContain("勿跨摘要相減");
-  expect(indicatorCopy).not.toContain("3日斜率");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).not.toContain("波動狀態");
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).not.toContain("訊號衝突");
+  const panel = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "技術指標摘要" }) });
+  await expect(panel.getByText("漲停", { exact: true }).first()).toBeVisible();
+  await expect(panel.getByRole("region", { name: "關鍵價位座標條" })).toContainText("前20日支撐");
+  const map = panel.getByRole("region", { name: "關鍵價位座標條" });
+  await expect(map).toContainText("AVWAP（20日突破）");
+  await expect(map).toContainText("3090.00");
+  for (const title of ["價位結構與短／中波段位階", "動能與波動", "量能與近 10 日價量", "台股籌碼與大盤環境", "基本面估值與資料邊界"]) {
+    await expect(panel.getByRole("heading", { name: title })).toBeVisible();
+  }
+  const bars = panel.getByRole("table", { name: "近 10 交易日價量序列" });
+  await expect(bars.getByRole("row")).toHaveCount(11);
+  await expect(bars.getByRole("row").nth(1).getByRole("cell").nth(1)).toHaveText("—");
+  const disclosure = panel.locator("details").filter({ has: page.getByText("進階技術明細與資料核對", { exact: true }) });
+  await expect(disclosure).toHaveJSProperty("open", false);
+  await expect(panel.getByText("MACD 柱體單日增減", { exact: true })).toBeHidden();
+  const copy = panel.getByRole("button", { name: "複製客觀資料包" });
+  await copy.click();
+  await expect(panel.getByRole("status")).toHaveText("已複製客觀資料包");
+  const packet = await page.evaluate(() => navigator.clipboard.readText());
+  expect(packet.split("\n").length).toBeLessThanOrEqual(38);
+  expect(packet).toMatch(/^# 3661\.TW 世芯-KY｜客觀市場資料包\n- 資料狀態：收盤快照（指標日K截至 2026-07-16，已收盤確認）/);
+  for (const fact of [
+    "TWSE MIS（3120）（漲停）", "個股近 20 日相對大盤：+4.20%", "TAIEX 23120.00",
+    "現價：3120（TWSE MIS 即時）（漲停）", "行情開／高／低 3075 / 3155 / 3050",
+    "20／60 日均成交量 2,100 / 1,800", "5日斜率 +1.234%", "區間漲跌：5日 +3.10%",
+    "BIAS20 +2.99%", "RSI14：61.00", "3日變化 多方動能收斂", "2026-07-03 | — |",
+    "| 日期 | 開 | 高 | 低 | 收 | 漲跌% | 量/20均 |", "| 2026-07-16 |", "0.00% | 1.13x",
+    "外資 120 / 450（連買 3 日）", "近1日 / 近5日（張）", "投信 0 / 30", "自營 -15 / —",
+    "融資餘額變化：-15 張（-1.20%", "PE 64.58（歷史分位 71.00%）", "殖利率 1.52%",
+    "千張大戶：持股 71.80%｜週變動 +0.32 pp（資料日 2026-07-10）", "60日大量 —",
+    "資料邊界：本資料包不含新聞、財報／法說日程、除權息與處置股公告。",
+  ]) expect(packet).toContain(fact);
+  expect(packet).not.toMatch(/波動狀態|訊號衝突|3日斜率|技術分|訊號分數|technical_profile|confidence_score|action_plan|推薦|否決|買進|賣出|勿跨摘要相減/);
 
+  await panel.getByRole("button", { name: "複製數據＋中立提問框" }).click();
+  await expect(panel.getByRole("status")).toHaveText("已複製數據＋中立提問框");
+  const prompt = await page.evaluate(() => navigator.clipboard.readText());
+  expect(prompt).toBe([
+    "請僅依據以下客觀資料分析，不可捏造未提供的事件或數據。",
+    "請區分「短波段（5–10 日）」與「中波段（20–60 日）」視角，分別整理：",
+    "(1) 正面結構證據", "(2) 主要風險與反面理由", "(3) 關鍵攻防價位與觀察條件",
+    "(4) 需自行確認的外部事件風險", "", packet,
+  ].join("\n"));
+
+  for (const width of [320, 375, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 812 });
+    for (const opened of [false, true]) {
+      if (await disclosure.evaluate(node => (node as HTMLDetailsElement).open) !== opened) {
+        await disclosure.locator("summary").click();
+      }
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), `width ${width}, expanded ${opened}`).toBeLessThanOrEqual(width);
+    }
+  }
+  await expectAuditRow(page, "行情開／高／低", "3075 / 3155 / 3050");
+  await expectAuditRow(page, "20／60 日均成交量", "2,100 / 1,800");
+  await expectAuditRow(page, "MA20 5日斜率", "+1.234%");
+  await expectAuditRow(page, "MACD 動能變化（3日）", "-0.0456%");
+  await expectAuditRow(page, "MACD 柱體單日增減", "+0.167");
+  await expectAuditRow(page, "MACD 三日分類資料日", "2026-07-15");
+  await expectAuditRow(page, "OBV 起算日（首筆歸零）", "2025-07-17");
+  await expectAuditRow(page, "OBV 單日增減（同序列）", "+13,535,774");
+  await expectAuditRow(page, "OBV 比較說明", "勿跨摘要相減");
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
+    value: { writeText: async () => { throw new Error("clipboard unavailable"); } },
+  }));
+  for (const [button, status] of [
+    ["複製客觀資料包", "客觀資料包複製失敗"], ["複製數據＋中立提問框", "數據＋中立提問框複製失敗"],
+  ]) {
+    await panel.getByRole("button", { name: button }).click();
+    await expect(panel.getByRole("status")).toHaveText(status);
+  }
   await expect(page.getByRole("button", { name: /加入持股|加入關注/ })).toHaveCount(0);
 
 });
@@ -587,10 +671,17 @@ test("Daily Radar detail drawer traps focus and restores it on Escape", async ({
   await openDrawerButton.click();
 
   const drawer = page.getByRole("dialog", { name: "台積電 · 2330.TW" });
+  await expect(drawer).toHaveAttribute("aria-modal", "true");
   await expect(drawer).toBeVisible();
   await expect(page.getByRole("button", { name: "關閉候選追蹤細節" })).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  await expect(page.getByRole("link", { name: "前往單股完整分析" })).toBeFocused();
+  const analysisLink = drawer.getByRole("link", { name: "前往單股完整分析" });
+  await expect(analysisLink).toBeFocused();
+  await expect(analysisLink).toHaveAttribute("href", "/analyze?symbol=2330.TW");
+  await page.keyboard.press("Shift+Tab");
+  await expect(drawer.getByText("資料與規則細節", { exact: true })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(analysisLink).toBeFocused();
 
   await page.keyboard.press("Escape");
   await expect(drawer).toBeHidden();
@@ -642,13 +733,13 @@ test("Legacy indicator summaries leave unavailable comparisons unknown", async (
   await page.goto("/analyze");
   await page.getByRole("textbox", { name: "股票代碼" }).fill("3661.TW");
   await page.getByRole("button", { name: "開始分析" }).click();
-  await page.getByRole("button", { name: "複製技術指標摘要" }).click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText()))
-    .toContain("OBV 單日增減（同序列）：資料不足");
-  const copy = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copy).toContain("MACD 柱體單日增減：資料不足");
-  expect(copy).toContain("OBV 起算日（首筆歸零）：資料不足");
-  expect(copy).toContain("指標資料日／前一交易日：資料不足 / 資料不足");
+  await page.getByRole("button", { name: "複製客觀資料包" }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("近 10 交易日價量序列：資料不足");
+  await page.getByText("進階技術明細與資料核對", { exact: true }).click();
+  await expectAuditRow(page, "OBV 單日增減（同序列）", "資料不足");
+  await expectAuditRow(page, "MACD 柱體單日增減", "資料不足");
+  await expectAuditRow(page, "OBV 起算日（首筆歸零）", "資料不足");
+  await expectAuditRow(page, "指標資料日／前一交易日", "資料不足 / 資料不足");
 });
 
 test("Indicator provenance keeps historical dates and full calculation precision", async ({ page, context }) => {
@@ -676,25 +767,25 @@ test("Indicator provenance keeps historical dates and full calculation precision
   await page.goto("/analyze");
   await page.getByRole("textbox", { name: "股票代碼" }).fill("3661.TW");
   await page.getByRole("button", { name: "開始分析" }).click();
-  await page.getByRole("button", { name: "複製技術指標摘要" }).click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("行情時間：2026-09-07 10:15:23 +08:00");
-  const copy = await page.evaluate(() => navigator.clipboard.readText());
-  expect(copy).toContain("行情開／高／低：—");
-  expect(copy).toContain("指標所屬交易日：2026-09-04");
-  expect(copy).toContain("不同交易日；日線指標未以所列現價重算");
-  expect(copy).toContain("2405.12 / 2403.25 / 2300.77");
-  expect(copy).toContain("2450.00 / 距離 +0.41%");
-  expect(copy).toContain("布林通道位階：高於上軌");
-  expect(copy).toContain("高於唐奇安上緣");
-  expect(copy).toContain("已收盤確認");
-  expect(copy).not.toContain("盤中單日增減尚未定案");
-  expect(copy).toContain("行情狀態：盤中快照");
-  expect(copy).toContain("指標狀態：完整日線收盤");
+  await page.getByRole("button", { name: "複製客觀資料包" }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain("資料狀態：盤中快照（指標日K截至 2026-09-04，已收盤確認）");
+  const packet = await page.evaluate(() => navigator.clipboard.readText());
+  expect(packet).toContain("行情日 2026-09-07，未納入日K重算");
+  expect(packet).toContain("60日低點 2450.00（距離 +0.41%）");
+  expect(packet).not.toContain("盤中單日增減尚未定案");
+  await page.getByText("進階技術明細與資料核對", { exact: true }).click();
+  await expectAuditRow(page, "行情時間", "2026-09-07 10:15:23 +08:00");
+  await expectAuditRow(page, "行情開／高／低", "—");
+  await expectAuditRow(page, "指標所屬交易日", "2026-09-04");
+  await expectAuditRow(page, "行情／指標日期核對", "不同交易日；日線指標未以所列現價重算");
+  await expectAuditRow(page, "均線 MA5/20/60", "2405.12 / 2403.25 / 2300.77");
+  await expectAuditRow(page, "布林通道", "高於上軌");
+  await expectAuditRow(page, "唐奇安通道", "高於唐奇安上緣");
+  await expectAuditRow(page, "指標狀態", "完整日線收盤");
 });
 
 for (const [price, position] of [[2500, "高於唐奇安上緣"], [2460, "觸及唐奇安上緣，尚未突破"], [2400, "現價位於唐奇安通道內"], [2300, "觸及唐奇安下緣，尚未跌破"], [2200, "低於唐奇安下緣"]] as const) {
-  test(`Undated quote ${price} separates Donchian position from event`, async ({ page, context }) => {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  test(`Undated quote ${price} separates Donchian position from event`, async ({ page }) => {
     await authenticate(page);
     await installApiMocks(page, { analyzeResult: {
       ...quickAnalyzeResult, is_final: false,
@@ -713,15 +804,40 @@ for (const [price, position] of [[2500, "高於唐奇安上緣"], [2460, "觸及
     await page.goto("/analyze");
     await page.getByRole("textbox", { name: "股票代碼" }).fill("3661.TW");
     await page.getByRole("button", { name: "開始分析" }).click();
-    await page.getByRole("button", { name: "複製技術指標摘要" }).click();
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(`唐奇安通道位階：${position}`);
-    const copy = await page.evaluate(() => navigator.clipboard.readText());
-    expect(copy).toContain("突破事件：無法確認（行情交易日未知）");
-    expect(copy).toContain("單日增減 +3.223 已收盤確認");
-    expect(copy).toContain("MACD 三交易日前柱體（同序列）：1.500");
-    expect(copy).toContain("MACD 三日淨變化：+1.747");
-    expect(copy).toContain("OBV 比較起日收盤價：2400.00");
-    expect(copy).toContain("OBV 比較窗淨變化：+500");
-    expect(copy).toContain("(MA20[t] / MA20[t-5] - 1) × 100%");
+    await page.getByText("進階技術明細與資料核對", { exact: true }).click();
+    await expectAuditRow(page, "唐奇安通道", position);
+    await expectAuditRow(page, "突破事件", "無法確認（行情交易日未知）");
+    await expectAuditRow(page, "MACD 比較說明", "單日增減 +3.223 已收盤確認");
+    await expectAuditRow(page, "MACD 三交易日前柱體（同序列）", "1.500");
+    await expectAuditRow(page, "MACD 三日淨變化", "+1.747");
+    await expectAuditRow(page, "OBV 比較起日收盤價", "2400.00");
+    await expectAuditRow(page, "OBV 比較窗淨變化", "+500");
+    await expectAuditRow(page, "MA20 5日斜率公式", "(MA20[t] / MA20[t-5] - 1) × 100%");
+  });
+}
+
+for (const source of ["unavailable", "realtime"] as const) {
+  test(`Zero snapshot volume with ${source} source in panel, copy and audit`, async ({ page, context }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await authenticate(page);
+    await installApiMocks(page, { analyzeResult: {
+      ...quickAnalyzeResult,
+      snapshot: { ...quickAnalyzeResult.snapshot, volume: 0, volume_source: source },
+    } });
+    await page.goto("/analyze");
+    await page.getByRole("textbox", { name: "股票代碼" }).fill("3661.TW");
+    await page.getByRole("button", { name: "開始分析" }).click();
+    const available = source === "realtime";
+    const ratio = available ? "0.00x / 0.00x" : "— / —";
+    await expect(page.getByText(`量／全日均量 ${ratio}`, { exact: false }).first()).toBeVisible();
+    await page.getByRole("button", { name: "複製客觀資料包" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain(`量／全日均量 ${ratio}`);
+    const packet = await page.evaluate(() => navigator.clipboard.readText());
+    expect(packet).toContain(available ? "成交量：0 股" : "成交量：資料不足");
+    const gaps = packet.split("\n")[1].split("缺口：")[1].split("、");
+    expect(gaps.includes("成交量")).toBe(!available);
+    await page.getByText("進階技術明細與資料核對", { exact: true }).click();
+    await expectAuditRow(page, "成交量", available ? "0" : "—");
+    await expectAuditRow(page, "快照成交量／20日完整日均量", available ? "0.00 倍" : "—");
   });
 }

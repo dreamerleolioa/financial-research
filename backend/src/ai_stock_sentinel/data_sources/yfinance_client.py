@@ -103,6 +103,8 @@ class YFinanceCrawler:
             }))
             raise
 
+        recent_opens = []
+        recent_open_dates = []
         recent_closes = []
         recent_close_dates = []
         recent_highs = []
@@ -118,6 +120,10 @@ class YFinanceCrawler:
             recent_close_dates = _history_dates(close_series.index)
             if recent_close_dates:
                 data_dates["ohlcv"] = recent_close_dates[-1]
+        if not history.empty and "Open" in history.columns:
+            open_series = history["Open"].dropna()
+            recent_opens = [float(value) for value in open_series.tolist()]
+            recent_open_dates = _history_dates(open_series.index)
         if not history.empty and "High" in history.columns:
             high_series = history["High"].dropna()
             recent_highs = [float(value) for value in high_series.tolist()]
@@ -151,6 +157,8 @@ class YFinanceCrawler:
             day_high=day_high,
             day_low=day_low,
             volume=volume,
+            recent_opens=recent_opens,
+            recent_open_dates=recent_open_dates,
             recent_closes=recent_closes,
             fetched_at=quote_observed_at,
             history_source="yfinance",

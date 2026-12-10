@@ -49,6 +49,19 @@ class TechnicalIndicators(BaseModel):
     obv_change_1d: float | None = None
     obv_start_date: str | None = None
 
+    rsi14: float | None = None
+    bias20: float | None = None
+    return_5d_pct: float | None = None
+    return_10d_pct: float | None = None
+    return_20d_pct: float | None = None
+    return_60d_pct: float | None = None
+    distance_to_prior_low_20d_pct: float | None = None
+    distance_to_prior_low_20d_atr: float | None = None
+    distance_to_prior_high_20d_pct: float | None = None
+    range_position_60d_pct: float | None = None
+    distance_to_high_60d_pct: float | None = None
+    recent_ohlcv: list[dict[str, Any]] | None = None
+
     ma5: float | None = None
     ma20: float | None = None
     ma60: float | None = None
@@ -118,6 +131,8 @@ class AnalyzeResponse(BaseModel):
     data_confidence: int | None = None
     signal_confidence: int | None = None
     action_plan_tag: str | None = None
+    institutional_flow: dict[str, Any] | None = None
+    market_context: dict[str, Any] | None = None
     institutional_flow_label: str | None = None
     sentiment_label: str | None = None
     action_plan: dict[str, Any] | None = None

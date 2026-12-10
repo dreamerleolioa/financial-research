@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
+from datetime import date
 from dataclasses import asdict as _asdict, is_dataclass
 from typing import Any
 
@@ -154,6 +156,7 @@ def build_response_from_cache(
     if full_result:
         try:
             resp = AnalyzeResponse.model_validate(full_result)
+            resp.institutional_flow = _build_public_institutional_flow(resp.institutional_flow)
             resp.is_final = hit.is_final
             resp.intraday_disclaimer = hit.intraday_disclaimer
             resp.strategy_version = hit.strategy_version
@@ -217,6 +220,9 @@ def _hydrate_cached_technical_payload(
             # 快取的現值也一起更新，避免新前值與舊累積起點混用。
             for field in (
                 *INDICATOR_COMPARISON_FIELDS,
+                "rsi14", "bias20", "return_5d_pct", "return_10d_pct", "return_20d_pct", "return_60d_pct",
+                "distance_to_prior_low_20d_pct", "distance_to_prior_low_20d_atr", "distance_to_prior_high_20d_pct",
+                "range_position_60d_pct", "distance_to_high_60d_pct", "recent_ohlcv",
                 "donchian_upper", "donchian_lower", "donchian_mid", "donchian_width_pct", "donchian_position",
                 "prior_high_20d", "prior_low_20d",
                 "macd_line", "macd_signal", "macd_hist", "macd_hist_pct", "macd_bias",
@@ -278,6 +284,83 @@ def display_symbol_name(
         return normalized_name
     resolved_name = symbol_name_resolver(normalized_symbol) if symbol_name_resolver else None
     return resolved_name or normalized_name or None
+
+
+def _dated_flow_rows(flow: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = flow.get("daily_flows")
+    if not isinstance(rows, (list, tuple)):
+        return []
+    by_date = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return []
+        day = row.get("date") or row.get("data_date")
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except (TypeError, ValueError):
+            return []
+        if day in by_date:
+            return []
+        by_date[day] = {**row, "date": day}
+    ordered = [by_date[day] for day in sorted(by_date, reverse=True)]
+    if ordered and flow.get("data_date") and flow["data_date"] != ordered[0]["date"]:
+        return []
+    return ordered
+
+
+def _flow_number(value: Any) -> float | int | None:
+    if isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return None
+
+
+def _buy_streak(values: list[float | int | None]) -> int | None:
+    for days, value in enumerate(values):
+        if value is None:
+            return None
+        if value <= 0:
+            return days
+    return len(values) if values else None
+
+
+def _build_public_institutional_flow(flow: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not flow or "error" in flow:
+        return None
+    rows = _dated_flow_rows(flow)
+    provider = flow.get("source_provider") or flow.get("provider")
+    # FinMind converts shares to lots. The OpenAPI adapters pass through raw
+    # fields without unit metadata, so only use an explicitly supplied unit there.
+    unit = flow.get("unit") or ("lots" if provider == "FinMind" else None)
+    public = {
+        "provider": provider, "unit": unit, "period_days": flow.get("period_days"),
+        "data_date": flow.get("data_date") or (rows[0]["date"] if rows else None),
+        "flow_label": flow.get("flow_label"),
+    }
+    numbers = {key: _flow_number(flow.get(key)) for key in (
+        "consecutive_buy_days", "consecutive_sell_days", "margin_delta", "margin_balance_delta_pct",
+        "short_delta", "short_balance_delta_pct", "securities_lending_delta",
+    )}
+    for actor in ("foreign", "trust", "dealer", "three_party"):
+        key = f"{actor}_net"
+        total = _flow_number(flow.get(key))
+        if total is None:
+            total = _flow_number(flow.get(f"{key}_cumulative"))
+        numbers[key] = total
+        values = [_flow_number(row.get(key)) for row in rows]
+        for period in (1, 5):
+            field = f"{key}_{period}d"
+            net = _flow_number(flow.get(field))
+            window = values[:period]
+            if net is None and len(window) == period and all(v is not None for v in window):
+                net = _flow_number(sum(window))
+            if net is None and not rows and period == 1 and flow.get("period_days") == 1:
+                net = total
+            numbers[field] = net
+        if actor in ("foreign", "trust"):
+            field = f"{actor}_consecutive_buy_days"
+            days = _flow_number(flow.get(field))
+            numbers[field] = days if days is not None else _buy_streak(values)
+    return {**public, **numbers} if any(v is not None for v in numbers.values()) else None
 
 
 def build_response(
@@ -378,6 +461,7 @@ def build_response(
         signal_confidence=result.get("signal_confidence"),
         action_plan_tag=result.get("action_plan_tag"),
         institutional_flow_label=institutional_flow_label,
+        institutional_flow=_build_public_institutional_flow(inst_flow),
         sentiment_label=sentiment_label,
         action_plan=action_plan,
         risk_state=analyze_risk_language["risk_state"],

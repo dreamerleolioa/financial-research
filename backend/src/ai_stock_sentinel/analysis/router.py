@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Mapping
 from datetime import date, datetime, time as _time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.analysis.adapters.graph_runner import build_graph_singleton, invoke_graph
@@ -46,6 +48,7 @@ from ai_stock_sentinel.analysis.schemas import (
     TechnicalIndicators,
 )
 from ai_stock_sentinel.auth.dependencies import get_current_user
+from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 from ai_stock_sentinel.chip_stability_context import (
     chip_stability_context_from_weekly_major_holders,
     weekly_major_holders_projection_by_symbol,
@@ -54,7 +57,9 @@ from ai_stock_sentinel.clock import TAIPEI_TZ, today_taipei
 from ai_stock_sentinel.data_sources.symbol_metadata import resolve_symbol_name
 from ai_stock_sentinel.data_sources.taiwan_price_limits import fetch_taiwan_price_limits_with_deadline
 from ai_stock_sentinel.data_sources.yfinance_client import check_symbol_exists
-from ai_stock_sentinel.db.models import StockAnalysisCache, StockRawData
+from ai_stock_sentinel.db.models import (
+    DailyRadarPreparedRun, DailyRadarRun, RadarInputManifest, RadarRunInput, StockAnalysisCache, StockRawData,
+)
 from ai_stock_sentinel.db.session import get_db
 from ai_stock_sentinel.phase1_avwap.projection import read_phase1_observation_for_analyze as _read_phase1_observation_for_analyze
 from ai_stock_sentinel.services.history_loader import (
@@ -299,6 +304,118 @@ def _with_phase1_observation(
     return response
 
 
+def _read_market_context(db: Session) -> dict | None:
+    # A published run stores its frozen inputs in the linked manifest.
+    context = RadarInputManifest.payload["inputs"]["market_context"]
+    published = (
+        select(context)
+        .select_from(DailyRadarRun)
+        .join(RadarRunInput, RadarRunInput.run_id == DailyRadarRun.id)
+        .join(RadarInputManifest, RadarInputManifest.id == RadarRunInput.manifest_id)
+        .where(DailyRadarRun.market == "TW", public_run_predicate(), context["market"].as_string().is_not(None))
+        .order_by(DailyRadarRun.run_date.desc(), DailyRadarRun.id.desc())
+        .limit(1)
+    )
+    with db.no_autoflush:
+        stored = db.scalar(published)
+        if isinstance(stored, dict):
+            return stored
+        prepared = DailyRadarPreparedRun
+        return db.scalar(
+            select(prepared.market_context)
+            .where(
+                prepared.market == "TW",
+                ~exists().where(
+                    DailyRadarRun.market == prepared.market,
+                    DailyRadarRun.run_date == prepared.run_date,
+                    DailyRadarRun.status == "invalidated",
+                ),
+                prepared.market_context.is_not(None),
+                prepared.market_context["market"].as_string().is_not(None),
+            )
+            .order_by(prepared.run_date.desc(), prepared.id.desc()).limit(1)
+        )
+
+
+def _dated_prices(dates: list, closes: list) -> dict[str, float | None]:
+    if len(dates) != len(closes):
+        return {}
+    prices = {}
+    for day, value in zip(dates, closes):
+        try:
+            day = date.fromisoformat(day).isoformat()
+        except (TypeError, ValueError):
+            continue
+        if day in prices:
+            return {}
+        price = _number_or_none(value)
+        # Keep the date even when its price is missing. Dropping it would move
+        # the endpoints backwards and silently report a different 20-day window.
+        prices[day] = price if price is not None and math.isfinite(price) else None
+    return prices
+
+
+def _return_pct(end: Any, start: Any) -> float | None:
+    start, end = _number_or_none(start), _number_or_none(end)
+    if any(p is None or not math.isfinite(p) or p <= 0 for p in (start, end)):
+        return None
+    change = (end / start - 1) * 100
+    return change if math.isfinite(change) else None
+
+
+def _market_relative_strength(snapshot: dict, benchmark: dict) -> dict[str, Any]:
+    result = dict.fromkeys((
+        "stock_return_20d_pct", "benchmark_return_20d_pct", "relative_strength_20d_pct",
+        "aligned_window_start", "aligned_window_end", "relative_strength_missing_reason",
+    ))
+    history = benchmark.get("price_history")
+    if not isinstance(history, list) or not history:
+        result["relative_strength_missing_reason"] = "benchmark_history_missing"
+        return result
+    rows = [row for row in history if isinstance(row, dict)]
+    bench = _dated_prices([r.get("date") for r in rows], [r.get("close") for r in rows])
+    stock = _dated_prices(snapshot.get("recent_close_dates") or [], snapshot.get("recent_closes") or [])
+    dates = sorted(stock.keys() & bench.keys())
+    if len(dates) < 21:
+        result["relative_strength_missing_reason"] = "insufficient_aligned_dates"
+        return result
+    start, end = dates[-21], dates[-1]
+    stock_return = _return_pct(stock[end], stock[start])
+    bench_return = _return_pct(bench[end], bench[start])
+    if stock_return is None or bench_return is None or not math.isfinite(stock_return - bench_return):
+        result["relative_strength_missing_reason"] = "invalid_window_prices"
+        return result
+    result.update(
+        stock_return_20d_pct=round(stock_return, 2),
+        benchmark_return_20d_pct=round(bench_return, 2),
+        relative_strength_20d_pct=round(stock_return - bench_return, 2),
+        aligned_window_start=start, aligned_window_end=end,
+    )
+    return result
+
+
+def _with_market_context(response: AnalyzeResponse, db: Session, *, symbol: str) -> AnalyzeResponse:
+    response.market_context = None
+    try:
+        context = _read_market_context(db)
+        market = context.get("market") if isinstance(context, dict) else None
+        if not isinstance(market, dict) or not market:
+            logger.warning("market_context_missing", extra={"symbol": symbol})
+            return response
+        projected = {key: market.get(key) for key in (
+            "index_symbol", "data_date", "freshness", "regime", "close", "previous_close", "ma20",
+            "ma60", "above_ma20", "above_ma60", "volatility_state", "market_risk_flags",
+        )}
+        change = _return_pct(market.get("close"), market.get("previous_close"))
+        projected["daily_change_pct"] = round(change, 2) if change is not None else None
+        benchmark = context.get("benchmark")
+        projected.update(_market_relative_strength(response.snapshot, benchmark if isinstance(benchmark, dict) else {}))
+        response.market_context = projected
+    except Exception as exc:
+        logger.warning("market_context_read_failed", extra={"symbol": symbol, "error_type": type(exc).__name__})
+    return response
+
+
 def _with_analyze_response_contexts(
     response: AnalyzeResponse,
     db: Session,
@@ -313,12 +430,13 @@ def _with_analyze_response_contexts(
         symbol=symbol,
         consumer=SHARED_CONTEXT_CONSUMER_ANALYZE,
     )
-    return _with_phase1_observation(
+    response = _with_phase1_observation(
         response,
         db,
         user_id=user_id,
         symbol=symbol,
     )
+    return _with_market_context(response, db, symbol=symbol)
 
 
 def _with_price_limit_context(response: AnalyzeResponse, *, symbol: str) -> AnalyzeResponse:
