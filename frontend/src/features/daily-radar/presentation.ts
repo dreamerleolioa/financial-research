@@ -70,10 +70,10 @@ const PHASE1_AVWAP_ANCHOR_REFERENCE_LABEL: Record<string, string> = {
 };
 
 const RUN_STATUS_LABEL: Record<DailyRadarRunStatus, string> = {
-  completed: "掃描完成",
-  running: "掃描中",
+  completed: "已完成",
+  running: "更新中",
   failed: "掃描未完成",
-  stale_data: "資料需留意",
+  stale_data: "資料落後",
 };
 
 const RUN_STATUS_HELPER: Record<DailyRadarRunStatus, string> = {
@@ -82,14 +82,6 @@ const RUN_STATUS_HELPER: Record<DailyRadarRunStatus, string> = {
   failed: "本次掃描流程未完成",
   stale_data: "部分資料日期落後掃描日",
 };
-
-export function sortDailyRadarCandidates(candidates: DailyRadarCandidate[]): DailyRadarCandidate[] {
-  return [...candidates].sort((a, b) => {
-    const scoreDelta = b.observation_score - a.observation_score;
-    if (scoreDelta !== 0) return scoreDelta;
-    return a.symbol.localeCompare(b.symbol);
-  });
-}
 
 export function getBucketCounts(candidates: DailyRadarCandidate[]): Record<DailyRadarBucket, number> {
   return DAILY_RADAR_BUCKETS.reduce(
@@ -461,7 +453,7 @@ export function getBucketInvalidationHint(bucket: DailyRadarBucket): string {
   }
 }
 
-function toFiniteNumber(value: unknown): number | null {
+export function toFiniteNumber(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value !== "string" || value.trim() === "") return null;
   const parsed = Number(value);
@@ -493,6 +485,12 @@ function getRuleNumber(rule: DailyRadarMatchedRule, key: string): string | null 
 
 function getMatchedRuleSummary(rule: DailyRadarMatchedRule): string {
   switch (rule.rule_id) {
+    case "institutional_consecutive_flow":
+    case "institutional_multi_day_flow":
+    case "institutional_early_flow": {
+      const days = getRuleNumber(rule, "days");
+      return days ? `法人連續累積 ${days} 日` : rule.label;
+    }
     case "support_retest_reclaimed_area": {
       const close = getRuleNumber(rule, "close");
       const support = getRuleNumber(rule, "support_level");
@@ -532,7 +530,14 @@ function getMatchedRuleSummary(rule: DailyRadarMatchedRule): string {
 }
 
 export function getCandidateReasonHighlights(candidate: DailyRadarCandidate): string[] {
-  const summaries = candidate.matched_rules.map(getMatchedRuleSummary);
+  // One response can include matches from multiple buckets, in bucket enumeration order.
+  const prefix = {
+    institutional_accumulation: "institutional_", price_volume_strengthening: "price_volume_",
+    bottoming_reversal: "bottoming_", support_retest: "support_retest_",
+  }[candidate.primary_bucket];
+  const primary = candidate.matched_rules.filter(rule => rule.rule_id.startsWith(prefix));
+  const summaries = [...primary, ...candidate.matched_rules].map(getMatchedRuleSummary)
+    .filter((summary) => typeof summary === "string" && /[\p{Script=Han}]/u.test(summary) && !summary.includes("_"));
   return Array.from(new Set(summaries)).slice(0, 3);
 }
 
@@ -575,7 +580,7 @@ export function getCandidateWatchItems(candidate: DailyRadarCandidate): string[]
 
 export function getBackgroundContextUse(label: DailyRadarBackgroundContextLabel): string {
   if (label.freshness === "missing") {
-    return "這次沒有可用資料，只保留資料缺口，不影響排序。";
+    return "這次沒有可用的背景資料。";
   }
   if (label.freshness === "stale") {
     return "可作為背景參考，但日期偏舊，不能當成最新訊號。";
@@ -589,7 +594,7 @@ export function getBackgroundContextUse(label: DailyRadarBackgroundContextLabel)
     case "full_margin":
       return "用來確認融資是否同步擴張、券資是否出現擁擠。";
     default:
-      return "用來補充背景脈絡與資料品質，不參與每日排序。";
+      return "用來補充背景脈絡與資料品質。";
   }
 }
 
@@ -655,6 +660,7 @@ export function formatTraceValue(
 
 const FOCUSABLE_ELEMENT_SELECTOR = [
   "a[href]",
+  "details > summary:first-of-type",
   "button:not([disabled])",
   "textarea:not([disabled])",
   "input:not([disabled])",
@@ -721,7 +727,7 @@ export function getPhase1AvwapDisplayAnchors(context: DailyRadarPhase1AvwapConte
   anchorDate?: string | null;
   estimated?: boolean;
 }> {
-  const entries = Object.entries(context.anchors ?? {}).filter(([, anchor]) => anchor.available !== false);
+  const entries = Object.entries(context.anchors ?? {}).filter(([, anchor]) => isTraceRecord(anchor) && anchor.available !== false);
   const priority: Map<string, number> = new Map(PHASE1_AVWAP_ANCHOR_ORDER.map((key, index) => [key, index]));
 
   return entries
@@ -751,4 +757,73 @@ export function formatMediumTermObservation(candidate: DailyRadarCandidate): str
     : context.trend_status === "weak" ? "中期趨勢條件未齊" : "中期趨勢資料不足";
   return candidate.input_snapshot.timing_status === "wait_for_consolidation"
     ? `${trend} · 短期等待整理` : trend;
+}
+
+export function traceRecord(value: unknown): Record<string, unknown> {
+  return isTraceRecord(value) ? value : {};
+}
+
+function firstFinite(...values: unknown[]): number | null {
+  for (const value of values) {
+    const number = toFiniteNumber(value);
+    if (number !== null) return number;
+  }
+  return null;
+}
+
+export function relativeChangePct(value: number | null, reference: number | null) {
+  return value !== null && reference !== null && reference > 0
+    ? (value - reference) / reference * 100 : null;
+}
+
+export function getCandidateQuote(candidate: DailyRadarCandidate) {
+  const snapshot = candidate.input_snapshot;
+  const ohlcv = traceRecord(snapshot.ohlcv);
+  const indicators = traceRecord(snapshot.indicators);
+  const profile = traceRecord(snapshot.technical_profile);
+  const close = firstFinite(ohlcv.close, snapshot.current_price);
+  const previous = firstFinite(ohlcv.previous_close, snapshot.previous_close);
+  const volume = toFiniteNumber(ohlcv.volume);
+  const average = toFiniteNumber(ohlcv.avg_volume_20);
+  const profileVolume = traceRecord(traceRecord(profile.primary_score_inputs).volume_ratio);
+  const volumeRatio = firstFinite(indicators.volume_ratio, profile.volume_ratio, profileVolume.value, ohlcv.volume_ratio)
+    ?? (volume !== null && average !== null && average > 0 ? volume / average : null);
+  return {
+    close, volumeRatio,
+    changePct: relativeChangePct(close, previous) ?? firstFinite(ohlcv.change_pct, snapshot.change_pct),
+  };
+}
+
+export function getPriceMapPoints(candidate: DailyRadarCandidate) {
+  const snapshot = candidate.input_snapshot;
+  const indicators = traceRecord(snapshot.indicators);
+  const profile = traceRecord(snapshot.technical_profile);
+  const close = getCandidateQuote(candidate).close;
+  const context = getPhase1AvwapContext(candidate);
+  const anchors = context && context.freshness !== "missing" && !context.missing_reason ? context.anchors : {};
+  const avwap = [anchors.breakout_20d, ...Object.values(anchors)]
+    .filter(anchor => isTraceRecord(anchor) && anchor.available !== false)
+    .map(anchor => toFiniteNumber(anchor.avwap))
+    .find(price => price !== null && price > 0) ?? null;
+  const prices = {
+    支撐價: firstFinite(indicators.prior_low_20d, snapshot.prior_low_20d, profile.prior_low_20d,
+      indicators.support_level, indicators.support, indicators.low_20d, snapshot.low_20d, profile.low_20d),
+    現價: close,
+    MA20: firstFinite(indicators.ma20, profile.ma20),
+    AVWAP: avwap,
+    壓力價: firstFinite(indicators.prior_high_20d, snapshot.prior_high_20d, profile.prior_high_20d,
+      indicators.resistance_level, indicators.resistance, indicators.high_20d, snapshot.high_20d, profile.high_20d),
+  };
+  return Object.entries(prices).flatMap(([label, price]) =>
+    price !== null && price > 0 ? [{ label, price, distance: relativeChangePct(price, close) }] : []);
+}
+
+export function getCandidateTrackingSummary(candidate: DailyRadarCandidate) {
+  const lastSeen = getObservationHistory(candidate)?.last_seen_date;
+  return [
+    formatSignalStatus(candidate),
+    typeof lastSeen === "string" ? `上次 ${lastSeen}` : null,
+    formatMediumTermObservation(candidate),
+    `研究狀態：${RESEARCH_STATUS_LABEL[candidate.research_status ?? "data_pending"]}`,
+  ].filter(Boolean).join(" · ");
 }

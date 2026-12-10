@@ -27,6 +27,7 @@ import {
   getPhase1AvwapDisplayAnchors,
   formatPhase1AvwapDistanceLine,
 } from "../../features/daily-radar/presentation";
+import { PriceMapBar } from "./PriceMapBar";
 import { CandidateResearchCard } from "./CandidateList";
 
 function TraceValueList({
@@ -66,9 +67,6 @@ function BackgroundContextLabels({ labels }: { labels: DailyRadarBackgroundConte
   return (
     <section className="rounded-xl border border-border bg-card p-4">
       <h3 className="text-sm font-semibold text-text-primary">背景脈絡</h3>
-      <p className="mt-1 text-xs leading-relaxed text-text-muted">
-        這些資料只用來補充研究背景與資料品質，不改變分類、分數或排序。
-      </p>
       <div className="mt-3 grid gap-2">
         {labels.length > 0 ? (
           labels.map((label) => (
@@ -114,9 +112,6 @@ function Phase1AvwapContextPanel({ candidate }: { candidate: DailyRadarCandidate
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-text-primary">試驗版 AVWAP 脈絡</h3>
-          <p className="mt-1 text-xs leading-relaxed text-text-muted">
-            只作為明細脈絡與資料品質參考，不改變 Daily Radar 排序、分類、分數或風險標籤。
-          </p>
         </div>
         <span
           className={`rounded-md border px-2 py-0.5 text-xs font-medium ${
@@ -334,6 +329,8 @@ export function DailyRadarDetailDrawer({
   }, [onClose]);
 
   const dataDateEntries = Object.entries(candidate.data_dates);
+  const secondaryBuckets = Array.from(new Set(candidate.secondary_buckets));
+  const riskLabels = Array.from(new Set(candidate.risk_labels));
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/55" onClick={onClose}>
@@ -386,13 +383,14 @@ export function DailyRadarDetailDrawer({
         </div>
 
         <div className="space-y-5 px-5 py-5">
+          <PriceMapBar candidate={candidate} />
           <CandidateResearchCard candidate={candidate} />
 
           <section className="rounded-xl border border-border bg-card p-4">
-            <h3 className="text-sm font-semibold text-text-primary">觀察狀態</h3>
+            <h3 className="text-sm font-semibold text-text-primary">次要分類與風險</h3>
             <div className="mt-3 flex flex-wrap gap-2">
-              {candidate.secondary_buckets.length > 0 ? (
-                candidate.secondary_buckets.map((bucket) => (
+              {secondaryBuckets.length > 0 ? (
+                secondaryBuckets.map((bucket) => (
                   <span
                     key={bucket}
                     className="rounded-md bg-badge-neutral-bg px-2 py-0.5 text-xs font-medium text-badge-neutral-text"
@@ -405,8 +403,8 @@ export function DailyRadarDetailDrawer({
                   無次要分類
                 </span>
               )}
-              {candidate.risk_labels.length > 0 ? (
-                candidate.risk_labels.map((risk) => (
+              {riskLabels.length > 0 ? (
+                riskLabels.map((risk) => (
                   <span
                     key={risk}
                     className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
@@ -427,6 +425,9 @@ export function DailyRadarDetailDrawer({
           <Phase1AvwapContextPanel candidate={candidate} />
 
           <TechnicalTraceDetails candidate={candidate} dataDateEntries={dataDateEntries} />
+          <footer className="border-t border-border-subtle pt-3 text-xs text-text-muted">
+            背景脈絡與試驗版 AVWAP 僅供觀察，不改變分類、分數、風險標籤或排序。
+          </footer>
         </div>
       </aside>
     </div>

@@ -54,6 +54,17 @@ export const quickAnalyzeResult = {
     high_60d: 3240,
     low_60d: 2650,
     rsi14: 61,
+    bias20: 2.99,
+    return_5d_pct: 3.1, return_10d_pct: 4.8, return_20d_pct: 6.8, return_60d_pct: 14.2,
+    prior_low_20d: 2920, prior_high_20d: 3180,
+    distance_to_prior_low_20d_pct: 6.16, distance_to_prior_low_20d_atr: 2.05,
+    distance_to_prior_high_20d_pct: -2.52, range_position_60d_pct: 76.27, distance_to_high_60d_pct: -4.32,
+    input_context: { indicator_mode: "completed_daily", indicator_close_confirmed: true,
+      volume_data_date: "2026-07-16", volume_state: "full_day" },
+    recent_ohlcv: ["03", "06", "07", "08", "09", "10", "13", "14", "15", "16"].map((day, index) => ({
+      date: `2026-07-${day}`, open: index === 0 ? null : 3050, high: 3120, low: 3010, close: 3100,
+      change_pct: index === 0 ? null : 0, volume: 2380, volume_ratio_20: 1.13,
+    })),
     macd_bias: "bullish",
     atr: 88,
     ma20_slope_pct_5d: 1.234,
@@ -96,10 +107,32 @@ export const quickAnalyzeResult = {
   is_final: true,
   intraday_disclaimer: null,
   errors: [],
-  fundamental_data: null,
+  institutional_flow: {
+    data_date: "2026-07-16", unit: "lots", foreign_net_1d: 120, foreign_net_5d: 450,
+    trust_net_1d: 0, trust_net_5d: 30, dealer_net_1d: -15, dealer_net_5d: null,
+    foreign_consecutive_buy_days: 3, trust_consecutive_buy_days: 0,
+    consecutive_buy_days: 2, consecutive_sell_days: 0, margin_delta: -15, margin_balance_delta_pct: -1.2,
+  },
+  market_context: {
+    index_symbol: "TAIEX", close: 23120, ma20: 22800, above_ma20: true, volatility_state: "normal",
+    data_date: "2026-07-16", relative_strength_20d_pct: 4.2,
+  },
+  fundamental_data: { ttm_eps: 48, pe_current: 64.58, pe_percentile: 71, dividend_yield: 1.52 },
   shared_context: null,
-  chip_stability_context: null,
-  phase1_observation: null,
+  chip_stability_context: {
+    source: "tdcc_weekly_major_holders", status: "fresh", as_of_date: "2026-07-10",
+    thousand_lot_holder_ratio: 71.8, thousand_lot_holder_ratio_delta_pp: 0.32, caveats: [],
+  },
+  phase1_observation: {
+    symbol: "3661.TW", data_date: "2026-07-15", dataset: "daily", adjustment_mode: "unadjusted",
+    freshness: "fresh", missing_reason: null, source_granularity: "daily",
+    source: { provider: "test", dataset: "daily", adjustment_mode: "unadjusted" }, data_quality: {},
+    anchors: {
+      swing_low_60d: { available: true, avwap: 2940 },
+      breakout_20d: { available: true, avwap: 3090 },
+      high_volume_60d: { available: false, avwap: 3500 },
+    },
+  },
 };
 
 export const radarRun = {
@@ -109,7 +142,13 @@ export const radarRun = {
     ohlcv: "2026-07-16",
     technical_profile: "2026-07-16",
   },
-  market_context: {},
+  market_context: {
+    market: {
+      index_symbol: "TAIEX", regime: "constructive", close: 22440, previous_close: 22000,
+      above_ma20: true, above_ma60: true, volatility_state: "normal",
+      market_risk_flags: [], data_date: "2026-07-16", freshness: "fresh",
+    },
+  },
   candidates: [
     {
       symbol: "2330.TW",
@@ -124,7 +163,17 @@ export const radarRun = {
       rule_version: "e2e",
       bucket_scores: { support_retest: 62 },
       score_breakdown: {},
-      input_snapshot: {},
+      input_snapshot: {
+        ohlcv: { close: 1085, previous_close: 1050 },
+        indicators: { ma20: 1048, support_level: 1000, resistance_level: 1120, volume_ratio: 1.5 },
+        phase1_avwap_context: {
+          data_date: "2026-07-16", freshness: "fresh", dataset: "phase1_daily_ohlcv_amount", adjustment_mode: "unadjusted",
+          anchors: {
+            swing_low_60d: { available: true, avwap: 1010 },
+            breakout_20d: { available: true, avwap: 1060 },
+          },
+        },
+      },
       data_dates: { ohlcv: "2026-07-16" },
       matched_rules: [
         {

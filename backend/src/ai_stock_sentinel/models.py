@@ -36,6 +36,9 @@ class StockSnapshot:
     regular_market_open: str | None = None
     regular_market_close: str | None = None
 
+    recent_opens: list[float] = field(default_factory=list)
+    recent_open_dates: list[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         closes = self.recent_closes
         if len(closes) >= 2:

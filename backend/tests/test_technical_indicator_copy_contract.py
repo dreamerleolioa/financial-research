@@ -17,6 +17,12 @@ FORBIDDEN_INTERNAL_LAYER_TOKENS = [
     "score_summary",
     "capped_total",
     "technical_score",
+    "confidence_score",
+    "observation_score",
+    "ranking_score",
+    "action_plan",
+    "recommended_action",
+    "discipline_triggers",
     "Primary",
     "Risk",
     "Secondary",
@@ -41,46 +47,18 @@ PORTFOLIO_FORBIDDEN_INTERNAL_TOKENS = [
 ]
 
 REQUIRED_NEUTRAL_COPY_TOKENS = [
-    "股票名稱",
-    "股票代碼",
-    "行情狀態",
-    "現價",
-    "行情開／高／低",
-    "成交量",
-    "20／60 日均成交量",
-    "均線 MA5/20/60",
-    "MA20 5日斜率",
-    "MACD 動能變化",
-    "AVWAP",
-    "千張大戶持股比例",
-    "技術指標：資料不足",
+    "客觀市場資料包", "資料狀態", "大盤環境", "個股近 20 日相對大盤",
+    "價位結構與波段位階", "區間漲跌", "BIAS20", "RSI14", "AVWAP",
+    "動能與波動", "量能與籌碼", "基本面估值", "TTM EPS", "三大法人",
+    "千張大戶", "近 10 交易日價量序列", "資料邊界", "技術指標：資料不足",
 ]
 
-FORBIDDEN_COMPOSITE_COPY_TOKENS = ["波動狀態", "訊號衝突"]
+FORBIDDEN_COMPOSITE_COPY_TOKENS = ["波動狀態", "訊號衝突", "綜合訊號強度", "技術分", "排序分"]
 
 ALLOWED_COPY_FUNCTION_CALLS = {
-    "buildIndicatorComparisonRows",
-    "buildIndicatorSourceRows",
-    "formatKdEvent",
-    "formatDonchianState",
-    "formatBollingerState",
-    "buildChipStabilityCopyRows",
-    "buildPhase1AvwapCopyRows",
-    "formatAverageVolumes",
-    "formatIndicatorNumber",
-    "formatDailyOhlc",
-    "formatMovingAverages",
-    "formatPercentile",
-    "formatPrice",
-    "formatSignedPercent",
-    "formatVolume",
-    "getAnalyzeSymbolName",
-    "getMarketCurrentPrice",
-    "getPriceLimitLabel",
-    "getTechnicalIndicatorLabel",
-    "indicatorPair",
-    "price",
-    "pricePair",
+    "getAnalyzeSymbolName", "buildDataStatus", "formatMarketContext",
+    "buildMarketFacts", "formatFactLines", "formatRecentBars",
+    "companionFacts", "formatAvwap", "getMarketCurrentPrice", "getAvailableSnapshotVolume",
 }
 
 IGNORED_JAVASCRIPT_CALLS = {
@@ -105,7 +83,7 @@ def test_technical_indicator_copy_only_calls_approved_payload_helpers() -> None:
     )
     called_functions = {
         match.group(1)
-        for match in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", function_body)
+        for match in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", function_body)
     }
     unexpected_calls = sorted(called_functions - ALLOWED_COPY_FUNCTION_CALLS - IGNORED_JAVASCRIPT_CALLS)
 
@@ -144,3 +122,17 @@ def _extract_function_body(source: str, function_name: str) -> str:
                 return source[body_start + 1:index]
 
     raise AssertionError(f"Could not find complete body for {function_name}")
+
+
+def test_neutral_prompt_adds_balanced_questions_to_the_same_packet() -> None:
+    source = TECHNICAL_INDICATORS_SOURCE.read_text(encoding="utf-8")
+    prompt = _extract_function_body(source, "buildTechnicalIndicatorsNeutralPromptCopyText")
+    for token in (
+        "短波段（5–10 日）", "中波段（20–60 日）", "正面結構證據", "主要風險與反面理由",
+        "關鍵攻防價位與觀察條件", "需自行確認的外部事件風險", "不可捏造",
+    ):
+        assert token in prompt
+    assert "buildTechnicalIndicatorsCopyText(result, snapshot)" in prompt
+    assert not re.search(r"(?:BIAS|RSI|R:R)[\d\s]*(?:[<>≤≥＝=]|大於|小於)|否決|買進|賣出|推薦|必買", prompt, re.I)
+    calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", prompt))
+    assert calls == {"buildTechnicalIndicatorsCopyText", "join"}

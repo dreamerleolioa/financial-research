@@ -8,7 +8,6 @@ import {
 } from "../../lib/dailyRadarTypes";
 import {
   BUCKET_LABEL,
-  sortDailyRadarCandidates,
   getBucketCounts,
   formatDate,
   formatRunStatusLabel,
@@ -22,27 +21,8 @@ import {
 import { DailyRadarCandidateList } from "./CandidateList";
 import { DailyRadarDetailDrawer } from "./CandidateDetailDrawer";
 import { WholeRunEmptyState } from "./QueryStates";
+import { MarketContextCard } from "./MarketContextCard";
 import { PoolSummary } from "./PoolSummary";
-
-function RunMetric({
-  label,
-  value,
-  helper,
-  valueClass = "text-text-primary",
-}: {
-  label: string;
-  value: string;
-  helper?: string;
-  valueClass?: string;
-}) {
-  return (
-    <div className="border-t border-border-subtle px-4 py-4 md:px-5 lg:border-t-0 lg:border-l lg:first:border-l-0">
-      <p className="text-xs font-medium text-text-faint">{label}</p>
-      <p className={`mt-2 text-lg font-semibold tabular-nums ${valueClass}`}>{value}</p>
-      {helper && <p className="mt-1 text-xs text-text-faint">{helper}</p>}
-    </div>
-  );
-}
 
 function DailyRadarBucketTabs({
   selectedBucket,
@@ -116,8 +96,7 @@ function StaleRunDataNotice({ runDate, freshnessSummary }: { runDate: string; fr
     <section className="rounded-[14px] border border-amber-200 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950">
       <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">資料日期落後掃描日</p>
       <p className="mt-2 text-sm leading-relaxed text-amber-800 dark:text-amber-300">
-        本批次掃描日為 {formatDate(runDate)}，但部分資料日期較晚同步或仍落後；{freshnessSummary}
-        結果應作為觀察追蹤與風險脈絡，不代表當前高信心排序。
+        掃描日 {formatDate(runDate)}。{freshnessSummary}
       </p>
     </section>
   );
@@ -129,18 +108,52 @@ export function RunSummary({ run }: { run: DailyRadarRunResponse }) {
   const [selectedCandidate, setSelectedCandidate] = useState<DailyRadarCandidate | null>(null);
   const dataDateEntries = Object.entries(run.data_dates);
   const freshnessSummary = getFreshnessSummary(run.run_date, run.data_dates);
-  const shouldShowStaleNotice = run.status === "stale_data" || hasLaggingRunData(run.run_date, run.data_dates);
-  const sortedCandidates = sortDailyRadarCandidates(run.candidates);
-  const bucketCounts = getBucketCounts(sortedCandidates);
-  const bucketCandidates = selectedBucket
-    ? sortedCandidates.filter((candidate) => candidate.primary_bucket === selectedBucket)
-    : sortedCandidates;
-  const visibleCandidates = researchStatus === "all" ? bucketCandidates
-    : bucketCandidates.filter((candidate) => (candidate.research_status ?? "data_pending") === researchStatus);
+  const laggingDates = hasLaggingRunData(run.run_date, run.data_dates);
+  const shouldShowStaleNotice = run.status === "stale_data" || laggingDates;
+  const bucketCounts = getBucketCounts(run.candidates);
+  const visibleCandidates = run.candidates.map((candidate, index) => ({ candidate, rank: index + 1 }))
+    .filter(({ candidate }) =>
+      (!selectedBucket || candidate.primary_bucket === selectedBucket) &&
+      (researchStatus === "all" || (candidate.research_status ?? "data_pending") === researchStatus));
+  const pool = run.pool_summary;
+  const selectedCount = pool?.state_counts.selected ?? run.candidates.length;
+  const dates = Object.values(run.data_dates);
+  const freshnessBadge = shouldShowStaleNotice ? "資料落後"
+    : dates.length && dates.every(date => date === run.run_date) ? "資料日期一致" : "資料日期待確認";
 
   return (
     <>
-      {run.pool_summary && <PoolSummary summary={run.pool_summary} />}
+      <details className="group rounded-xl border border-border bg-surface-raised shadow-panel">
+        <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 text-sm text-text-secondary">
+          <span>最新掃描日 <strong className="tabular-nums text-text-primary">{formatDate(run.run_date)}</strong></span>
+          <span title={formatRunStatusHelper(run.status)} className={`inline-flex items-center gap-1.5 font-medium ${getRunStatusClass(run.status)}`}>
+            <span aria-hidden="true" className="size-2 rounded-full bg-current" />{formatRunStatusLabel(run.status)}
+          </span>
+          <span>入池 <strong className="tabular-nums">{selectedCount}</strong> 檔</span>
+          <span className="ui-badge" title={freshnessSummary}>{freshnessBadge}</span>
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-accent sm:ml-auto">
+            {pool ? `篩選漏斗（掃描 ${pool.input_record_count} → 入池 ${selectedCount} 檔）` : "資料日期與批次明細"}
+            <span aria-hidden="true" className="group-open:rotate-180">▾</span>
+          </span>
+        </summary>
+        <div className="space-y-3 border-t border-border-subtle p-3">
+          {pool && <PoolSummary summary={pool} />}
+          <h3 className="text-sm font-medium text-text-primary">資料來源日期</h3>
+          {dataDateEntries.length ? (
+            <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+              {dataDateEntries.map(([source, date]) => (
+                <div key={source} className="flex flex-wrap justify-between gap-x-2 border-b border-border-subtle py-1">
+                  <dt className="text-text-muted">{formatDataSourceLabel(source)}</dt>
+                  <dd className="tabular-nums text-text-primary">{formatDate(date)}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : <p className="text-sm text-text-muted">尚未收到資料日期。</p>}
+        </div>
+      </details>
+      {shouldShowStaleNotice && <StaleRunDataNotice runDate={run.run_date}
+        freshnessSummary={laggingDates ? freshnessSummary : "批次已標記為資料落後，請展開明細核對各來源。"} />}
+      <MarketContextCard context={run.market_context} />
       <div className="flex flex-wrap items-center gap-3">
         <label htmlFor="radar-research-status" className="text-sm font-medium text-text-secondary">研究狀態</label>
         <select id="radar-research-status" value={researchStatus}
@@ -151,63 +164,14 @@ export function RunSummary({ run }: { run: DailyRadarRunResponse }) {
         </select>
         <span className="text-xs text-text-muted">等待整理的標的保留在候選池，可分開查看。</span>
       </div>
-      <section className="overflow-hidden rounded-[14px] border border-border bg-surface-raised shadow-panel">
-        <div className="flex flex-col gap-2 border-b border-border-subtle px-4 py-4 sm:flex-row sm:items-center sm:justify-between md:px-5">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.14em] text-text-faint">雷達狀態</p>
-            <h2 className="mt-1 text-base font-semibold text-text-primary">今日掃描狀態</h2>
-          </div>
-          <span className="ui-badge self-start sm:self-auto">{freshnessSummary}</span>
-        </div>
-
-        <div className="grid grid-cols-2 [&>*:nth-child(-n+2)]:border-t-0 [&>*:nth-child(odd)]:border-r [&>*:nth-child(odd)]:border-border-subtle lg:grid-cols-4 lg:[&>*:nth-child(odd)]:border-r-0">
-          <RunMetric label="最新掃描日" value={formatDate(run.run_date)} helper="盤後觀察批次" />
-          <RunMetric
-            label="掃描狀態"
-            value={formatRunStatusLabel(run.status)}
-            helper={formatRunStatusHelper(run.status)}
-            valueClass={getRunStatusClass(run.status)}
-          />
-          <RunMetric label="觀察候選數" value={String(run.candidates.length)} helper="符合規則的追蹤名單" />
-          <RunMetric
-            label="資料新鮮度"
-            value={dataDateEntries.length > 0 ? "已同步" : "待確認"}
-            helper={`${dataDateEntries.length} 項資料來源`}
-          />
-        </div>
-
-        <details className="border-t border-border-subtle bg-surface px-4 py-3 md:px-5">
-          <summary className="flex min-h-10 cursor-pointer items-center justify-between gap-3 text-sm font-medium text-text-secondary">
-            <span>查看 {dataDateEntries.length} 項資料日期</span>
-            <span className="text-right text-xs font-normal text-text-faint">{freshnessSummary}</span>
-          </summary>
-          <div className="mt-3 grid gap-2 md:grid-cols-3">
-            {dataDateEntries.length > 0 ? (
-              dataDateEntries.map(([source, date]) => (
-                <div key={source} className="rounded-[10px] border border-border-subtle bg-surface-raised px-3 py-2">
-                  <p className="text-xs font-medium text-text-muted">{formatDataSourceLabel(source)}</p>
-                  <p className="mt-1 text-sm font-semibold text-text-primary">{formatDate(date)}</p>
-                </div>
-              ))
-            ) : (
-              <p className="rounded-[10px] border border-border-subtle bg-surface-raised px-3 py-2 text-sm text-text-faint md:col-span-3">
-                尚未收到資料日期，請稍後重新讀取觀察資料。
-              </p>
-            )}
-          </div>
-        </details>
-      </section>
-
-      {shouldShowStaleNotice && <StaleRunDataNotice runDate={run.run_date} freshnessSummary={freshnessSummary} />}
-
-      {sortedCandidates.length === 0 ? (
+      {run.candidates.length === 0 ? (
         <WholeRunEmptyState />
       ) : (
         <>
           <DailyRadarBucketTabs
             selectedBucket={selectedBucket}
             counts={bucketCounts}
-            totalCount={sortedCandidates.length}
+            totalCount={run.candidates.length}
             onSelectBucket={setSelectedBucket}
           />
 

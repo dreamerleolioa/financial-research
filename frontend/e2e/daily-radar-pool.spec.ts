@@ -16,6 +16,9 @@ test("Pool summary discloses scan scope and separates data gaps from selection",
     },
   } });
   await page.goto("/daily-radar");
+  await expect(page.getByRole("heading", { name: "候選池篩選摘要" })).toBeHidden();
+  await page.getByText("篩選漏斗（掃描 8 → 入池 2 檔）").click();
+  await expect(page.getByText("價格與成交量資料")).toBeVisible();
   const panel = page.getByRole("heading", { name: "候選池篩選摘要" }).locator("..");
   await expect(panel).toContainText("非全市場涵蓋率");
   await expect(panel.getByText("資料待確認", { exact: true }).locator("..")).toContainText("2");
@@ -84,4 +87,150 @@ test("Version changes do not display a misleading score improvement", async ({ p
   const drawer = page.getByRole("dialog");
   await expect(drawer).toContainText("前次策略版本不同，分數不直接比較");
   await expect(drawer).not.toContainText("觀察強度提升");
+});
+
+test("Run context supports nested, flat and missing market data", async ({ page }) => {
+  await authenticate(page);
+  const market = radarRun.market_context.market;
+  await installApiMocks(page, { dailyRadar: radarRun });
+  await page.goto("/daily-radar");
+  const card = page.getByRole("region", { name: "今日大盤環境" });
+  await expect(card).toContainText("TAIEX");
+  await expect(card).toContainText("趨勢偏強");
+  await expect(card).toContainText("+2%");
+  await expect(card).toContainText("MA20 上方");
+  await expect(card).toContainText("波動正常");
+  await expect(card).toContainText("2026-07-16");
+  await expect(card).toContainText("資料可用");
+  const refresh = page.getByRole("button", { name: "重新整理" });
+  await page.route("**/daily-radar/latest", route => route.fulfill({ json: {
+    ...radarRun, status: "stale_data", market_context: {
+      ...market, previous_close: null, above_ma60: false, regime: "risk_off", market_risk_flags: ["market_weakness"],
+    },
+  } }));
+  await refresh.click();
+  await expect(card).toContainText("大盤偏弱");
+  await expect(card).toContainText("MA60 下方");
+  await expect(card).toContainText("漲跌 —");
+  await expect(page.getByText("資料日期落後掃描日", { exact: true })).toBeVisible();
+  await page.route("**/daily-radar/latest", route => route.fulfill({ json: {
+    ...radarRun, market_context: { benchmark: {} }, data_dates: { ohlcv: "2026-07-15" },
+  } }));
+  await refresh.click();
+  await expect(card).toContainText("今日大盤環境資料尚未提供");
+  await expect(page.getByText("資料日期落後掃描日", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看細節" })).toBeVisible();
+});
+
+test("Duplicate candidate risk labels and secondary buckets render once", async ({ page }) => {
+  await authenticate(page);
+  const candidate = {
+    ...radarRun.candidates[0],
+    risk_labels: ["overextended", "overextended"],
+    secondary_buckets: ["institutional_accumulation", "institutional_accumulation"],
+  };
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [candidate] } });
+  await page.goto("/daily-radar");
+
+  const row = page.locator("[data-daily-radar-candidate]");
+  await expect(row.getByText("短線過熱", { exact: true })).toHaveCount(1);
+  await row.getByRole("button", { name: "查看細節" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("短線過熱", { exact: true })).toHaveCount(1);
+  await expect(dialog.getByText("次要分類：法人籌碼延續", { exact: true })).toHaveCount(1);
+});
+
+test("Tiers and ranks follow the API order through combined filters", async ({ page }) => {
+  await authenticate(page);
+  const base = { ...radarRun.candidates[0], risk_labels: ["overextended"] };
+  const candidates = Array.from({ length: 6 }, (_, i) => ({
+    ...base, symbol: String(6000 - i), observation_score: 87, bucket_scores: { support_retest: 65 },
+    research_status: i === 1 ? "data_pending" : "trend_forming",
+    primary_bucket: i % 2 ? "support_retest" : "institutional_accumulation",
+  }));
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates } });
+  await page.goto("/daily-radar");
+  const rows = page.locator("[data-daily-radar-candidate]");
+  const priority = page.getByRole("heading", { name: "優先觀察（今日前 3 檔）" });
+  const extended = page.getByRole("heading", { name: "延伸觀察（#4～#5）" });
+  const remaining = page.getByRole("heading", { name: "其餘候選" });
+  await expect(priority).toBeVisible();
+  await expect(extended).toBeVisible();
+  await expect(remaining).toBeVisible();
+  await expect(rows).toHaveCount(6);
+  for (const [index, candidate] of candidates.entries()) {
+    await expect(rows.nth(index)).toHaveAttribute("data-daily-radar-candidate", candidate.symbol);
+    await expect(rows.nth(index)).toContainText(`#${index + 1}`);
+  }
+  await expect(rows.first()).toContainText("短線過熱");
+  await expect(rows.first()).toContainText("收盤 1,085");
+  await expect(rows.first()).toContainText("漲跌 +3.33%");
+  await expect(rows.first()).toContainText("量比 1.50 倍");
+  await expect(rows.first()).toContainText("收盤維持在關鍵均線附近");
+  await expect(rows.first()).not.toContainText(/support_retest_ma20|\b(?:87|65)\b/);
+  await page.getByRole("tab", { name: /支撐回測/ }).click();
+  await page.getByLabel("研究狀態", { exact: true }).selectOption("trend_forming");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("#4");
+  await expect(rows.last()).toContainText("#6");
+  await rows.first().getByRole("button", { name: "查看細節" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("短線過熱", { exact: true })).toHaveCount(1);
+  await expect(dialog.getByText("次要分類：法人籌碼延續", { exact: true })).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(priority).toBeHidden();
+  await expect(extended).toBeVisible();
+  await expect(remaining).toBeVisible();
+});
+
+for (const width of [320, 375, 1024, 1280]) {
+  test(`Radar and price map fit ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await authenticate(page);
+    await installApiMocks(page, { dailyRadar: radarRun });
+    await page.goto("/daily-radar");
+    await page.locator("summary").filter({ hasText: "資料日期與批次明細" }).click();
+    await expect(page.getByText("價格與成交量資料")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.getByRole("button", { name: "查看細節" }).click();
+    const drawer = page.getByRole("dialog");
+    const priceMap = drawer.getByRole("region", { name: "關鍵價位座標條" });
+    await expect(priceMap).toContainText("1,060");
+    await expect(priceMap).not.toContainText("1,010");
+    await expect(priceMap).toContainText("-7.8%");
+    await expect(priceMap).toContainText("+3.2%");
+    await expect(drawer.getByRole("heading").nth(1)).toHaveText("關鍵價位座標條");
+    await expect(drawer.getByText(/不改變.*排序/)).toHaveCount(1);
+    expect(await drawer.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+  });
+}
+
+test("Missing quotes stay unknown and a flat price range has labels only", async ({ page }) => {
+  await authenticate(page);
+  const base = radarRun.candidates[0];
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [
+    { ...base, matched_rules: [{ rule_id: "private_rule", label: "private_rule", details: {} }],
+      input_snapshot: { ohlcv: { close: null, previous_close: 0 }, indicators: { volume_ratio: "" } } },
+    { ...base, symbol: "2317.TW", input_snapshot: {
+      ohlcv: { close: 100 }, indicators: { ma20: 100, prior_low_20d: 100, prior_high_20d: "invalid" },
+      phase1_avwap_context: {
+        ...base.input_snapshot.phase1_avwap_context,
+        anchors: { breakout_20d: { available: false, avwap: 123 }, swing_low_60d: { available: true, avwap: 100 } },
+      },
+    } },
+  ] } });
+  await page.goto("/daily-radar");
+  const first = page.locator('[data-daily-radar-candidate="2330.TW"]');
+  for (const label of ["收盤 —", "漲跌 —", "量比 —"]) await expect(first).toContainText(label);
+  await expect(first).not.toContainText("private_rule");
+  await expect(first).toContainText("回測後支撐是否繼續有效");
+  await first.getByRole("button", { name: "查看細節" }).click();
+  const priceMap = page.getByRole("region", { name: "關鍵價位座標條" });
+  await expect(priceMap).toContainText("尚無可用價位");
+  await page.keyboard.press("Escape");
+  await page.locator('[data-daily-radar-candidate="2317.TW"]').getByRole("button", { name: "查看細節" }).click();
+  await expect(priceMap.locator("dt")).toHaveText(["支撐價", "現價", "MA20", "AVWAP"]);
+  await expect(priceMap.locator("dd")).toHaveText(Array(4).fill(/100\s*0%/));
+  await expect(priceMap.locator("[aria-hidden=true]")).toHaveCount(0);
+  await expect(priceMap).not.toContainText(/123|NaN|Infinity/);
 });

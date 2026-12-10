@@ -7,6 +7,12 @@ import type {
 } from "../lib/analysisTypes";
 import { formatPrice, formatVolume } from "../lib/formatters";
 import {
+  BAR_COLUMNS,
+  buildDataStatus,
+  buildMarketFacts,
+  formatMarketContext,
+  formatRecentBars,
+  marketAnchors,
   buildIndicatorComparisonRows,
   buildIndicatorSourceRows,
   formatKdEvent,
@@ -18,6 +24,7 @@ import {
   formatMovingAverages,
   formatPercentile,
   formatSignedPercent,
+  getAvailableSnapshotVolume,
   getMarketCurrentPrice,
   getPriceLimitLabel,
   getTechnicalIndicatorLabel,
@@ -292,7 +299,7 @@ function rawIndicatorRows(
     ],
     ["day_ohlc", "行情開／高／低", formatDailyOhlc(snapshot, symbol)],
     ...buildIndicatorSourceRows(indicators, snapshot).map(([label, value]): [string, string, string] => [label, label, value]),
-    ["volume", "成交量", formatVolume(snapshot.volume)],
+    ["volume", "成交量", formatVolume(getAvailableSnapshotVolume(snapshot, indicators))],
     ["average_volume", "20／60 日均成交量", formatAverageVolumes(indicators)],
     ["moving_averages", "均線 MA5/20/60", formatMovingAverages(indicators, symbol)],
     ["ma20_slope", "MA20 5日斜率", formatSignedPercent(indicators.ma20_slope_pct_5d, 3)],
@@ -423,7 +430,7 @@ export function TechnicalProfileDisclosure({
   const summary = profile.score_summary;
   return (
     <details className={`group border-t border-border-subtle pt-4 ${className}`}>
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg border border-border-subtle bg-card-hover/70 px-3 py-3 text-left transition hover:border-indigo-300 hover:bg-indigo-50/60 focus-visible:ring-2 focus-visible:ring-indigo-300 focus-visible:outline-none dark:hover:border-indigo-700 dark:hover:bg-indigo-950/30 [&::-webkit-details-marker]:hidden">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg border border-border-subtle bg-card-hover/70 px-3 py-3 text-left transition hover:border-accent hover:bg-accent-soft focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none [&::-webkit-details-marker]:hidden">
         <div className="min-w-0">
           <h4 className="text-xs font-semibold text-text-muted">技術指標分層摘要</h4>
           <p className="mt-1 text-xs text-text-faint">
@@ -431,10 +438,10 @@ export function TechnicalProfileDisclosure({
             {impactLabel(summary.risk_filter_score)} · 輔助 {impactLabel(summary.secondary_score)}
           </p>
         </div>
-        <span className="inline-flex shrink-0 items-center rounded-md bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white transition group-open:hidden">
+        <span className="inline-flex shrink-0 items-center rounded-md bg-accent px-2.5 py-1.5 text-xs font-medium text-accent-contrast transition group-open:hidden">
           查看分層
         </span>
-        <span className="hidden shrink-0 items-center rounded-md border border-indigo-300 bg-card px-2.5 py-1.5 text-xs font-medium text-indigo-600 transition group-open:inline-flex dark:border-indigo-700 dark:text-indigo-300">
+        <span className="hidden shrink-0 items-center rounded-md border border-accent bg-card px-2.5 py-1.5 text-xs font-medium text-accent transition group-open:inline-flex">
           收起
         </span>
       </summary>
@@ -455,6 +462,113 @@ export function TechnicalProfileDisclosure({
   );
 }
 
+function AnalysisPriceMap({ result, snapshot, indicators }: {
+  result: AnalyzeResponse; snapshot: Record<string, unknown>; indicators: TechnicalIndicators;
+}) {
+  const current = getMarketCurrentPrice(snapshot);
+  const anchor = marketAnchors(result.phase1_observation, snapshot.symbol)[0];
+  const levels = [
+    { label: "前20日支撐", value: indicators.prior_low_20d },
+    { label: "現價", value: current },
+    { label: "MA20", value: indicators.ma20 },
+    { label: "AVWAP", value: anchor?.value },
+    { label: "前20日壓力", value: indicators.prior_high_20d },
+  ].flatMap(({ label, value }) => typeof value === "number" && Number.isFinite(value) && value > 0 ? [{ label, value }] : []);
+  levels.sort((a, b) => a.value - b.value);
+  const min = levels[0]?.value;
+  const max = levels.at(-1)?.value;
+  // Nearby or equal prices need separate label rows at the same scale.
+  const laneEnds: number[] = [];
+  const ticks = min != null && max != null && max > min ? levels.map(level => {
+    const left = 100 * (level.value - min) / (max - min);
+    const available = laneEnds.findIndex(end => left - end >= 27);
+    const lane = available < 0 ? laneEnds.length : available;
+    laneEnds[lane] = left;
+    return { ...level, left, lane };
+  }) : [];
+  return (
+    <section aria-label="關鍵價位座標條" className="min-w-0 rounded-lg border border-border bg-surface-raised p-3">
+      <h4 className="text-sm font-semibold">關鍵價位座標條</h4>
+      {ticks.length > 0 && (
+        <div aria-hidden="true" className="relative mx-8 mt-3 border-b-2 border-border" style={{ height: laneEnds.length * 17 + 5 }}>
+          {ticks.map(({ label, left, lane }) => (
+            <span key={label} className="absolute bottom-0 w-px bg-border" style={{ left: `${left}%`, height: lane * 17 + 4 }}>
+              <span className="absolute bottom-full left-1/2 -translate-x-1/2 whitespace-nowrap bg-surface-raised px-1 text-[10px] text-text-secondary">{label}</span>
+              <span className={`absolute -bottom-1 -left-1 size-2 rounded-full ${label === "現價" ? "bg-accent" : "bg-text-muted"}`} />
+            </span>
+          ))}
+        </div>
+      )}
+      {levels.length ? (
+        <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-xs tabular-nums">
+          {levels.map(({ label, value }) => (
+            <div key={label}>
+              <dt className={label === "現價" ? "font-semibold text-accent" : "text-text-secondary"}>{label}{label === "AVWAP" && `（${anchor.label}）`}</dt>
+              <dd>{formatIndicatorNumber(value)} <span className="text-text-muted">距現價 {current == null ? "—" : formatSignedPercent((value / current - 1) * 100)}</span></dd>
+            </div>
+          ))}
+        </dl>
+      ) : <p className="mt-2 text-sm text-text-muted">尚無可用價位</p>}
+    </section>
+  );
+}
+
+function FactSection({ title, rows, children }: {
+  title: string; rows: ReadonlyArray<readonly [string, string]>; children?: ReactNode;
+}) {
+  return (
+    <section className="min-w-0 border-t border-border-subtle pt-3">
+      <h4 className="mb-2 text-sm font-semibold text-text-primary">{title}</h4>
+      <dl className="space-y-2">
+        {rows.map(([label, value]) => (
+          <div key={label} className="grid min-w-0 gap-x-3 sm:grid-cols-[6rem_1fr]">
+            <dt className="text-xs text-text-muted">{label}</dt>
+            <dd className="min-w-0 break-words text-sm tabular-nums text-text-secondary">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {children}
+    </section>
+  );
+}
+
+function ObjectiveIndicators({ result, snapshot, indicators }: {
+  result: AnalyzeResponse; snapshot: Record<string, unknown>; indicators: TechnicalIndicators;
+}) {
+  const facts = buildMarketFacts(result, snapshot, indicators);
+  const bars = formatRecentBars(indicators);
+  return (
+    <>
+      <AnalysisPriceMap result={result} snapshot={snapshot} indicators={indicators} />
+      <div className="grid min-w-0 gap-5 xl:grid-cols-2">
+        <FactSection title="價位結構與短／中波段位階" rows={facts.priceRows} />
+        <FactSection title="動能與波動" rows={facts.momentum} />
+        <FactSection title="量能與近 10 日價量" rows={facts.volumeRows}>
+          {bars.length ? (
+            <div className="mt-3 max-w-full overflow-x-auto">
+              <table aria-label="近 10 交易日價量序列" className="w-full whitespace-nowrap text-right text-xs tabular-nums">
+                <thead className="bg-card-hover text-text-muted">
+                  <tr>{BAR_COLUMNS.map(label => <th key={label} scope="col" className="px-2 py-1.5 first:text-left">{label}</th>)}</tr>
+                </thead>
+                <tbody>{bars.map((cells, index) => (
+                  <tr key={index} className="border-b border-border-subtle">{cells.map((cell, column) =>
+                    <td key={column} className="px-2 py-1 first:text-left">{cell}</td>)}</tr>
+                ))}</tbody>
+              </table>
+            </div>
+          ) : <p className="mt-2 text-xs text-text-muted">近 10 交易日價量序列：資料不足</p>}
+        </FactSection>
+        <FactSection title="台股籌碼與大盤環境" rows={[...facts.chipRows, ["大盤環境", formatMarketContext(result.market_context)]]} />
+        <FactSection title="基本面估值與資料邊界" rows={facts.valuation} />
+      </div>
+      <details className="border-t border-border-subtle pt-3">
+        <summary className="cursor-pointer rounded py-1 text-sm font-semibold text-accent">進階技術明細與資料核對</summary>
+        <RawIndicatorsGrid indicators={indicators} snapshot={snapshot} />
+      </details>
+    </>
+  );
+}
+
 export function TechnicalIndicatorsPanel({
   result,
   snapshot,
@@ -472,14 +586,18 @@ export function TechnicalIndicatorsPanel({
 }) {
   const indicators = result.technical_indicators ?? null;
   const profile = result.technical_profile ?? null;
-  const sessionLabel = result.is_final === false ? "行情狀態：盤中快照" : result.is_final === true ? "行情狀態：收盤快照" : "行情狀態：未確認";
+  const priceLimitLabel = getPriceLimitLabel(snapshot);
 
   return (
     <article className={className}>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h3 className="text-xs font-semibold text-text-muted">技術指標摘要</h3>
-          <p className="mt-1 text-xs text-text-faint">{sessionLabel}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-text-muted">
+            <span>{buildDataStatus(result, snapshot)}</span>
+            {priceLimitLabel && <span className="rounded bg-accent-soft px-2 py-0.5 font-semibold text-text-primary">{priceLimitLabel}</span>}
+          </div>
+          {!result.is_final && <p className="mt-1 text-xs text-text-muted">{result.intraday_disclaimer || "盤中行情仍可能變動。"}</p>}
         </div>
         {actions}
       </div>
@@ -491,11 +609,7 @@ export function TechnicalIndicatorsPanel({
       ) : (
         <div className={compact ? "space-y-4" : "space-y-5"}>
           {indicators ? (
-            <RawIndicatorsGrid
-              indicators={indicators}
-              snapshot={snapshot}
-              title={profile ? "完整指標值" : "技術指標值"}
-            />
+            <ObjectiveIndicators result={result} snapshot={snapshot} indicators={indicators} />
           ) : (
             <MissingRawIndicators title="完整指標值" />
           )}
