@@ -1,8 +1,33 @@
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import engine_from_config, pool
 
 from ai_stock_sentinel.db import session
+
+
+POSTGRES_URL = "postgresql://app:unused@127.0.0.1:5432/test"
+
+
+def test_session_factory_uses_psycopg2_for_bare_postgres_url(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", POSTGRES_URL)
+    monkeypatch.setenv("EXPECTED_DATABASE_NAME", "test")
+    factory = session._make_session_factory()
+    engine = factory.kw["bind"]
+    try:
+        assert engine.dialect.driver == "psycopg2"
+    finally:
+        engine.dispose()
+
+
+def test_alembic_engine_config_uses_psycopg2_for_bare_postgres_url():
+    engine = engine_from_config(
+        {"sqlalchemy.url": POSTGRES_URL}, prefix="sqlalchemy.", poolclass=pool.NullPool
+    )
+    try:
+        assert engine.dialect.driver == "psycopg2"
+    finally:
+        engine.dispose()
 
 
 def test_postgres_pool_has_a_finite_connection_budget(monkeypatch):
