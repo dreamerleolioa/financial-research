@@ -26,6 +26,7 @@ INDEX_URL = "https://www.twse.com.tw/indicesReport/MI_5MINS_HIST"
 STOCK_URL = "https://www.twse.com.tw/exchangeReport/STOCK_DAY"
 TPEX = "https://www.tpex.org.tw"
 TPEX_STOCK_PATH = "/www/zh-tw/afterTrading/tradingStock"
+TPEX_CMODE_PATH = "/openapi/v1/tpex_cmode"
 OHLC_FIELDS = ("open", "high", "low", "close")
 
 
@@ -392,6 +393,7 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
     def _capture_report(self, origin, path, params):
         """Share official report snapshots and the existing request budget within a run."""
         url = origin + path
+        report_type = list if origin == TPEX and path == TPEX_CMODE_PATH else dict
         key = ("official_report", url, tuple(sorted(params.items())))
         if key not in self.cache:
             self.cache[key] = None
@@ -399,10 +401,12 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
                 if self.source_store is not None:
                     captured = self.source_store.capture(provider="twse" if origin == TWSE else "tpex",
                         url=url, params=params, fetch=lambda: self._request(self.official_getter, url, params=params))
+                    if not isinstance(captured[0], report_type):
+                        raise ValueError("twse_rights_invalid_report")
                     self.cache[key] = captured
                     return captured
                 payload = self._request(self.official_getter, url, params=params)
-                if not isinstance(payload, dict):
+                if not isinstance(payload, report_type):
                     raise ValueError("twse_rights_invalid_report")
                 encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
                 self.cache[key] = payload, {

@@ -160,6 +160,17 @@ def _reported_action(proof, symbol, day, reason, dates):
     terms = read_terms(symbol, effective, row, source, capture)
     if not terms or terms["kind"] != "stock_distribution":
         return None
+    if "basis_evidence" in proof:
+        from ai_stock_sentinel.daily_radar.dividend_anchor import distribution_scale_matches, distribution_share_text
+
+        basis = proof["basis_evidence"]
+        previous = actions._numeric(row["除權息前收盤價"])
+        raw_terms, terms_source, _ = reports[twse.RIGHTS_DETAIL if listed else actions.TPEX_DISTRIBUTIONS]
+        share_text = distribution_share_text(raw_terms, terms_source, symbol, day)
+        if (basis["kind"] != "verified_ex_distribution_anchor" or basis["rights_terms"] != terms
+                or basis["ex_date"] != day or basis["raw_close"] != previous
+                or not distribution_scale_matches(number(basis["scale"]), previous, terms, share_text)):
+            return None
     return _distribution_action(symbol, day, actions._numeric(row["除權息前收盤價"]), terms)
 
 
@@ -235,7 +246,7 @@ def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
     return terminal, companions
 
 
-def classify_action(candidate, sessions, official):
+def classify_action(candidate, sessions, official, *, anchor_evidence=None):
     from ai_stock_sentinel.daily_radar.terminal_integrity import _source
 
     dates = list(map(str, sessions))
@@ -267,7 +278,8 @@ def classify_action(candidate, sessions, official):
     if not stock or not benchmark or not official.report_sources:
         return None
     anchor = number((candidate.get("input_snapshot", {}).get("ohlcv") or {}).get("close"))
-    if anchor is None or not isclose(anchor, stock[0]["close"], abs_tol=PRICE_ABS_TOL, rel_tol=1e-7):
+    expected = stock[0]["close"] * (anchor_evidence["scale"] if anchor_evidence else 1)
+    if anchor is None or not isclose(anchor, expected, abs_tol=.00005 if anchor_evidence else PRICE_ABS_TOL, rel_tol=1e-7):
         return None
     receipts = [
         r.source for r in official.report_sources if r.start_date <= dates[-1] and dates[0] <= r.end_date
@@ -339,6 +351,8 @@ def classify_action(candidate, sessions, official):
         proof["price_reports"] = {url: official.price_reports.get(url) for url in distinct if urlsplit(url).path in PRICE_PATHS}
         proof["sources"] = [r for r in proof["sources"] if r["source_url"] in proof["action_reports"]
                             or r["source_url"] in proof["price_reports"]]
+    if anchor_evidence:
+        proof["basis_evidence"] = anchor_evidence
     proof["sha256"] = fingerprint(proof)
     if matches(proof, reason, symbol, dates, published_close=anchor):
         return reason, proof
@@ -382,7 +396,7 @@ def _replay_reduction_with_dividends(proof, symbol, dates, active):
             return False
         start, end = (date.fromisoformat(params[k]) for k in ("startDate", "endDate"))
         observed = {d: None for d in window if start <= d <= end}
-        for day, row in twse._dated_rows(raw, params, fields[path], [], allow_empty_status=path == twse.REDUCTION):
+        for day, row in twse._dated_rows(raw, params, fields[path], [], allow_empty_status="requested_subrange" not in source):
             if day in observed and str(row["股票代號"]).strip() == code:
                 if observed[day] is not None:
                     return False
@@ -451,9 +465,18 @@ def matches(proof, reason, symbol, dates, *, published_close=None):
         cash != 0 if symbol.endswith(".TW") else not (0 <= cash < previous)
     ):
         return False
+    otc_mixed = (symbol.endswith(".TWO") and reason == actions.STOCK_DISTRIBUTION
+                 and proof["version"] == VERSION and cash > 0)
+    if "basis_evidence" in proof and (day != dates[1] or not (otc_mixed or proof["version"] == MIXED_VERSION)):
+        return False
     active = [d for d in dates if not halt or not halt <= d < day]
     closes = proof.get("stock_closes") or {}
     try:
+        if otc_mixed and (published_close is not None or "basis_evidence" in proof):
+            basis = proof.get("basis_evidence", {})
+            if not isclose(closes[dates[0]] * basis.get("scale", 1), number(published_close),
+                           abs_tol=.00005 if basis else PRICE_ABS_TOL, rel_tol=1e-7):
+                return False
         replay = proof
         if proof["version"] == MIXED_VERSION:
             from ai_stock_sentinel.daily_radar.mixed_distribution_evidence import verified_action_reports

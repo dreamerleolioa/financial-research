@@ -30,7 +30,7 @@ def _report_rows(payload, required_fields):
 
 
 def _dated_rows(payload, params, date_field, fields, *, allow_empty_status=False):
-    # TWTAUU returns this exact successful empty response without date echoes.
+    # TWTAUU and TWT49U return this exact successful empty response without date echoes.
     if allow_empty_status and payload == {"stat": "很抱歉，沒有符合條件的資料!"}:
         return []
     echoed = payload.get("params")
@@ -103,7 +103,20 @@ def _rights_issue(symbol, sessions, capture):
               "endDate": sessions[-1].strftime("%Y%m%d")}
     listing, listing_source = capture(EX_RIGHTS, params)
     events = [(day, row) for day, row in dated_market_rows(listing, params, "資料日期",
-              ["除權息前收盤價", "權/息", "詳細資料"], path=EX_RIGHTS, source=listing_source) if str(row["股票代號"]).strip() == code]
+              ["除權息前收盤價", "權/息", "詳細資料"], path=EX_RIGHTS, source=listing_source, allow_empty_status=True)
+              if str(row["股票代號"]).strip() == code]
+    entry_notice = None
+    entry_date = sessions[0]
+    if len(events) == 2:
+        entering = [row for day, row in events if day == entry_date]
+        if len(entering) == 1:
+            first = entering[0]
+            if (first["權/息"] not in {"權", "息", "權息"}
+                    or str(first["詳細資料"]).strip() != f"{code},{entry_date:%Y%m%d}"):
+                raise ValueError("twse_rights_detail_identity_mismatch")
+            entry_notice = {"family": "rights", "effective_date": str(entry_date), "notice": first["權/息"],
+                            "previous_close": number(str(first["除權息前收盤價"]).replace(",", ""))}
+            events = [(d, r) for d, r in events if d > entry_date]
     if len(events) != 1 or events[0][0] not in sessions or events[0][1]["權/息"] != "權":
         raise ValueError("twse_rights_single_cash_issue_required")
     ex_date, notice = events[0]
@@ -136,6 +149,7 @@ def _rights_issue(symbol, sessions, capture):
             raise ValueError("twse_rights_other_corporate_action")
         action_sources.append(source)
     return {
+        **({"entry_rights_notice": entry_notice} if entry_notice else {}),
         "type": "cash_rights_issue", "symbol": symbol, "ex_date": ex_date.isoformat(),
         "previous_close": previous_close, "subscription_price": subscription_price,
         "subscription_shares_per_thousand": subscription_per_thousand,
@@ -193,17 +207,27 @@ def _verify_window(symbol, signal, sessions, *, yahoo_rows, benchmark_rows, flag
     evidence_days = (*all_dates, *later_sessions) if later_sessions else tuple(sessions)
     event, sources = _rights_issue(symbol, evidence_days, capture)
     ex_day = event["ex_date"]
-    if later_sessions and (not reviewed or ex_day not in {str(day) for day in later_sessions}):
+    if later_sessions and (not reviewed or "entry_rights_notice" in event or ex_day not in {str(day) for day in later_sessions}):
         raise ValueError("twse_rights_post_window_event_required")
     stock_dates = tuple(day for day in evidence_days if str(day) <= ex_day) if later_sessions else all_dates
     official_stock = _daily_rows(load_history(symbol, start_date=signal, end_date=stock_dates[-1]),
                                  stock_dates, "twse_stock_day")
     official_index = _daily_rows(load_history("TAIEX", start_date=signal, end_date=target), all_dates, "twse_index_history")
-    if later_sessions:
+    entry_notice = event.get("entry_rights_notice")
+    if entry_notice:
+        from ai_stock_sentinel.daily_radar.price_acceptance import _proportional_factor
+
+        reference = entry_notice["previous_close"]
+        signal_rows = [r for r in yahoo_rows if r.get("date") == str(signal)]
+        if (reference is None or not isclose(reference, official_stock[str(signal)]["close"], rel_tol=0, abs_tol=.005)
+                or len(signal_rows) != 1 or _proportional_factor(signal_rows[0], official_stock[str(signal)]) is None):
+            raise ValueError("twse_rights_reference_close_mismatch")
+    if later_sessions or entry_notice:
         observed_index = [row for row in benchmark_rows if row.get("date") in official_index]
         if (len(observed_index) != len(official_index)
                 or {row["date"] for row in observed_index} != official_index.keys()
                 or any(number(row.get("dividends")) != 0 or number(row.get("stock_splits")) not in (0, 1)
+                       or entry_notice and any(number(row.get(field)) is None for field in OHLC)
                        for row in observed_index)):
             raise ValueError("twse_rights_unexplained_benchmark_action")
     for row in benchmark_rows:
@@ -224,7 +248,8 @@ def _verify_window(symbol, signal, sessions, *, yahoo_rows, benchmark_rows, flag
     adjusted = []
     for day, observed in sorted(yahoo.items()):
         raw = official_stock[day]
-        if (observed.get("stock_splits") not in (None, 0, 1) or observed.get("dividends") not in (None, 0)):
+        if (not (entry_notice and day == entry_notice["effective_date"])
+                and (observed.get("stock_splits") not in (None, 0, 1) or observed.get("dividends") not in (None, 0))):
             raise ValueError("twse_rights_unexpected_corporate_action")
         if all(isclose(raw[field], observed[field], rel_tol=1e-7, abs_tol=0.005) for field in OHLC):
             continue

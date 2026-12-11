@@ -15,6 +15,7 @@ from check_daily_radar_readiness import valid_readiness, scope_ready, read_scope
 RECOLLECT_CONFLICTS = {"validation_inputs_changed", "validation_results_changed"}
 NEWER_RESULT_PRESERVED = "newer_validation_result_preserved"
 MAX_CONFLICT_BODY_BYTES = 4096
+DEFAULT_WARM_LOOKBACK_DAYS = (90, 180, 365, 1095)
 
 
 def _validation_conflict_code(error):
@@ -226,20 +227,22 @@ def run(*, endpoint, token, run_date, output_dir, request=None, sleep=time.sleep
     return int(bool(failed))
 
 
-def warm_snapshots(root, token, run_date):
-    payload = {"market": "TW"}
-    if run_date is not None:
-        payload["as_of_date"] = run_date
-    try:
-        with request_deadline(60):
-            response = post(root.rstrip("/") + "/internal/daily-radar/validation/warm-snapshots",
-                            token, payload, timeout=60)
-        if response.get("status") != "completed":
-            raise ValueError("snapshot_warm_incomplete")
-    except Exception as exc:
-        if isinstance(exc, HTTPError):
-            exc.close()
-        print(f"Warning: validation snapshot warm failed ({type(exc).__name__})", flush=True)
+def warm_snapshots(root, token, run_date, lookback_days_list=DEFAULT_WARM_LOOKBACK_DAYS, timeout_seconds=120):
+    endpoint = root.rstrip("/") + "/internal/daily-radar/validation/warm-snapshots"
+    for lookback_days in lookback_days_list:
+        payload = {"market": "TW", "lookback_days": [lookback_days]}
+        if run_date is not None:
+            payload["as_of_date"] = run_date
+        try:
+            with request_deadline(timeout_seconds):
+                response = post(endpoint, token, payload, timeout=timeout_seconds)
+            if response.get("status") != "completed":
+                raise ValueError("snapshot_warm_incomplete")
+        except Exception as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+            print(f"Warning: validation snapshot warm failed lookback_days={lookback_days} "
+                  f"({type(exc).__name__})", flush=True)
 
 
 def main():

@@ -153,7 +153,10 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
     if payload.get('expected_target_date') is not None and parse_date(payload['expected_target_date']) != target:
         return False
     if reason == 'trading_terminated_in_window':
-        return parse_date(row.get('target_date')) == target and _proven_termination(
+        from ai_stock_sentinel.daily_radar.trading_status import DELISTING_KEY
+        if DELISTING_KEY in payload and payload.get("expected_target_date") != str(target):
+            return False
+        return row.get('status') == 'skipped' and parse_date(row.get('target_date')) == target and _proven_termination(
             symbol=candidate['symbol'], signal_date=signal, target_date=target,
             evaluation_date=evaluation, payload=payload)
     if reason == 'target_session_suspended':

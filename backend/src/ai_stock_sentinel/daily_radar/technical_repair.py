@@ -1,6 +1,7 @@
 """Extend verified Yahoo adjustment history with final official market prices."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date
 import math
@@ -13,6 +14,7 @@ from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_B
 
 
 PRICE_FIELDS = ("Open", "High", "Low", "Close")
+POST_SESSION_ACTION = "verified_post_session_corporate_action"
 
 
 class TechnicalRepairRejected(ValueError):
@@ -74,6 +76,127 @@ def _number(value: Any) -> float:
     if isinstance(value, bool) or not math.isfinite(result):
         raise TechnicalRepairRejected("invalid_price_or_adjustment")
     return result
+
+
+def _matches_scale(prices, baseline, scale):
+    return all(math.isclose(value, baseline[key] * scale, rel_tol=1e-6, abs_tol=.005)
+               for key, value in prices.items())
+
+
+def _scaled_suffix_start(frame, dates, baselines, factor):
+    # Each raw-only candle puts a lower bound on the cut, each scaled-only
+    # candle an upper bound. Overlapping tolerances must still leave a unique cut.
+    earliest, latest = 0, len(frame) - 1
+    for i, (_, row) in enumerate(frame.iterrows()):
+        day = dates[i]
+        base = {k.lower(): _number(baselines[day][k.lower()]) for k in PRICE_FIELDS}
+        if not (0 < base["low"] <= min(base["open"], base["close"])
+                <= max(base["open"], base["close"]) <= base["high"]):
+            raise TechnicalRepairRejected("official_ohlc_invalid")
+        try:
+            prices = {k.lower(): _number(row[k]) for k in PRICE_FIELDS}
+        except TechnicalRepairRejected as exc:
+            raise TechnicalRepairRejected("post_session_action_history_mismatch", details={"date": day}) from exc
+        raw = _matches_scale(prices, base, 1.0)
+        scaled = _matches_scale(prices, base, factor)
+        if not raw and not scaled:
+            raise TechnicalRepairRejected("post_session_action_history_mismatch", details={"date": day})
+        if not scaled:
+            earliest = i + 1
+        if not raw:
+            latest = min(latest, i)
+    if earliest != latest:
+        raise TechnicalRepairRejected("post_session_action_history_mismatch")
+    return earliest
+
+
+def _adjust_archived_bars(bars, bar_dates, history_events, first, last):
+    """Bring unadjusted exchange candles onto the signal day's price basis."""
+    adjustments = []
+    previous_day = first
+    for event in history_events:
+        try:
+            day = date.fromisoformat(event["effective_date"]).isoformat()
+            factor = _number(event["factor"])
+            close = _number(event["previous_close"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise TechnicalRepairRejected("post_session_action_history_unverified") from exc
+        before = bisect_left(bar_dates, day)
+        if (not previous_day < day <= last or factor <= 0 or factor == 1 or before == 0
+                or not math.isclose(close, _number(bars[before - 1]["close"]), rel_tol=1e-7, abs_tol=.005)):
+            raise TechnicalRepairRejected("post_session_action_history_unverified")
+        adjustments.append((day, factor))
+        previous_day = day
+
+    baselines = {}
+    for bar in bars:
+        scale = math.prod(factor for day, factor in adjustments if day > bar["date"])
+        baselines[bar["date"]] = {field.lower(): _number(bar[field.lower()]) * scale for field in PRICE_FIELDS}
+    return baselines
+
+
+def unscale_post_session_history(frame, *, run_date, bars, factor, prior=None, history_events=()):
+    """Locate a unique adjusted suffix against the signal-date price basis."""
+    from ai_stock_sentinel.daily_radar.price_acceptance import quotes_match
+
+    dates = [index.date().isoformat() for index in frame.index]
+    if not dates or dates != sorted(set(dates)) or dates[-1] != str(run_date):
+        raise TechnicalRepairRejected("post_session_action_dates_invalid")
+    if not math.isfinite(factor) or factor <= 0 or factor == 1:
+        raise TechnicalRepairRejected("post_session_action_factor_invalid")
+    bar_dates = [bar["date"] for bar in bars]
+    if not bars or bar_dates != sorted(set(bar_dates)) or bar_dates[-1] != dates[-1]:
+        raise TechnicalRepairRejected("post_session_action_history_unverified")
+    official = bars[-1]
+    if history_events:
+        if prior is not None:
+            raise TechnicalRepairRejected("post_session_action_history_unverified")
+        history_events = list(history_events)
+        baselines = _adjust_archived_bars(bars, bar_dates, history_events, dates[0], dates[-1])
+    elif prior is None:
+        baselines = {bar["date"]: bar for bar in bars}
+    else:
+        prior_dates = [index.date().isoformat() for index in prior.index]
+        if prior_dates != sorted(set(prior_dates)) or any(day >= dates[-1] for day in prior_dates):
+            raise TechnicalRepairRejected("post_session_action_history_unverified")
+        baselines = {index.date().isoformat(): {k.lower(): row[k] for k in PRICE_FIELDS}
+                     for index, row in prior.iterrows()}
+        baselines[dates[-1]] = official
+    expected_baseline_dates = [day for day in sorted(baselines) if dates[0] <= day <= dates[-1]]
+    expected_bar_dates = [day for day in bar_dates if dates[0] <= day <= dates[-1]]
+    if dates != expected_baseline_dates or not set(expected_bar_dates).issubset(dates):
+        raise TechnicalRepairRejected("post_session_action_history_unverified")
+    previous = bars[-2] if len(expected_bar_dates) > 1 else None
+    if previous is not None and previous["date"] != dates[-2]:
+        raise TechnicalRepairRejected("post_session_action_history_unverified")
+
+    scaled_from = _scaled_suffix_start(frame, dates, baselines, factor)
+
+    def observation(i):
+        return {"date": dates[i], **{k.lower(): float(frame.iloc[i][k]) for k in PRICE_FIELDS}}
+
+    proof = {"official_bar": official, "observed_bar": observation(-1),
+             "unscaled_from_date": dates[scaled_from],
+             "baseline_kind": "prior_accepted_history" if prior is not None else "archived_official_bars"}
+    if history_events:
+        proof["history_events"] = history_events
+    if previous is not None:
+        proof["previous_official_bar"] = previous
+        proof["previous_observed_bar"] = observation(-2)
+
+    fields = list(PRICE_FIELDS)
+    tail = frame.iloc[scaled_from:].copy()
+    tail[fields] = tail[fields] / factor
+    restored = pd.concat([frame.iloc[:scaled_from], tail])
+    if not quotes_match({k.lower(): restored.iloc[-1][k] for k in fields}, official):
+        raise TechnicalRepairRejected("post_session_action_restored_quote_mismatch")
+    volume = _number(official["volume"])
+    if volume < 0 or not volume.is_integer():
+        raise TechnicalRepairRejected("official_volume_invalid")
+    # The exchange owns the final candle, including Yahoo's rounding residue.
+    restored.loc[restored.index[-1], fields] = [official[k.lower()] for k in fields]
+    restored.at[restored.index[-1], "Volume"] = int(volume)
+    return restored, proof
 
 
 def verified_repaired_frame(

@@ -383,6 +383,7 @@ def test_inventory_collects_unrecorded_reduction_only_before_policy_review(db, p
     ("1808.TW", "next_open", "official_corporate_action_in_window", ["息", "減資"], True),
     ("3680.TWO", "signal_close", "adjustment_factor_unverified", [], False),
     ("9933.TW", "signal_close", "signal_price_anchor_mismatch", [], False),
+    ("1815.TWO", "signal_close", "signal_price_anchor_mismatch", [], False),
     ("3714.TW", "next_open", "official_corporate_action_in_window", ["減資"], False),
     ("1815.TWO", "signal_close", "official_corporate_action_in_window", ["除權息"], False),
     ("3034.TW", "signal_close", "official_corporate_action_in_window", ["權息"], False),
@@ -425,14 +426,14 @@ def test_v3_reopens_only_new_rules_after_v2(db, symbol, lane, reason, notices, r
     db.refresh(window)
     if reopen:
         assert window.state == "pending"
-        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v3"
+        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
         claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
         assert claim and claim.work_id == window.id
         finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
         db.commit()
         reconcile_job(db, job.id, now=NOW)
         db.refresh(window)
-        assert window.scope["review_rules_policy"] == "radar-review-rules-v3"
+        assert window.scope["review_rules_policy"] == "radar-review-rules-v4"
     assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(reopen))
     assert "review_rules_policy_scheduled" not in window.scope
 
@@ -473,7 +474,7 @@ def test_v3_checks_archived_distribution_before_reopening_next_open(db, free_sha
         assert (window.reason, window.retry_at) == (reason, None)
         assert "review_rules_policy_scheduled" not in window.scope
     else:
-        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v3"
+        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
 
 
 @pytest.mark.parametrize("paid", [True, False])
@@ -708,3 +709,56 @@ def test_reduction_with_face_value_change_stays_parked_during_stock_day_cooldown
         assert (window.state, window.reason, window.retry_at, window.attempt_count) == ("needs_review", reason, None, 0)
         assert "review_rules_policy_scheduled" not in window.scope
     assert job.scope["window_inventory_audited_at"] == rescan.isoformat()
+
+
+@pytest.mark.parametrize(("lane", "symbol", "reason", "event_day", "expected"), [
+    ("next_open", "1815.TWO", "official_corporate_action_in_window", "2026-06-02", True),
+    ("next_open", "1815.TWO", "official_corporate_action_in_window", "2026-06-03", False),
+    ("signal_close", "3680.TWO", "adjustment_factor_unverified", None, True),
+    ("signal_close", "2345.TW", "adjustment_factor_unverified", None, True),
+    ("signal_close", "9933.TW", "signal_price_anchor_mismatch", None, True),
+    ("signal_close", "1815.TWO", "signal_price_anchor_mismatch", None, True),
+    ("next_open", "1815.TWO", "signal_price_anchor_mismatch", None, False),
+    ("signal_close", "8908.TWO", "official_validation_price_missing", None, True),
+    ("next_open", "8908.TWO", "official_validation_price_missing", None, True),
+    ("signal_close", "2323.TW", "validation_price_source_unavailable", None, True),
+    ("signal_close", "2323.TW", "official_validation_price_missing", None, False),
+    ("next_open", "3680.TWO", "adjustment_factor_unverified", None, False),
+])
+def test_v4_reconciles_affected_v3_windows_once(db, lane, symbol, reason, event_day, expected):
+    _, job = setup(db, lane=lane)
+    window, = active(db, job)
+    events = [{"family": "rights", "notice": "除權息", "effective_date": event_day}] if event_day else []
+    window.scope = window.scope | {"symbol": symbol}
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"review_rules_policy": "radar-review-rules-v3", "after": [
+        {"skip_reason": reason, "outcome": {"official_event_review": {"events": events}}}]}
+    db.commit()
+    reconcile_job(db, job.id, now=NOW)
+    if expected:
+        assert window.state == "pending" and window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
+        claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
+        assert claim and claim.work_id == window.id
+        finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
+        db.commit()
+        reconcile_job(db, job.id, now=NOW)
+        assert window.scope["review_rules_policy"] == "radar-review-rules-v4"
+    assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(expected))
+
+
+@pytest.mark.parametrize("companion", ["息", "變更面額"])
+def test_v4_replays_supported_twse_reduction_parked_on_missing_source(db, companion):
+    _, job = setup(db, lane="signal_close")
+    window, = active(db, job)
+    reason = "official_corporate_action_in_window"
+    events = [{"family": "reduction", "effective_date": "2026-06-05", "start_date": "2026-06-04",
+               "action": {"type": "cash_reduction", "halt_start": "2026-06-04", "effective_date": "2026-06-05"}},
+              {"family": "rights" if companion == "息" else "face_value", "notice": companion,
+               "cash_dividend": 2, "effective_date": "2026-06-02"}]
+    window.state, window.reason, window.retry_at = "needs_review", reason, None
+    window.result = {"review_rules_policy": "radar-review-rules-v3",
+                     "collection_gap": "validation_price_source_unavailable",
+                     "after": [{"outcome": {"official_event_review": {"events": events}}}]}
+    db.commit()
+    reconcile_job(db, job.id, now=NOW)
+    assert window.state == ("pending" if companion == "息" else "needs_review")

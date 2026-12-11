@@ -1,4 +1,4 @@
-"""Recognize a vendor's trailing pre-rights adjustment using a dated MOPS filing."""
+"""Recognize a vendor's trailing pre-rights adjustment using a dated MOPS filing or exchange reports."""
 from datetime import timedelta
 from decimal import Decimal
 from math import isclose
@@ -92,10 +92,65 @@ def _matches(row, raw, factor):
     return all(isclose(row[k], raw[k] * factor, rel_tol=1e-7, abs_tol=.00005) for k in prices.OHLC_PRICE_FIELDS)
 
 
-def recover(candidate, sessions, vendor, official, capture):
+def _next_day_filing(symbol, target, capture):
+    report, receipt = capture(symbol, target)
+    terms = subscription_terms(report["rows"], symbol, target)
+    if not terms:
+        prev_cutoff = target.replace(day=1) - timedelta(days=1)
+        prev_report, prev_receipt = capture(symbol, prev_cutoff)
+        ex_date = target + timedelta(days=1)
+        code = symbol.removesuffix(".TW")
+        for row in prev_report["rows"]:
+            if len(row) != 19 or row[0] != code:
+                continue
+            if any(row[i] and _roc_date(row[i]) == ex_date for i in (6, 10)):
+                if not prev_cutoff.replace(day=1) <= _roc_date(row[16]) <= prev_cutoff:
+                    return None
+        terms = subscription_terms([*prev_report["rows"], *report["rows"]], symbol, target)
+        if not terms:
+            return None
+        receipt = prev_receipt
+    return terms, receipt
+
+
+def _exchange_subscription(symbol, target, provider):
+    from ai_stock_sentinel.daily_radar.next_open_action_scope import _events
+    from ai_stock_sentinel.daily_radar.publication_close_reports import Reports
+    from ai_stock_sentinel.daily_radar.rights_terms import read_terms
+
+    reports = Reports(provider)
+    notices = {}
+
+    def record_notice(ticker, day, row, receipt):
+        notices[str(day)] = (day, row, receipt)
+
+    events = _events(symbol, target + timedelta(days=1), target + timedelta(days=14), reports, record_rights=record_notice)
+    if not events:
+        return None
+    first = min(events, key=lambda event: event["effective_date"])
+    ex_date = first["effective_date"]
+    if (first["family"] != "rights" or first["notice"] not in {"權", "除權"}
+            or any(event is not first and event["start_date"] <= ex_date for event in events)):
+        return None
+    terms = read_terms(symbol, *notices[ex_date], reports.capture_twse_report)
+    if not terms or terms["kind"] != "cash_rights_issue":
+        return None
+    sources = [{k: report["proof"][k] for k in ("source_url", "snapshot_sha256")}
+               for report in reports.reports.values()]
+    return ({"ex_date": ex_date, "previous_close": first["previous_close"],
+             "ratio": terms["subscription_shares_per_thousand"] / 1000,
+             "subscription_price": terms["subscription_price"], "exchange_reports": sources}, terms["source"])
+
+
+def recover(candidate, sessions, vendor, official, capture=None, *, provider=None):
+    symbol = candidate["symbol"]
+    capture_name = "capture_twse_report" if symbol.endswith(".TW") else "capture_tpex_report"
+    has_exchange = callable(getattr(provider, capture_name, None))
+    if not has_exchange and not (symbol.endswith(".TW") and capture):
+        return None
     dates = list(map(str, sessions))
     days = set(dates[1:])
-    if (not candidate["symbol"].endswith(".TW") or not days.issubset(official.event_coverage or ())
+    if (not symbol.endswith((".TW", ".TWO")) or not days.issubset(official.event_coverage or ())
             or set(dates).intersection(official.unavailable_dates | official.partial_stock_dates | official.unavailable_terms)
             or official.events is None or any(e["effective_date"] in days for e in official.events)
             or not prices._quotes_follow_calendar(official, dates)):
@@ -114,36 +169,51 @@ def recover(candidate, sessions, vendor, official, capture):
                                                        for r in source)):
         return None
     first_changed = next((i for i, (r, raw) in enumerate(zip(source, stock)) if not _matches(r, raw, 1)), None)
-    if not first_changed or _matches(source[-1], stock[-1], 1):
+    if not first_changed or any(_matches(source[i], stock[i], 1) for i in range(first_changed, len(dates))):
         return None
-    observed_factor = source[-1]["close"] / stock[-1]["close"]
-    if not all(_matches(source[i], stock[i], observed_factor) for i in range(first_changed, len(dates))):
-        return None
-    report, receipt = capture(candidate["symbol"], sessions[-1])
-    terms = subscription_terms(report["rows"], candidate["symbol"], sessions[-1])
-    if not terms:
-        prev_cutoff = sessions[-1].replace(day=1) - timedelta(days=1)
-        prev_report, prev_receipt = capture(candidate["symbol"], prev_cutoff)
-        ex_date = sessions[-1] + timedelta(days=1)
-        code = candidate["symbol"].removesuffix(".TW")
-        for row in prev_report["rows"]:
-            if len(row) != 19 or row[0] != code:
-                continue
-            if any(row[i] and _roc_date(row[i]) == ex_date for i in (6, 10)):
-                if not prev_cutoff.replace(day=1) <= _roc_date(row[16]) <= prev_cutoff:
-                    return None
-        terms = subscription_terms([*prev_report["rows"], *report["rows"]], candidate["symbol"], sessions[-1])
-        if not terms:
+
+    def verified_lock(filing):
+        if not filing:
             return None
-        receipt = prev_receipt
-    factor = subscription_factor(terms, stock[-1]["close"])
-    if not all(_matches(source[i], stock[i], factor) and not _matches(source[i], stock[i], 1)
-               for i in range(first_changed, len(dates))):
-        return None
-    evidence = {"kind": "disclosed_post_window_rights", **terms, "first_adjusted_date": dates[first_changed],
-                "vendor_factor": factor, "source": receipt["source_url"], "snapshot_sha256": receipt["snapshot_sha256"]}
-    return prices._price_lock(candidate, "signal_close", stock, benchmark, official, vendor=source,
-                              factors=[1.0] * len(stock), basis_evidence=evidence)
+        terms, receipt = filing
+        factor = subscription_factor(terms, terms.get("previous_close", stock[-1]["close"]))
+        if not all(_matches(source[i], stock[i], factor) for i in range(first_changed, len(dates))):
+            return None
+        evidence = {"kind": "disclosed_post_window_rights", **terms, "first_adjusted_date": dates[first_changed],
+                    "vendor_factor": factor, "source": receipt["source_url"], "snapshot_sha256": receipt["snapshot_sha256"]}
+        return prices._price_lock(candidate, "signal_close", stock, benchmark, official, vendor=source,
+                                  factors=[1.0] * len(stock), basis_evidence=evidence)
+
+    from ai_stock_sentinel.calibration.research_prices import ResearchSourceError
+    from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
+    from ai_stock_sentinel.daily_radar.work_queue import LostLease
+
+    lookups = []
+    if symbol.endswith(".TW") and capture is not None:
+        # Keep the MOPS lookup limited to the same constant suffix as the legacy path.
+        observed_factor = source[-1]["close"] / stock[-1]["close"]
+        if all(_matches(source[i], stock[i], observed_factor) for i in range(first_changed, len(dates))):
+            lookups.append((_next_day_filing, capture))
+    if has_exchange:
+        lookups.append((_exchange_subscription, provider))
+
+    transient_error = None
+    for lookup, source_provider in lookups:
+        try:
+            filing = lookup(symbol, sessions[-1], source_provider)
+        except (LostLease, SourceDependencyBusy):
+            raise
+        except (OSError, ResearchSourceError) as exc:
+            if isinstance(exc, OSError) or exc.retryable:
+                transient_error = exc
+            continue
+        except ValueError:
+            continue
+        if locked := verified_lock(filing):
+            return locked
+    if transient_error is not None:
+        raise transient_error
+    return None
 
 
 def mixed_issue_disclosure(symbol, day, terms, capture):
