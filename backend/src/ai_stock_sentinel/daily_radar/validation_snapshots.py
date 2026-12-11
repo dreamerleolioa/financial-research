@@ -21,7 +21,7 @@ from ai_stock_sentinel.db.models import (
     daily_radar_validation_read_snapshots as snapshots,
 )
 
-VALIDATION_READ_SNAPSHOT_SCHEMA_VERSION = "daily-radar-validation-read-v2"
+VALIDATION_READ_SNAPSHOT_SCHEMA_VERSION = "daily-radar-validation-read-v3"
 DEFAULT_WARM_LOOKBACK_DAYS = (90, 180, 365, 1095)
 _cache: OrderedDict[tuple, DailyRadarValidationResponse] = OrderedDict()
 _cache_lock = Lock()

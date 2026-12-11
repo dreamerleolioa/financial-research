@@ -1,148 +1,91 @@
-import type {
-  DailyRadarPoolComparison,
-  DailyRadarPoolQualityStats,
-  DailyRadarResearchPoolComparison,
-} from "../../lib/dailyRadarTypes";
+import type { DailyRadarPoolComparison, DailyRadarResearchPoolComparison } from "../../lib/dailyRadarTypes";
+import { captureShare, drawdownMetric, panel, poolDataGaps, poolGroups, poolMetric, poolPartialLabel, riskPartialLabel, tailMetric } from "./ValidationHelpers";
+import { scopes, type ValidationScope } from "./ValidationNarrative";
 
-export const poolGroups = [
-  ["selected", "全部入池"],
-  ["top_3", "每日前 3 檔"],
-  ["top_5", "每日前 5 檔"],
-  ["comparable_shadow", "可比較未入選"],
-] as const;
-export function poolDataGaps(stats: DailyRadarPoolQualityStats) {
-  return stats.data_gap_count ?? stats.missing_outcome_count + stats.missing_metric_count + stats.skipped_count;
+export function PoolBasis({ windowDays, nextOpen }: { windowDays: number; nextOpen: boolean }) {
+  return <p className="ui-badge mt-2">
+    口徑：每日全部可比較訊號（含重複入選） · {nextOpen ? "次日開盤" : "訊號日收盤"} → 第 {windowDays} 日收盤{nextOpen && "（不含股息）"}
+  </p>;
 }
 
-export function coverageThresholdReason(stats: DailyRadarPoolQualityStats) {
-  const { evaluable_count, evaluated_count, coverage_ratio } = stats;
-  const belowThreshold =
-    evaluable_count != null && evaluable_count > 0 && evaluated_count != null
-      ? evaluated_count * 100 < evaluable_count * 85
-      : coverage_ratio != null && coverage_ratio < 0.85;
-  return belowThreshold ? "資料不足（低於 85%）" : null;
-}
-
-export function PoolGroupLabel({ label, stats }: { label: string; stats: DailyRadarPoolQualityStats }) {
+export function PoolAssumptions({ comparison, cost }: { comparison: DailyRadarPoolComparison; cost?: string }) {
   return (
-    <>
-      {label}
-      {stats.coverage_status === "partial" && (
-        <span className="mt-1 block text-xs text-text-muted">
-          部分樣本{stats.coverage_ratio != null && ` ${(stats.coverage_ratio * 100).toFixed(1)}%`}
-        </span>
-      )}
-    </>
+    <div className="mt-3 space-y-2 text-xs leading-relaxed text-text-muted">
+      <p>已觀察可比較樣本中，超越基準機會的入池占比：<strong data-testid="pool-capture-share">{captureShare(comparison)}</strong>。</p>
+      <p><strong>計算前提</strong> · {cost == null ? "訊號日收盤起算，未扣交易成本。" : `股票與大盤採相同期間的價格報酬，不含股息。股票報酬扣除假設總成本 ${cost}%，大盤維持原值。`}</p>
+      <details>
+        <summary className="cursor-pointer font-medium text-text-secondary">查看完整統計方法與限制</summary>
+        <div className="mt-2 space-y-1">
+          <p>每日重複入選都會計入，這些是非獨立交易樣本。各組的日期與股票組成可能不同。未入選對照組只含符合基本資格的候選。</p>
+          <p>入池占比只涵蓋已觀察且可比較的樣本，非全市場召回率。</p>
+          {cost != null && <>
+            <p>價格報酬不含股息。假設成本非實際費率，扣除的是每筆股票報酬的固定百分點，無法代表個人費用、滑價或成交績效。</p>
+            <p>回撤依次日開盤至期間盤中低點計算，未扣成本。最差一成以有效報酬筆數向上取整，至少需 10 筆。</p>
+            <p>配對檢定先取兩組都有資料的日期，再比較每日平均超額報酬。它衡量的差值與表格的兩組中位數各有不同。</p>
+            <p>區間估計依交易日區塊抽樣，保留重疊天期的相依性。兩組相減時固定假設成本相抵，歷史區間無法保證未來表現。</p>
+          </>}
+        </div>
+      </details>
+    </div>
   );
 }
 
-export function poolMetric(stats: DailyRadarPoolQualityStats, value: number | null, rate = false) {
-  if (stats.immature_count > 0 && (stats.evaluable_count === 0 || stats.sample_count === stats.immature_count)) {
-    return "尚待滿期";
-  }
-  if (stats.coverage_status === "insufficient") {
-    return coverageThresholdReason(stats) ?? "資料不足或尚待累積";
-  }
-  if (value == null || !stats.evaluated_count || (!stats.coverage_status && !stats.coverage_complete))
-    return "資料不足或尚待累積";
-  return `${(value * (rate ? 100 : 1)).toFixed(1)}%`;
-}
-
-export function PoolQuality({ comparison, windowDays }: { comparison: DailyRadarPoolComparison; windowDays: number }) {
+export function PoolQuality({ comparison, windowDays, scope }: { comparison: DailyRadarPoolComparison; windowDays: number; scope: ValidationScope }) {
   return (
-    <section className="rounded-[14px] border border-border bg-surface-raised p-4 shadow-panel md:p-5">
+    <section className={panel}>
       <h3 className="font-semibold text-text-primary">候選池選股與排序品質 · {windowDays} 日</h3>
-      <p className="mt-1 text-xs leading-relaxed text-text-muted">
-        比較同策略已觀察的入池與可比較未入選樣本，資格不符樣本不混入對照。
-        每日重複訊號列入統計，非獨立交易樣本；不同組別的日期與股票組成可能不同。
-        相對基準報酬以訊號日價格計算，未扣交易成本。
-      </p>
-      <PoolTable comparison={comparison} />
-      <p className="mt-2 text-xs text-text-muted md:hidden">表格可左右滑動，查看完整指標。</p>
-      <p className="mt-3 text-xs leading-relaxed text-text-muted">
-        已觀察可比較樣本中，超越基準機會的入池占比：
-        <span data-testid="pool-capture-share" className="font-semibold text-text-secondary">
-          {comparison.observed_positive_capture_share == null
-            ? "資料不足或尚待累積"
-            : `${(comparison.observed_positive_capture_share * 100).toFixed(1)}%`}
-        </span>
-        。此占比僅涵蓋已觀察樣本，非全市場召回率。
-      </p>
+      <PoolBasis windowDays={windowDays} nextOpen={false} />
+      <PoolTable comparison={comparison} scope={scope} />
+      <PoolAssumptions comparison={comparison} />
     </section>
   );
 }
 
-export function PoolTable({
-  comparison,
-  research,
-}: {
-  comparison: DailyRadarPoolComparison;
-  research?: DailyRadarResearchPoolComparison;
+const poolCell = "min-w-0 p-2 before:mb-1 before:block before:text-xs before:text-text-muted before:content-[attr(data-label)] @min-[38rem]:before:hidden";
+
+export function PoolTable({ comparison, research, scope }: {
+  comparison: DailyRadarPoolComparison; research?: DailyRadarResearchPoolComparison; scope: ValidationScope;
 }) {
   return (
-    <div className="mt-4 overflow-x-auto">
-      <table className="w-full min-w-[580px] text-left text-sm">
-        <thead>
+    <div role="region" aria-label="候選池報酬對照表" tabIndex={0} className="@container mt-4 max-w-full overflow-x-auto">
+      <table className="block w-full text-left text-sm @min-[38rem]:table">
+        <caption className="sr-only">每日全部可比較訊號的報酬與樣本，關注範圍為{scopes[scope].short}</caption>
+        <thead className="sr-only @min-[38rem]:not-sr-only">
           <tr className="border-b border-border text-xs text-text-muted">
-            {["樣本組別", "有效樣本", "超越大盤比例", "超額報酬中位數", research ? "下檔風險" : "樣本完整度"].map(
-              (label) => (
-                <th scope="col" key={label} className="p-2 font-medium">
-                  {label}
-                </th>
-              ),
-            )}
+            {["樣本組別", "有效樣本", "超越大盤比例", "超額報酬中位數", research ? "下檔風險" : "樣本完整度"].map(label =>
+              <th scope="col" key={label} className="p-2 font-medium">{label}</th>)}
           </tr>
         </thead>
-        <tbody>
+        <tbody className="block @min-[38rem]:table-row-group">
           {poolGroups.map(([key, label]) => {
-            const stats = comparison[key];
-            const risk = research?.[key];
-            const smallSample =
-              stats.evaluated_count > 0 &&
-              stats.evaluated_count < 10 &&
-              (stats.coverage_status ? stats.coverage_status !== "insufficient" : stats.coverage_complete);
+            const stats = comparison[key], risk = research?.[key];
+            const focused = key === scopes[scope].pool;
+            const partial = poolPartialLabel(stats);
+            const riskPartial = riskPartialLabel(risk);
             return (
-              <tr key={key} className="border-b border-border-subtle align-top tabular-nums last:border-0">
-                <th scope="row" className="p-2 font-medium">
-                  <PoolGroupLabel label={label} stats={stats} />
+              <tr key={key} className={`grid grid-cols-2 border-b border-border-subtle align-top tabular-nums last:border-0 @min-[38rem]:table-row ${focused ? "bg-accent-soft" : ""}`}>
+                <th scope="row" className="col-span-2 p-2 font-medium">
+                  <span className={`block rounded px-1 ${focused ? "bg-accent-soft" : ""}`}>{label}</span>
+                  {focused && <span className="ui-badge mt-1">目前關注</span>}
+                  {key === "comparable_shadow" && <small className="block text-text-muted">符合基本資格但未進榜</small>}
+                  {partial && <small className="mt-1 block text-text-muted">{partial}</small>}
                 </th>
-                <td className="p-2">
+                <td className={poolCell} data-label="有效樣本">
                   {stats.evaluated_count}／{stats.sample_count}
-                  <small className="block text-text-muted">
-                    訊號日／股票數 {stats.signal_date_count}／{stats.distinct_symbol_count}
-                  </small>
+                  <small className="block text-text-muted">訊號日／股票數 {stats.signal_date_count}／{stats.distinct_symbol_count}</small>
                 </td>
-                <td className="p-2">{poolMetric(stats, stats.positive_excess_rate, true)}</td>
-                <td className="p-2">
+                <td className={poolCell} data-label="超越大盤比例">{poolMetric(stats, stats.positive_excess_rate, true)}</td>
+                <td className={poolCell} data-label="超額報酬中位數">
                   <span>{poolMetric(stats, stats.median_excess_return_pct)}</span>
-                  {risk && (
-                    <small className="block text-text-muted">
-                      價格報酬 <span>{poolMetric(stats, risk.median_return_pct)}</span>
-                    </small>
-                  )}
+                  {risk && <small className="block text-text-muted">價格報酬 <span>{poolMetric(stats, risk.median_return_pct)}</span></small>}
                 </td>
-                <td className="p-2">
-                  {risk ? (
-                    <>
-                      <p>
-                        中位回撤 <span>{poolMetric(stats, risk.median_adverse_excursion_pct)}</span>
-                      </p>
-                      <p>
-                        最差 10% 平均{" "}
-                        <span>
-                          {smallSample ? "需至少 10 筆樣本" : poolMetric(stats, risk.worst_decile_mean_return_pct)}
-                        </span>
-                      </p>
-                      <small className="block text-text-muted">
-                        期間最深跌幅 <span>{poolMetric(stats, risk.worst_adverse_excursion_pct)}</span>
-                      </small>
-                    </>
-                  ) : (
-                    <>
-                      未滿期 {stats.immature_count}／事件排除 {stats.excluded_event_count ?? "—"}／異常缺漏{" "}
-                      {poolDataGaps(stats)}
-                    </>
-                  )}
+                <td className={poolCell} data-label={risk ? "下檔風險" : "樣本完整度"}>
+                  {risk ? <>
+                    <p>中位回撤 <span>{drawdownMetric(risk, risk.median_adverse_excursion_pct)}</span></p>
+                    {riskPartial && <small className="block text-text-muted">{riskPartial}</small>}
+                    <p>最差 10% 平均 <span>{tailMetric(risk)}</span></p>
+                    <small className="block text-text-muted">期間最深跌幅 <span>{drawdownMetric(risk, risk.worst_adverse_excursion_pct)}</span></small>
+                  </> : <>未滿期 {stats.immature_count}／事件排除 {stats.excluded_event_count ?? "—"}／異常缺漏 {poolDataGaps(stats)}</>}
                 </td>
               </tr>
             );

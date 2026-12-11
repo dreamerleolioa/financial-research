@@ -1,9 +1,12 @@
 import type { RefObject } from "react";
 import type { DailyRadarValidationCohort, DailyRadarValidationResponse } from "../../lib/dailyRadarTypes";
 import { ResearchAudit } from "./ResearchPoolQuality";
-import { cutoffLabel, gapCount, panel } from "./ValidationHelpers";
+import { cutoffLabel, gapCount, marketEventReasons, panel } from "./ValidationHelpers";
+
+import { scopes, type ValidationScope } from "./ValidationNarrative";
 
 const reasonLabels: Record<string, string> = {
+  ...marketEventReasons,
   candidate_history_gap_or_invalid_ohlc: "股價歷史缺漏或價格無效",
   reference_date_unknown_or_stale: "參考價格日期不明或落後",
   reference_missing_or_invalid: "缺少有效支撐／壓力參考",
@@ -18,19 +21,19 @@ const reasonLabels: Record<string, string> = {
 export function ValidationAudit({
   data,
   cohort,
-  priority,
+  scope,
   windowDays,
   cost,
   auditRef,
 }: {
   data: DailyRadarValidationResponse;
   cohort?: DailyRadarValidationCohort;
-  priority: number;
+  scope: ValidationScope;
   windowDays: number;
   cost: string;
   auditRef: RefObject<HTMLDetailsElement | null>;
 }) {
-  const focused = cohort?.windows[windowDays]?.[`top_${priority}`];
+  const focused = cohort?.windows[windowDays]?.[scope];
   const research = cohort?.research_pool_comparison?.[windowDays];
   const historical = cohort?.pool_comparison?.[windowDays];
   return (
@@ -60,16 +63,14 @@ export function ValidationAudit({
       </dl>
       {focused && (
         <section className="mt-5">
-          <h3 className="font-semibold text-text-primary">每日前 {priority} 檔的樣本完整度</h3>
+          <h3 className="font-semibold text-text-primary">{scopes[scope].short}的樣本完整度</h3>
           <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-4 text-xs sm:grid-cols-3">
             {[
               ["資料尚未涵蓋完整觀察期", focused.immature_observation_count],
               ["尚未計算突破診斷", focused.missing_diagnostic_count],
               ["缺少已保存驗證結果", focused.missing_outcome_count],
               ["重複觀察（不重算）", focused.excluded_repeat_count],
-              ...(focused.excluded_event_count == null
-                ? []
-                : [["合法市場事件排除（拆股／減資／停牌／下市）", focused.excluded_event_count]]),
+              ["合法市場事件排除（拆股／減資／停牌／下市）", focused.excluded_event_count ?? "—"],
               ["異常缺漏", gapCount(focused)],
               ["滿期仍未突破", focused.status_counts.unconfirmed ?? 0],
               ["首次入選時已突破", focused.status_counts.already_broken_out ?? 0],
@@ -89,8 +90,8 @@ export function ValidationAudit({
               <summary className="min-h-10 cursor-pointer text-sm text-text-secondary">查看資料不足原因</summary>
               <ul className="space-y-2 text-xs text-text-muted">
                 {Object.entries(focused.missing_reasons).map(([reason, count]) => (
-                  <li key={reason}>
-                    {reasonLabels[reason] ?? `其他資料問題（${reason}）`}：{count} 筆
+                  <li key={reason} className="break-words">
+                    {reasonLabels[reason] ?? `其他紀錄（${reason}）`}：{count} 筆
                   </li>
                 ))}
               </ul>
@@ -116,7 +117,7 @@ export function ValidationAudit({
         <dl className="mt-4 grid gap-2 border-t border-border-subtle pt-3 text-xs sm:grid-cols-2">
           {Object.entries(cohort.strategy).map(([key, value]) => (
             <div key={key}>
-              <dt className="text-text-faint">
+              <dt className="text-text-muted">
                 {(
                   {
                     scoring_version: "評分版本",

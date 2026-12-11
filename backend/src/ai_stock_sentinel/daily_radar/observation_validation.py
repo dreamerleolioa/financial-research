@@ -1,10 +1,11 @@
 """Versioned, diagnostic-only observation events; original return outcomes stay intact."""
 from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import func, select
 
@@ -19,7 +20,9 @@ from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar, pen
 from ai_stock_sentinel.db.models import DailyRadarCandidate, DailyRadarRun
 
 OBSERVATION_DIAGNOSTIC_VERSION = "daily-radar-observation-v1"
-EVENT_STATUSES = frozenset({"confirmed", "invalidated", "unconfirmed"})
+EVENT_DATE_FIELDS = {"confirmed": "confirmation_date", "invalidated": "invalidation_date",
+                     "unconfirmed": "waiting_end_date"}
+EVENT_STATUSES = frozenset(EVENT_DATE_FIELDS)
 
 
 def canonical_radar_run_ids(*, market: str, start_date: date | None = None,
@@ -169,10 +172,24 @@ def complete_window_diagnostic(candidate, diagnostic, sessions):
     return status == 'unconfirmed' and waiting == sessions[-1] and confirmed is None and invalidated is None
 
 
+class _EvaluatedObservation(NamedTuple):
+    candidate: Mapping[str, Any]
+    signal_date: date | None
+    daily_rank: int
+    pool_complete: bool
+    diagnostic: Mapping[str, Any]
+
+
+def _outcomes_by_candidate(outcomes):
+    return {(candidate_key(dict(row) | {"record_date": row.get("signal_date")}),
+             int(row["window_days"])): row for row in outcomes}
+
+
 def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]],
                        windows: Sequence[int], *, as_of_date: date | None,
                        benchmark_prices: Sequence[Mapping[str, Any]] | None = None,
-                       calendar: MaturityCalendar | None = None) -> dict[str, Any]:
+                       calendar: MaturityCalendar | None = None,
+                       research_outcomes: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Fix daily ranks before joining outcomes; never backfill an absent top-ranked result."""
     by_day = defaultdict(list)
     for candidate in candidates:
@@ -190,17 +207,26 @@ def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequen
             if (day := parse_date(row.get("date"))) is not None
             and (as_of_date is None or day <= as_of_date)
             and (close := number(row.get("close"))) is not None and close > 0)
-    by_candidate = {(candidate_key(dict(row) | {"record_date": row.get("signal_date")}),
-                     int(row["window_days"])): row for row in outcomes}
+    by_candidate = _outcomes_by_candidate(outcomes)
+    research = _outcomes_by_candidate(research_outcomes) if research_outcomes is not None else None
     result = []
     for cohort, ranked in sorted(cohorts.items()):
         groups = {"all_selected": ranked, "top_3": [row for row in ranked if row[1] <= 3],
                   "remaining_after_3": [row for row in ranked if row[1] > 3],
                   "top_5": [row for row in ranked if row[1] <= 5],
                   "remaining_after_5": [row for row in ranked if row[1] > 5]}
-        result.append({"strategy": dict(zip(STRATEGY_FIELDS, cohort)), "windows": {
-            str(window): {name: _summarize(rows, by_candidate, window, calendar) for name, rows in groups.items()}
-            for window in windows}})
+        cohort_report = {"strategy": dict(zip(STRATEGY_FIELDS, cohort)), "windows": {}}
+        if research is not None:
+            cohort_report["recent_examples"] = {}
+        for window in windows:
+            window_stats = {}
+            for name, rows in groups.items():
+                summary, evaluated = _summarize(rows, by_candidate, window, calendar)
+                window_stats[name] = summary
+                if name == "all_selected" and research is not None:
+                    cohort_report["recent_examples"][str(window)] = _recent_examples(evaluated, research, window)
+            cohort_report["windows"][str(window)] = window_stats
+        result.append(cohort_report)
     return {"version": OBSERVATION_DIAGNOSTIC_VERSION,
             "population_scope": "first_available_selected_signal_per_symbol_and_strategy",
             "ranking_scope": "complete_supplied_daily_selected_pool_before_outcomes",
@@ -210,11 +236,11 @@ def observation_report(candidates: Sequence[Mapping[str, Any]], outcomes: Sequen
 
 def _summarize(ranked, outcomes, window, calendar):
     statuses, missing = Counter(), Counter()
-    diagnostics, evaluated_candidates = [], []
+    evaluated = []
     benchmarks = set()
     missing_outcomes = missing_diagnostics = skipped = immature = repeats = 0
     excluded_events = excluded_skipped = 0
-    for c, _rank, _pool_complete in ranked:
+    for c, rank, pool_complete in ranked:
         origin = c.get("observation_origin") or {}
         signal = parse_date(c.get("record_date"))
         first = parse_date(origin.get("first_seen_date"))
@@ -260,22 +286,20 @@ def _summarize(ranked, outcomes, window, calendar):
             missing[str(diagnostic["missing_reason"])] += 1
         if diagnostic.get("status") in EVENT_STATUSES:
             benchmarks.add(row.get("benchmark_symbol"))
-            diagnostics.append(diagnostic)
-            evaluated_candidates.append(c)
-    n = len(diagnostics)
+            evaluated.append(_EvaluatedObservation(c, signal, rank, pool_complete, diagnostic))
+    n = len(evaluated)
     pool_complete = all(complete for _c, _rank, complete in ranked)
     gaps = missing_outcomes + missing_diagnostics + skipped - excluded_skipped + statuses["insufficient_data"]
     benchmark_ok = len(benchmarks) <= 1
     coverage = coverage_fields(evaluated=n, evaluable=n + gaps, data_gaps=gaps,
                                excluded_events=excluded_events, comparable=pool_complete and benchmark_ok)
     display = coverage["coverage_status"] in ("complete", "partial")
-    confirmed = [d for d in diagnostics if d["status"] == "confirmed"]
-    return {
+    summary = {
         "candidate_ids": [c.get("candidate_id") for c, _rank, _complete in ranked],
         "signal_date_count": len({c.get("record_date") for c, _rank, _complete in ranked}),
         "selected_count": len(ranked), "evaluated_observation_count": n,
-        "evaluated_signal_date_count": len({c.get("record_date") for c in evaluated_candidates}),
-        "evaluated_distinct_symbol_count": len({c.get("symbol") for c in evaluated_candidates}),
+        "evaluated_signal_date_count": len({e.candidate.get("record_date") for e in evaluated}),
+        "evaluated_distinct_symbol_count": len({e.candidate.get("symbol") for e in evaluated}),
         "missing_outcome_count": missing_outcomes, "missing_diagnostic_count": missing_diagnostics,
         "immature_observation_count": immature, "excluded_repeat_count": repeats,
         "ranking_pool_complete": pool_complete,
@@ -283,11 +307,54 @@ def _summarize(ranked, outcomes, window, calendar):
         "missing_reasons": dict(sorted(missing.items())), **coverage,
         "confirmation_rate": statuses["confirmed"] / n if display else None,
         "invalidation_rate": statuses["invalidated"] / n if display else None,
-        "mean_lead_trading_days": _mean([d["lead_trading_days"] for d in confirmed]),
-        "mean_waiting_max_adverse_excursion_pct": _mean([d["waiting_max_adverse_excursion_pct"] for d in diagnostics]),
+        "mean_lead_trading_days": _mean([_lead_trading_days(e.diagnostic) for e in evaluated
+                                        if e.diagnostic["status"] == "confirmed"]),
+        "mean_waiting_max_adverse_excursion_pct": _mean([
+            number(e.diagnostic.get("waiting_max_adverse_excursion_pct")) for e in evaluated]),
         "means_scope": "evaluated_first_observations_only",
     }
+    return summary, evaluated
+
+
+def _recent_examples(evaluated, research, window):
+    ordered = sorted(
+        (e for e in evaluated if e.pool_complete and e.signal_date is not None),
+        key=lambda e: (-e.signal_date.toordinal(), e.daily_rank, e.candidate["symbol"]),
+    )
+    slots = [10, 5, 5]  # Ranks 1–3, 4–5 and 6 onward, respectively.
+    examples = []
+    for observation in ordered:
+        tier = bisect_left((3, 5), observation.daily_rank)
+        if not slots[tier]:
+            continue
+        slots[tier] -= 1
+        candidate, diagnostic = observation.candidate, observation.diagnostic
+        row = research.get((candidate_key(candidate), window), {})
+        metrics = row.get("outcome") or {}
+        if (row.get("status") != "validated" or metrics.get("return_basis") != "next_open"
+                or metrics.get("price_basis") != "unadjusted_price"):
+            metrics = {}
+        status = diagnostic["status"]
+        examples.append({
+            "symbol": candidate["symbol"], "name": candidate["name"], "primary_bucket": candidate["primary_bucket"],
+            "signal_date": observation.signal_date, "daily_rank": observation.daily_rank, "status": status,
+            "event_date": parse_date(diagnostic.get(EVENT_DATE_FIELDS[status])),
+            "support_reference": number(diagnostic.get("support_reference")),
+            "resistance_reference": number(diagnostic.get("resistance_reference")),
+            "lead_trading_days": _lead_trading_days(diagnostic),
+            "waiting_max_adverse_excursion_pct": number(diagnostic.get("waiting_max_adverse_excursion_pct")),
+            "next_open_return_pct": number(metrics.get("forward_return_pct")),
+            "next_open_excess_return_pct": number(metrics.get("excess_return_vs_benchmark_pct")),
+        })
+        if not any(slots):
+            break
+    return examples
+
+
+def _lead_trading_days(diagnostic):
+    days = diagnostic.get("lead_trading_days")
+    return days if diagnostic["status"] == "confirmed" and type(days) is int and days > 0 else None
 
 
 def _mean(values):
-    return round(sum(values) / len(values), 4) if values else None
+    return round(sum(values) / len(values), 4) if values and None not in values else None

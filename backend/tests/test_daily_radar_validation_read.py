@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from ai_stock_sentinel.daily_radar import dependencies, read_router
 from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
+from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
 from ai_stock_sentinel.db.models import (
     DailyRadarRun, DailyRadarCandidate, DailyRadarForwardValidationResult,
     DailyRadarPreparedRun, StockRawData,
@@ -63,20 +64,22 @@ def add_candidate(session, run, symbol="2330.TW", *, score=90, selection="v1", s
 
 
 def add_result(session, row, *, status="confirmed", diagnostic=True, window=5,
-               version=FORWARD_VALIDATION_VERSION, benchmark_symbol="TAIEX"):
+               version=FORWARD_VALIDATION_VERSION, benchmark_symbol="TAIEX",
+               target_date=date(2026, 6, 8), diagnostic_fields=None):
     payload = {"forward_return_pct": 2, "secret": "DO_NOT_EXPOSE"}
     if diagnostic:
         payload["observation_diagnostic"] = {
             "version": "daily-radar-observation-v1", "status": status,
             "lead_trading_days": 3 if status == "confirmed" else None,
             "waiting_max_adverse_excursion_pct": -2,
-        }
+        } | (diagnostic_fields or {})
     result = DailyRadarForwardValidationResult(candidate_id=row.id, window_days=window,
         validation_version=version, status="validated", signal_date=row.run.run_date,
-        target_date=date(2026, 6, 8), benchmark_symbol=benchmark_symbol,
-        evaluation_as_of_date=date(2026, 6, 8), outcome=payload)
+        target_date=target_date, benchmark_symbol=benchmark_symbol,
+        evaluation_as_of_date=target_date, outcome=payload)
     session.add(result)
     certify_results(session, [result])
+    return result
 
 
 def certify_results(session, results=None):
@@ -414,6 +417,139 @@ def test_read_keeps_full_daily_ranks_and_returns_only_aggregate_public_fields(st
     assert body["last_evaluated_date"] == "2026-06-08"
     assert body["calendar_through_date"] == "2026-06-30"
     assert not any(term in response.text for term in ("candidate_ids", "DO_NOT_EXPOSE", "input_snapshot", "forward_return_pct"))
+
+
+def test_recent_examples_publish_only_first_closed_observations_from_the_full_public_ranking(storage):
+    session, client, engine = storage
+    add_candidate(session, add_run(session, date(2026, 5, 29)), "2603.TW")
+    run = add_run(session, count=11)
+    add_candidate(session, run, "1101.TW", score=100)  # Missing outcome keeps first place.
+    other = add_candidate(session, run, "2201.TW", score=95, selection="v2")
+    confirmed = add_candidate(session, run, "2330.TW", score=90)
+    invalidated = add_candidate(session, run, "2317.TW", score=90)
+    unconfirmed = add_candidate(session, run, "2454.TW", score=85)
+    repeat = add_candidate(session, run, "2603.TW", score=80)
+    skipped = add_candidate(session, run, "3010.TW", score=75)
+    excluded = [
+        (add_candidate(session, run, symbol, score=70), fields)
+        for symbol, fields in [
+            ("3001.TW", {"version": "old"}), ("3002.TW", {"status": "not_first_observation"}),
+            ("3003.TW", {"first_seen_date": "2026-05-29"}), ("3004.TW", {"status": "target_session_suspended"}),
+        ]
+    ]
+    for symbol, cohort in [("9901.TW", "comparable"), ("9902.TW", "eligibility_audit")]:
+        shadow = add_candidate(session, run, symbol, status="shadow", score=110)
+        shadow.shadow_cohort = cohort
+        excluded.append((shadow, {}))
+    for row, fields in excluded:
+        add_result(session, row, diagnostic_fields=fields)
+    skipped_result = add_result(session, skipped)
+    skipped_result.status, skipped_result.skip_reason = "skipped", "missing_benchmark_price"
+    add_result(session, repeat)
+    add_result(session, other)
+    add_result(session, confirmed, diagnostic_fields={
+        "confirmation_date": "2026-06-04", "support_reference": 95, "resistance_reference": 105,
+        "waiting_max_adverse_excursion_pct": -2.5, "private_note": "DO_NOT_EXPOSE",
+    })
+    add_result(session, invalidated, status="invalidated",
+               diagnostic_fields={"invalidation_date": "2026-06-03", "lead_trading_days": 2})
+    add_result(session, unconfirmed, status="unconfirmed", diagnostic_fields={"waiting_end_date": "2026-06-08"})
+    add_result(session, confirmed, window=10, target_date=date(2026, 6, 15))
+    research = add_result(session, confirmed, version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    research.outcome = research.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+                                           "forward_return_pct": 7.25, "excess_return_vs_benchmark_pct": -1.5}
+    add_candidate(session, add_run(session, date(2026, 6, 29)), "2881.TW")
+    add_calendar(session)
+    session.commit()
+
+    statements = []
+    event.listen(engine, "before_cursor_execute", lambda c, cu, sql, p, ctx, many: statements.append(sql))
+    response = client.get("/daily-radar/validation?lookback_days=30")
+    assert response.status_code == 200
+    cohorts = {c["strategy"]["selection_version"]: c for c in response.json()["cohorts"]}
+    examples = cohorts["v1"]["recent_examples"]
+    assert [(e["symbol"], e["daily_rank"]) for e in examples["5"]] == [
+        ("2317.TW", 3), ("2330.TW", 4), ("2454.TW", 5),
+    ]
+    invalidated_example, confirmed_example, unconfirmed_example = examples["5"]
+    assert confirmed_example == {
+        "symbol": "2330.TW", "name": "測試股票", "signal_date": "2026-06-01", "daily_rank": 4,
+        "primary_bucket": "support_retest", "status": "confirmed", "event_date": "2026-06-04",
+        "support_reference": 95, "resistance_reference": 105, "lead_trading_days": 3,
+        "waiting_max_adverse_excursion_pct": -2.5, "next_open_return_pct": 7.25,
+        "next_open_excess_return_pct": -1.5,
+    }
+    assert (invalidated_example["status"], invalidated_example["event_date"]) == ("invalidated", "2026-06-03")
+    assert invalidated_example["lead_trading_days"] is None
+    assert (unconfirmed_example["status"], unconfirmed_example["event_date"]) == ("unconfirmed", "2026-06-08")
+    assert [e["symbol"] for e in examples["10"]] == ["2330.TW"]
+    for example in (invalidated_example, unconfirmed_example, examples["10"][0]):
+        assert example["next_open_return_pct"] is None and example["next_open_excess_return_pct"] is None
+    assert examples["20"] == examples["40"] == examples["60"] == []
+    assert [(e["symbol"], e["daily_rank"]) for e in cohorts["v2"]["recent_examples"]["5"]] == [("2201.TW", 2)]
+    stats = cohorts["v1"]["windows"]["5"]["all_selected"]
+    assert stats["excluded_repeat_count"] == stats["immature_observation_count"] == 1
+    assert not any(key in response.text for key in ("candidate_ids", "input_snapshot", "forward_return_pct",
+                                                    "private_note", "DO_NOT_EXPOSE"))
+    assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements)
+    assert not session.new and not session.dirty
+
+
+@pytest.mark.parametrize("status,basis,price,gross,excess,expected", [
+    ("skipped", "next_open", "unadjusted_price", 7, 2, (None, None)),
+    ("validated", "signal_close", "unadjusted_price", 7, 2, (None, None)),
+    ("validated", "next_open", "adjusted_price", 7, 2, (None, None)),
+    ("validated", "next_open", "unadjusted_price", "NaN", 0, (None, 0)),
+    ("validated", "next_open", "unadjusted_price", 0, "Infinity", (0, None)),
+])
+def test_recent_examples_validate_numeric_fields_and_next_open_basis(
+        storage, status, basis, price, gross, excess, expected):
+    session, client, _ = storage
+    candidate = add_candidate(session, add_run(session))
+    add_result(session, candidate, diagnostic_fields={
+        "confirmation_date": "2026-06-35", "lead_trading_days": True, "support_reference": "NaN",
+        "resistance_reference": False, "waiting_max_adverse_excursion_pct": "-Infinity",
+    })
+    research = add_result(session, candidate, version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    research.status = status
+    research.outcome = research.outcome | {"return_basis": basis, "price_basis": price,
+                                           "forward_return_pct": gross, "excess_return_vs_benchmark_pct": excess}
+    add_calendar(session)
+    session.commit()
+    response = client.get("/daily-radar/validation")
+    assert response.status_code == 200
+    cohort, = response.json()["cohorts"]
+    example, = cohort["recent_examples"]["5"]
+    assert (example["next_open_return_pct"], example["next_open_excess_return_pct"]) == expected
+    for field in ("event_date", "lead_trading_days", "support_reference", "resistance_reference",
+                  "waiting_max_adverse_excursion_pct"):
+        assert example[field] is None
+    stats = cohort["windows"]["5"]["all_selected"]
+    assert stats["mean_lead_trading_days"] is None and stats["mean_waiting_max_adverse_excursion_pct"] is None
+
+
+def test_recent_examples_reserve_rank_tiers_across_complete_days():
+    from ai_stock_sentinel.daily_radar.observation_validation import OBSERVATION_DIAGNOSTIC_VERSION, observation_report
+
+    candidates, outcomes = [], []
+    for day in (2, 5, 1, 3, 4):
+        signal = date(2026, 6, day).isoformat()
+        for rank in range(7, 0, -1):
+            symbol = f"23{day}{rank}.TW"
+            candidates.append({"record_date": signal, "symbol": symbol, "name": symbol, "selection_status": "selected",
+                               "observation_score": 90, "primary_bucket": "support_retest",
+                               "daily_selected_pool_count": 8 if day == 5 else 7,
+                               "observation_origin": {"scope": "available_public_history", "first_seen_date": signal}})
+            outcomes.append({"signal_date": signal, "symbol": symbol, "window_days": 5, "status": "validated",
+                             "outcome": {"observation_diagnostic": {"version": OBSERVATION_DIAGNOSTIC_VERSION,
+                                        "status": "unconfirmed", "waiting_max_adverse_excursion_pct": -1}}})
+    report = observation_report(candidates, outcomes, [5], as_of_date=date(2026, 6, 30), research_outcomes=[])
+    cohort, = report["cohorts"]
+    assert cohort["windows"]["5"]["all_selected"]["ranking_pool_complete"] is False
+    actual = [(e["symbol"], e["daily_rank"]) for e in cohort["recent_examples"]["5"]]
+    assert actual == [(f"23{day}{rank}.TW", rank) for day, ranks in [
+        (4, range(1, 8)), (3, range(1, 8)), (2, (1, 2, 3, 4, 6)), (1, (1,)),
+    ] for rank in ranks]
 
 
 def test_cohorts_are_separate_and_default_to_latest_signal_strategy(storage):
