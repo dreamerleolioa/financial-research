@@ -187,17 +187,21 @@ class WorkHandlers:
         return self._collect_context(claim, 'full_margin')
 
     def _capture_technical_payloads(self, collection, claim):
+        from ai_stock_sentinel.daily_radar.raw_data import _is_supported_local_bar_symbol
+
         def fetch():
             payloads = collection.fetch()
             diagnostics = getattr(collection.technical_fetcher, 'diagnostics', {})
             return {'payloads': payloads, 'conflicts': {s: d for s, d in diagnostics.items() if d.get('conflicting_ohlc')}}
 
-        captured, _ = self.store.capture_operation(operation='technical-refresh-payload',
-            params={'symbol': claim.scope['symbol'], 'run_date': str(claim.run_date)},
-            fetch=fetch)
+        symbol = claim.scope['symbol']
+        params = {'symbol': symbol, 'run_date': str(claim.run_date)}
+        if _is_supported_local_bar_symbol(symbol):
+            # Older payloads may cache a rejected TW or an unchecked TWO candle.
+            params['repair_policy'] = 'post-session-corporate-action-v1'
+        captured, _ = self.store.capture_operation(operation='technical-refresh-payload', params=params, fetch=fetch)
         payloads = captured['payloads']
-        # A cached technical payload still depends on the source revisions
-        # that proved a face value change, even if this claim made no HTTP calls.
+        # A cached repair still depends on the exchange reports that justified it.
         for payload in payloads.values():
             repair = (payload.get('source_provenance') or {}).get('repair') or {}
             change = repair.get('face_value_change') or {}
@@ -448,7 +452,7 @@ class WorkHandlers:
     def collect_managed_raw(self, claim):
         from ai_stock_sentinel.daily_radar.raw_data import (
             LocalFirstBatchTechnicalFetcher, prepare_daily_radar_raw_payloads,
-            ensure_daily_radar_raw_rows, current_daily_radar_raw_rows,
+            ensure_daily_radar_raw_rows, reusable_final_raw_symbols,
         )
         from ai_stock_sentinel.daily_radar.pipeline_support import _industry_classifications_by_symbol, _materialize_industry_classifications, _finish_managed_raw_data_refresh
         from ai_stock_sentinel.daily_radar.managed_raw_data import ManagedRawDataSelection
@@ -463,8 +467,8 @@ class WorkHandlers:
             rows = ensure_daily_radar_raw_rows(db, claim.run_date, [symbol], technical_fetcher=fetcher, fetched_payloads=payloads)
             _materialize_industry_classifications(rows, resolver=industries.get)
             db.flush()
-            current = current_daily_radar_raw_rows(get_final_raw_data_rows_for_symbols(db, run_date=claim.run_date, symbols=symbols), run_date=claim.run_date)
-            covered = {row.symbol for row in current}
+            final_rows = get_final_raw_data_rows_for_symbols(db, run_date=claim.run_date, symbols=symbols)
+            covered = reusable_final_raw_symbols(db, final_rows, run_date=claim.run_date)
             selection = ManagedRawDataSelection(tuple(symbols), tuple(symbols), len(symbols), claim.scope.get('deferred', 0))
             _finish_managed_raw_data_refresh(db, prepared=prepared(db, claim.run_date),
                 request=DailyRadarManagedRawDataRefreshRequest(run_date=claim.run_date), run_date=claim.run_date,

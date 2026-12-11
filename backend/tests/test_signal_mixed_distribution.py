@@ -211,37 +211,38 @@ def test_mixed_monthly_price_outage_remains_retryable_on_reuse(price_path):
         assert row["skip_reason"] == "validation_price_source_unavailable", attempt
 
 
+def capture_custom(code, prev, cash_text, free_text, ref, combined, *,
+                   issued="0 股", price="0 元／股", shares="0 股", allocs=("0 股", "0 股", "0 股"), days=DAYS):
+    def capture(path, params):
+        if path in {"/exchangeReport/STOCK_DAY", "/indicesReport/MI_5MINS_HIST"}:
+            index = "stockNo" not in params
+            field = "指數" if index else "價"
+            prices = [22000, 22050] if index else [prev, float(ref)]
+            raw = {"stat": "OK", "date": "20260901",
+                   "title": "發行量加權股價指數歷史資料" if index else f"115年09月 {code} 標的 各日成交資訊",
+                   "fields": ["日期", *[k + field for k in ("開盤", "最高", "最低", "收盤")], "成交股數", "成交金額"],
+                   "data": [[f"115/09/{day.day:02d}", *([p] * 4), 100, 1000] for day, p in zip(days, prices)]}
+        elif path == twse.RIGHTS_DETAIL:
+            row = {"股票代號": code, CASH: cash_text, FREE: free_text, BONUS: "0 股", ISSUE: issued,
+                   "a. 公開承銷": allocs[0], "b. 員工認購": allocs[1], " c. 原股東認購": allocs[2],
+                   "每股認購金額": price, "按股東持股比例每千股認購": shares}
+            raw = {"stat": "ok", "fields": list(row), "data": [list(row.values())]}
+        else:
+            raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
+                   "fields": ["恢復買賣日期", "股票代號"], "data": []}
+            if path == twse.EX_RIGHTS:
+                raw.update(fields=["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料", "除權息參考價", "權值+息值"],
+                           data=[[f"115年{days[1]:%m月%d日}", code, f"{prev:.2f}", "權息", f"{code},{days[1]:%Y%m%d}", ref, combined]])
+        return raw, receipt(path, params, raw)
+    provider = RecoveringResearchPriceProvider()
+    provider.capture_twse_report = capture
+    return OfficialPriceCollector(provider, return_basis="signal_close").collect(f"{code}.TW", *days)
+
+
 def test_mixed_distribution_accepts_bounded_fractional_free_shares_and_three_way_issue():
     # 9933.TW: displayed 19.1 shares/1000 has +/-0.05 rounding radius matching TWT49U 38.79 / 1.503161.
     cand_9933 = {"symbol": "9933.TW", "record_date": str(SIGNAL), "data_dates": {"ohlcv": str(SIGNAL)},
                  "input_snapshot": {"ohlcv": {"close": 40.3}}}
-    def capture_custom(code, prev, cash_text, free_text, ref, combined, *,
-                       issued="0 股", price="0 元／股", shares="0 股", allocs=("0 股", "0 股", "0 股")):
-        def capture(path, params):
-            if path in {"/exchangeReport/STOCK_DAY", "/indicesReport/MI_5MINS_HIST"}:
-                index = "stockNo" not in params
-                field = "指數" if index else "價"
-                prices = [22000, 22050] if index else [prev, float(ref)]
-                raw = {"stat": "OK", "date": "20260901",
-                       "title": "發行量加權股價指數歷史資料" if index else f"115年09月 {code} 標的 各日成交資訊",
-                       "fields": ["日期", *[k + field for k in ("開盤", "最高", "最低", "收盤")], "成交股數", "成交金額"],
-                       "data": [[f"115/09/{day.day:02d}", *([p] * 4), 100, 1000] for day, p in zip(DAYS, prices)]}
-            elif path == twse.RIGHTS_DETAIL:
-                row = {"股票代號": code, CASH: cash_text, FREE: free_text, BONUS: "0 股", ISSUE: issued,
-                       "a. 公開承銷": allocs[0], "b. 員工認購": allocs[1], " c. 原股東認購": allocs[2],
-                       "每股認購金額": price, "按股東持股比例每千股認購": shares}
-                raw = {"stat": "ok", "fields": list(row), "data": [list(row.values())]}
-            else:
-                raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
-                       "fields": ["恢復買賣日期", "股票代號"], "data": []}
-                if path == twse.EX_RIGHTS:
-                    raw.update(fields=["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料", "除權息參考價", "權值+息值"],
-                               data=[["115年09月09日", code, f"{prev:.2f}", "權息", f"{code},20260909", ref, combined]])
-            return raw, receipt(path, params, raw)
-        provider = RecoveringResearchPriceProvider()
-        provider.capture_twse_report = capture
-        return OfficialPriceCollector(provider, return_basis="signal_close").collect(f"{code}.TW", SIGNAL, EX_DATE)
-
     ev_9933 = capture_custom("9933", 40.30, "0.763056 元／股", "19.1 股", "38.79", "1.503161")
     res_9933 = signal_action_evidence.classify_action(cand_9933, DAYS, ev_9933)
     assert res_9933 is not None and res_9933[0] == "stock_distribution_in_window"
@@ -275,12 +276,10 @@ def rehash_action_report(proof, url):
     proof["sha256"] = fingerprint({k: v for k, v in proof.items() if k != "sha256"})
 
 
-def test_tpex_mixed_distribution_closes_signal_close_window():
+def tpex_mixed_distribution():
     from ai_stock_sentinel.calibration import official_corporate_actions as actions
     from ai_stock_sentinel.calibration.research_prices import TPEX
 
-    cand = {"symbol": "1815.TWO", "record_date": str(SIGNAL), "data_dates": {"ohlcv": str(SIGNAL)},
-            "input_snapshot": {"ohlcv": {"close": 135.0}}}
     def tpex_receipt(path, params, raw):
         return {"source_url": f"{TPEX}{path}?{urlencode(params)}", "snapshot_sha256": fingerprint(raw),
                 "captured_at": "2026-12-03T19:32:16+00:00"}
@@ -313,31 +312,43 @@ def test_tpex_mixed_distribution_closes_signal_close_window():
     provider = RecoveringResearchPriceProvider()
     provider.capture_twse_report = capture_twse
     provider.capture_tpex_report = capture_tpex
-    evidence = OfficialPriceCollector(provider, return_basis="signal_close").collect("1815.TWO", SIGNAL, EX_DATE)
+    return OfficialPriceCollector(provider, return_basis="signal_close").collect("1815.TWO", SIGNAL, EX_DATE)
+
+
+def test_tpex_mixed_distribution_closes_signal_close_window():
+    cand = {"symbol": "1815.TWO", "record_date": str(SIGNAL), "data_dates": {"ohlcv": str(SIGNAL)},
+            "input_snapshot": {"ohlcv": {"close": 135.0}}}
+    evidence = tpex_mixed_distribution()
     res = signal_action_evidence.classify_action(cand, DAYS, evidence)
     assert res is not None and res[0] == "stock_distribution_in_window"
     assert res[1]["version"] == signal_action_evidence.VERSION
     assert signal_action_evidence.matches(res[1], res[0], "1815.TWO", list(map(str, DAYS)), published_close=135.0)
 
 
-def signal_companion_window(previous_close="80.30", *, dividend=None):
-    later = date(2026, 9, 10)
-    days = [SIGNAL, EX_DATE, later]
+def signal_companion_window(previous_close="80.30", *, dividend=None, later=date(2026, 9, 10)):
+    days = [SIGNAL, EX_DATE]
+    if later.month != SIGNAL.month:
+        days.append(date(2026, 11, 26))
+    days.append(later)
     def capture(path, params):
         if path in {"/exchangeReport/STOCK_DAY", "/indicesReport/MI_5MINS_HIST"}:
             index = "stockNo" not in params
             field = "指數" if index else "價"
-            prices = [22000, 22050, 22100] if index else [91.3, 80.3, 79.0]
-            raw = {"stat": "OK", "date": "20260901",
-                   "title": "發行量加權股價指數歷史資料" if index else "115年09月 3706 神達 各日成交資訊",
+            prices = [91.3, 80.3, 79.0] if len(days) == 3 else [91.3, 80.3, 60.1, 59.0]
+            if index:
+                prices = [22000 + 50 * i for i in range(len(days))]
+            month = params["date"]
+            raw = {"stat": "OK", "date": month,
+                   "title": "發行量加權股價指數歷史資料" if index else f"115年{month[4:6]}月 3706 神達 各日成交資訊",
                    "fields": ["日期", *[k + field for k in ("開盤", "最高", "最低", "收盤")], "成交股數", "成交金額"],
-                   "data": [[f"115/09/{d.day:02d}", *([p] * 4), 100, 1000] for d, p in zip(days, prices)]}
+                   "data": [[f"115/{d:%m/%d}", *([p] * 4), 100, 1000] for d, p in zip(days, prices, strict=True)
+                            if d.strftime("%Y%m01") == month]}
         elif path == twse.RIGHTS_DETAIL and params["T1"] == "20260909":
             row = {"股票代號": "3706", CASH: "3 元／股", FREE: "100 股", BONUS: "0 股", ISSUE: "0 股",
                    "a. 公開承銷": "0 股", "b. 員工認購": "0 股", " c. 原股東認購": "0 股",
                    "每股認購金額": "0 元／股", "按股東持股比例每千股認購": "0 股"}
             raw = {"stat": "ok", "fields": list(row), "data": [list(row.values())]}
-        elif path == twse.RIGHTS_DETAIL and params["T1"] == "20260910":
+        elif path == twse.RIGHTS_DETAIL and params["T1"] == later.strftime("%Y%m%d"):
             row = {"股票代號": "3706", CASH: "0 元／股", FREE: "0 股", BONUS: "0 股", ISSUE: "120,000,000 股",
                    "每股認購金額": "52 元／股", "按股東持股比例每千股認購": "65.75641004 股"}
             if dividend is not None:
@@ -351,10 +362,13 @@ def signal_companion_window(previous_close="80.30", *, dividend=None):
                 raw.update(fields=["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料", "除權息參考價", "權值+息值"],
                            data=[
                                ["115年09月09日", "3706", "91.30", "權息", "3706,20260909", "80.27", "11.027273"],
-                               ["115年09月10日", "3706", previous_close, "權", "3706,20260910", "78.55", "1.750000"],
+                               [f"115年{later:%m月%d日}", "3706", previous_close, "權", f"3706,{later:%Y%m%d}", "78.55", "1.750000"],
                            ])
                 if dividend is not None:
                     raw["data"][1][3:] = ["息", "3706,20260910", f"{80.3 - dividend:.2f}", f"{dividend:.6f}"]
+                raw["data"] = [row for row in raw["data"] if params["startDate"] <= row[4].split(",")[1] <= params["endDate"]]
+                if not raw["data"]:
+                    raw = {"stat": "很抱歉，沒有符合條件的資料!"}
         return raw, receipt(path, params, raw)
 
     provider = RecoveringResearchPriceProvider()

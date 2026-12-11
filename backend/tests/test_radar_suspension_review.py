@@ -48,6 +48,9 @@ def test_general_halt_receipts_require_full_target_session(suffix, market_path, 
     target = date(2026, 6, 4)
     symbol = '5880.' + suffix
     def capture(path, params):
+        if suffix == "TWO" and path == "/openapi/v1/tpex_cmode":
+            assert params == {}
+            return [], {}
         assert path == market_path
         date_fields = ['暫停交易日期', '暫停交易時間', '恢復交易日期', '恢復交易時間']
         if suffix == 'TW':

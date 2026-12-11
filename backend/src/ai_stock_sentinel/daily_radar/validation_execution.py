@@ -79,7 +79,7 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
     from ai_stock_sentinel.daily_radar.observation_validation import evaluate_observation
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
     from ai_stock_sentinel.daily_radar.window_identity import bind_window
-    from ai_stock_sentinel.daily_radar.trading_status import proven_suspension, suspended_outcome
+    from ai_stock_sentinel.daily_radar.trading_status import delisted_outcome, suspended_outcome, vendor_price_targets
     from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
     from ai_stock_sentinel.daily_radar.work_queue import LostLease
     from yfinance.exceptions import YFRateLimitError
@@ -101,7 +101,7 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
         targets = sorted({days[-1] for _, days in windows})
         official_by_target = (collect_targets(symbol, start, targets) if collect_targets else
                               {target: collect_official(symbol, start, target) for target in targets})
-        tradable_targets = [t for t in targets if not proven_suspension(official_by_target[t], symbol, t)]
+        tradable_targets = vendor_price_targets(windows, official_by_target, symbol, accept_signal_close_prices)
         adjusted, price_unavailable = [], False
         if tradable_targets:
             try:
@@ -135,13 +135,17 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
                 validation_version=FORWARD_VALIDATION_VERSION, hit_threshold_pct=0,
                 trading_calendar=calendar.sessions,
             )
+            if delisted := delisted_outcome(row, candidate, days, official, accepted.reason):
+                outcomes.append(delisted)
+                continue
             if suspended := suspended_outcome(row, candidate, days, official):
                 outcomes.append(suspended)
                 continue
             if (accepted.reason == "official_corporate_action_in_window" and row["skip_reason"] in
                     {"missing_future_price", "missing_benchmark"}):
                 from ai_stock_sentinel.daily_radar import signal_action_evidence
-                action = signal_action_evidence.classify_action(candidate, days, official)
+                action = signal_action_evidence.classify_action(
+                    candidate, days, official, anchor_evidence=accepted.proof.get("basis_evidence"))
                 if action is not None:
                     reason, evidence = action
                     row = row | {"skip_reason": reason, "target_date": str(days[-1]), "outcome": {

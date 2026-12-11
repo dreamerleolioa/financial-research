@@ -91,6 +91,7 @@ def _action_reports(proof, code, dates):
     companion_dividend_rows = {}
     action = proof["action"]
     ex_date = date.fromisoformat(action["effective_date"])
+    sources = {s["source_url"]: s for s in proof["sources"]}
     for url, payload in proof["action_reports"].items():
         path, params = _official_query(url)
         if path == twse.RIGHTS_DETAIL:
@@ -115,7 +116,8 @@ def _action_reports(proof, code, dates):
         if first > last or first > end or start > last:
             return None
         seen = {}
-        rows = twse._dated_rows(payload, params, MARKET_PATHS[path], [], allow_empty_status=path == twse.REDUCTION)
+        allow_empty = path in (twse.REDUCTION, twse.EX_RIGHTS) and "requested_subrange" not in sources.get(url, {})
+        rows = twse._dated_rows(payload, params, MARKET_PATHS[path], [], allow_empty_status=allow_empty)
         for day, row in rows:
             if day not in days or str(row["股票代號"]).strip() != code:
                 continue
@@ -198,9 +200,11 @@ def _prices_match(proof, symbol, dates, published_close):
                 if day in prices or _quote(row) is None:
                     return False
                 prices[day] = row["close"]
+    basis = proof.get("basis_evidence")
+    scale = basis["scale"] if basis is not None else 1
     return (not keys and set(stock) == set(benchmark) == set(dates) and stock == proof["stock_closes"]
             and published_close is not None
-            and isclose(stock[dates[0]], published_close, abs_tol=PRICE_ABS_TOL, rel_tol=PRICE_REL_TOL))
+            and isclose(stock[dates[0]] * scale, published_close, abs_tol=.00005 if basis else PRICE_ABS_TOL, rel_tol=PRICE_REL_TOL))
 
 
 def verified_action_reports(proof, symbol, dates, published_close):

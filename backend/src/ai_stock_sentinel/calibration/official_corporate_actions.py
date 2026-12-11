@@ -126,7 +126,8 @@ def _twse_action(symbol, sessions, capture):
               "endDate": sessions[-1].strftime("%Y%m%d")}
     listing, source = capture(rights.EX_RIGHTS, params)
     events = [(day, row) for day, row in rights.dated_market_rows(listing, params, "資料日期",
-              ["除權息前收盤價", "權/息", "詳細資料"], path=rights.EX_RIGHTS, source=source) if str(row["股票代號"]).strip() == code]
+              ["除權息前收盤價", "權/息", "詳細資料"], path=rights.EX_RIGHTS, source=source, allow_empty_status=True)
+              if str(row["股票代號"]).strip() == code]
     sources = [source]
     reductions = []
     for path in (rights.REDUCTION, rights.FACE_VALUE):
@@ -230,9 +231,10 @@ def _twse_reduction(code, resume, notice, capture):
         raise ValueError("official_corporate_action_identity_mismatch")
     detail, source = capture(TWSE_REDUCTION_DETAIL, {"response": "json", "STK_NO": code, "FILE_DATE": filed})
     stop, shares, refund = "停止買賣日期：", "每壹仟股換發新股票：", "每股退還股款："
-    other = {"原股每股配發現金股利：": "元/股", "減資並(有償)現金增資：": "股",
+    dividend = "原股每股配發現金股利："
+    other = {"減資並(有償)現金增資：": "股",
              "每股認購金額：": "元/股", "按股東持股比例每千股認購：": "股"}
-    rows = rights._report_rows(detail, ["股票代號：", stop, shares, refund, *other])
+    rows = rights._report_rows(detail, ["股票代號：", stop, shares, refund, dividend, *other])
     if len(rows) != 1 or str(rows[0]["股票代號："]).strip() != code:
         raise ValueError("official_corporate_action_identity_mismatch")
     row = rows[0]
@@ -241,7 +243,8 @@ def _twse_reduction(code, resume, notice, capture):
         return None, None
     action = _cash_reduction(resume, stop_date, rights._amount(row[shares], "股") / 1000,
                             rights._amount(row[refund], "元/股"), notice["停止買賣前收盤價格"])
-    return replace(action, reduction_shares_per_thousand=_decimal_text(row[shares], "股")), source
+    cash = float(Decimal(str(action.cash_per_share)) + Decimal(_decimal_text(row[dividend], "元/股")))
+    return replace(action, cash_per_share=cash, reduction_shares_per_thousand=_decimal_text(row[shares], "股")), source
 
 
 class _DetailCells(HTMLParser):

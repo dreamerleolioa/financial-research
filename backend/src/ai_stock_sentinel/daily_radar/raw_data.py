@@ -27,6 +27,7 @@ from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
 from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET, get_taiwan_daily_bars
 from ai_stock_sentinel.daily_radar.repository import get_final_raw_data_rows_for_symbols
 from ai_stock_sentinel.daily_radar.technical_repair import (
+    POST_SESSION_ACTION,
     TechnicalRepairRejected,
     verify_face_value_change,
     verified_repaired_frame,
@@ -125,10 +126,12 @@ class YFinanceBatchTechnicalFetcher:
         rejected = set()
         if self.source_store is not None and self._official_bar_loader is not None:
             from ai_stock_sentinel.daily_radar.price_acceptance import quotes_match
-            from ai_stock_sentinel.daily_radar.technical_rights_extension import recover
+            from ai_stock_sentinel.daily_radar.technical_rights_extension import (
+                recover, recover_post_session_corporate_action,
+            )
             from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
             from ai_stock_sentinel.daily_radar.work_queue import LostLease
-            current = [s for s in ordered_symbols if s.endswith(".TW") and s not in provenance_by_symbol
+            current = [s for s in ordered_symbols if _is_supported_local_bar_symbol(s) and s not in provenance_by_symbol
                        and _last_index_date(frames[s]) == str(run_date)]
             bars = self._official_bar_loader(current, run_date=run_date) if current else {}
             for symbol in current:
@@ -140,17 +143,29 @@ class YFinanceBatchTechnicalFetcher:
                     continue
                 self._record_attempt(symbol, "official_signal_bar", "official_signal_bar_mismatch")
                 self.diagnostics[symbol]["conflicting_ohlc"] = {"provider": observed, "official": raw}
+                stage = "post_session_corporate_action"
                 try:
-                    frames[symbol], provenance_by_symbol[symbol] = recover(self.source_store, symbol, frames[symbol],
-                        run_date=run_date, start=start_date, current=bar)
+                    result = recover_post_session_corporate_action(
+                        self.source_store, symbol, frames[symbol], run_date=run_date, current=bar,
+                    )
+                    if result is None:
+                        if not symbol.endswith(".TW"):
+                            raise TechnicalRepairRejected("post_session_action_missing")
+                        self._record_attempt(symbol, stage, "post_session_action_missing")
+                        stage = "post_session_rights"
+                        result = recover(self.source_store, symbol, frames[symbol],
+                                         run_date=run_date, start=start_date, current=bar)
+                    frames[symbol], provenance_by_symbol[symbol] = result
                 except (SourceDependencyBusy, LostLease):
                     raise
-                except (ValueError, KeyError, OSError, RuntimeError) as exc:
-                    reason = str(exc) if isinstance(exc, TechnicalRepairRejected) else "rights_extension_evidence_unavailable"
-                    self._record_attempt(symbol, "post_session_rights", reason, exc)
+                except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as exc:
+                    reason = str(exc) if isinstance(exc, TechnicalRepairRejected) else (
+                        "post_session_action_evidence_unavailable" if stage == "post_session_corporate_action"
+                        else "rights_extension_evidence_unavailable")
+                    self._record_attempt(symbol, stage, reason, exc)
                     rejected.add(symbol)
                 else:
-                    self._record_attempt(symbol, "post_session_rights", "accepted")
+                    self._record_attempt(symbol, stage, "accepted")
         payloads: dict[str, Mapping[str, Any]] = {}
         for symbol in ordered_symbols:
             self.diagnostics[symbol].update({
@@ -476,7 +491,7 @@ def prepare_daily_radar_raw_payloads(
     """Freeze archive inputs; the caller owns release of its read transaction."""
     ordered = _ordered_unique_symbols(symbols)
     existing = get_final_raw_data_rows_for_symbols(session, run_date=run_date, symbols=ordered)
-    reusable = _reusable_final_symbols(session, existing, run_date=run_date)
+    reusable = reusable_final_raw_symbols(session, existing, run_date=run_date)
     missing = [symbol for symbol in ordered if symbol not in reusable]
     if missing and isinstance(technical_fetcher, LocalFirstBatchTechnicalFetcher):
         technical_fetcher.prepare_fetch(missing, run_date=run_date, official_bars=official_bars)
@@ -512,28 +527,18 @@ def ensure_daily_radar_raw_rows(
 
     institutional_payloads = institutional_payloads_by_symbol or {}
     existing_final = get_final_raw_data_rows_for_symbols(session, run_date=run_date, symbols=ordered_symbols)
-    reusable_final_symbols = _reusable_final_symbols(session, existing_final, run_date=run_date)
+    reusable_final_symbols = reusable_final_raw_symbols(session, existing_final, run_date=run_date)
     missing_symbols = [symbol for symbol in ordered_symbols if symbol not in reusable_final_symbols]
     if missing_symbols:
         if fetched_payloads is None:
             fetcher = technical_fetcher or YFinanceBatchTechnicalFetcher()
             fetched_payloads = fetcher.fetch(missing_symbols, run_date=run_date)
-        from ai_stock_sentinel.daily_radar.price_acceptance import verify_signal_bars
-        from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
-
         for symbol, technical in fetched_payloads.items():
             repair = (technical.get("source_provenance") or {}).get("repair") or {}
             if repair.get("kind") == "verified_post_session_rights":
                 from ai_stock_sentinel.daily_radar.technical_rights_extension import verify_at_persistence
                 verify_at_persistence(session, symbol, run_date, repair)
 
-        if snapshots_enabled():
-            _, rejected = verify_signal_bars(session, [SimpleNamespace(symbol=symbol, technical=technical)
-                for symbol, technical in fetched_payloads.items()
-                if _is_supported_local_bar_symbol(symbol)], run_date=run_date)
-            # Retain the existing evidence when the replacement still disagrees.
-            fetched_payloads = {symbol: technical for symbol, technical in fetched_payloads.items()
-                if rejected.get(symbol) != "official_signal_bar_mismatch"}
         _store_missing_rows(
             session,
             run_date=run_date,
@@ -561,10 +566,14 @@ def ensure_daily_radar_raw_rows(
         session.flush()
 
     final_rows = get_final_raw_data_rows_for_symbols(session, run_date=run_date, symbols=ordered_symbols)
-    return current_daily_radar_raw_rows(final_rows, run_date=run_date)
+    # A rejected replacement can leave a structurally complete but conflicting old row.
+    if missing_symbols:
+        refreshed = [row for row in final_rows if row.symbol not in reusable_final_symbols]
+        reusable_final_symbols.update(reusable_final_raw_symbols(session, refreshed, run_date=run_date))
+    return [row for row in final_rows if row.symbol in reusable_final_symbols]
 
 
-def _reusable_final_symbols(session, existing, *, run_date):
+def reusable_final_raw_symbols(session, existing, *, run_date):
     from ai_stock_sentinel.daily_radar.price_acceptance import verify_signal_bars
     from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
 
@@ -780,17 +789,36 @@ def _store_missing_rows(
     fetched_payloads: Mapping[str, Mapping[str, Any]],
     institutional_payloads_by_symbol: Mapping[str, Mapping[str, Any]],
 ) -> None:
+    from ai_stock_sentinel.daily_radar.price_acceptance import verify_signal_bars
+    from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
+
     stored_rows = session.scalars(
         select(StockRawData).where(
             StockRawData.record_date == run_date,
             StockRawData.symbol.in_(symbols),
-        )
+        ).order_by(StockRawData.symbol).with_for_update().execution_options(populate_existing=True)
     ).all()
     stored_by_symbol = {row.symbol: row for row in stored_rows}
+    anchored = {row.symbol for row in stored_rows if row.raw_data_is_final
+                and ((row.technical or {}).get("source_provenance") or {}).get("official_signal_anchor")}
+    require_anchor = anchored.copy()
+    for symbol, payload in fetched_payloads.items():
+        source = payload.get("source_provenance") or {}
+        if source.get("official_signal_anchor") or (source.get("repair") or {}).get("kind") == POST_SESSION_ACTION:
+            require_anchor.add(symbol)
+    check_all = snapshots_enabled()
+    candidates = [SimpleNamespace(symbol=symbol, technical=fetched_payloads[symbol]) for symbol in symbols
+                  if symbol in fetched_payloads and _is_supported_local_bar_symbol(symbol)
+                  and (check_all or symbol in require_anchor)]
+    verified, rejected = verify_signal_bars(session, candidates, run_date=run_date)
 
     for symbol in symbols:
         payload = fetched_payloads.get(symbol)
         row = stored_by_symbol.get(symbol)
+        if symbol in require_anchor and symbol not in verified:
+            continue
+        if rejected.get(symbol) == "official_signal_bar_mismatch":
+            payload = None
         if payload is None:
             if row is not None and not technical_data_dates_match_record_date(
                 _mapping(row.technical), record_date=run_date,
@@ -798,14 +826,20 @@ def _store_missing_rows(
                 row.raw_data_is_final = False
             continue
         technical = _normalize_technical_payload(symbol, payload)
+        is_final = (technical_data_dates_match_record_date(technical, record_date=run_date)
+                    and valid_raw_quote(technical, symbol, run_date))
+        if symbol in require_anchor and not is_final:
+            continue
+        if is_final and symbol in verified:
+            technical["source_provenance"] = (technical.get("source_provenance") or {}) | {
+                "official_signal_anchor": verified[symbol]}
         if row is None:
             row = StockRawData(symbol=symbol, record_date=run_date)
             row.institutional = dict(institutional_payloads_by_symbol.get(symbol) or {})
             row.fundamental = {"margin": {}, "data_dates": {"margin": run_date.isoformat()}}
             session.add(row)
         row.technical = technical
-        row.raw_data_is_final = (technical_data_dates_match_record_date(technical, record_date=run_date)
-                                 and valid_raw_quote(technical, symbol, run_date))
+        row.raw_data_is_final = is_final
 
 
 def _normalize_technical_payload(symbol: str, payload: Mapping[str, Any]) -> dict[str, Any]:

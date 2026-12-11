@@ -4,6 +4,7 @@ import gzip
 import logging
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
@@ -387,10 +388,14 @@ def _upsert_snapshot(
         )
     )
     normalized_hash = snapshot.normalized_hash
-    metadata = {
+    metadata: dict[str, object] = {
         "category": snapshot.fund.category,
         "normalized_hash": normalized_hash,
     }
+    if snapshot.unweighted_equities:
+        metadata["unweighted_equities"] = [
+            asdict(equity) for equity in snapshot.unweighted_equities
+        ]
     verification_details = {
         "reason": "moneydj_only",
         "sources": [_snapshot_evidence_dict(snapshot, source_provider)],

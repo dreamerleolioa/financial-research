@@ -101,7 +101,7 @@ def _events(symbol, start, end, provider, *, record_detail=None, record_rights=N
                 (rights.FACE_VALUE, '恢復買賣日期', 'face_value', [])):
             raw, source = provider.capture_twse_report(path, params)
             rows = rights.dated_market_rows(raw, params, field, fields, path=path, source=source,
-                                           allow_empty_status=path == rights.REDUCTION)
+                                           allow_empty_status=path in (rights.REDUCTION, rights.EX_RIGHTS))
             for day, row in rows:
                 if str(row['股票代號']).strip() != code:
                     continue
@@ -332,6 +332,20 @@ def _split_markers_match(scope, price_proof, event):
     return True
 
 
+def entry_and_issue_match(events, issue, entry_date):
+    """Bind both the entry listing and the held subscription to the range replay."""
+    entry = issue.get("entry_rights_notice")
+    entry_fields = {"family", "effective_date", "notice", "previous_close"}
+    if (len(events) != 2 or not isinstance(entry, dict) or entry.keys() != entry_fields
+            or entry["family"] != "rights" or entry["effective_date"] != entry_date
+            or entry["notice"] not in {"權", "息", "權息"} or not entry_date < issue["ex_date"]):
+        return False
+    expected = [entry, {"family": "rights", "notice": "權", "effective_date": issue["ex_date"],
+                        "previous_close": issue["previous_close"]}]
+    return all(all(actual.get(k) == v for k, v in wanted.items())
+               for actual, wanted in zip(sorted(events, key=lambda e: e["effective_date"]), expected, strict=True))
+
+
 def result_matches(scope, row):
     """Fresh in-window actions must be resolved by the current result's proof."""
     events, payload = scope['current_events'], row['outcome']
@@ -348,6 +362,11 @@ def result_matches(scope, row):
         return
     if isinstance(event, dict):
         day = event.get('ex_date') or event.get('effective_date') or event.get('date')
+        if rights.PROVENANCE_KEY in payload and "entry_rights_notice" in event:
+            if (row["status"] == "validated" and event.get("symbol") == scope["symbol"]
+                    and entry_and_issue_match(events, event, scope["session_dates"][0])):
+                return
+            raise ValueError("next_open_prior_action_scope_event_unresolved")
         matched = len(events) == 1 and event.get('symbol') == scope['symbol'] and events[0]['effective_date'] == day
         if rights.PROVENANCE_KEY in payload:
             if (matched and events[0]['family'] == 'rights' and events[0]['notice'] == '權'

@@ -16,10 +16,12 @@ from ai_stock_sentinel.daily_radar.work_queue import aware
 
 MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
 PREVIOUS_REVIEW_RULES_POLICY = "radar-review-rules-v2"
-REVIEW_RULES_POLICY = "radar-review-rules-v3"
-REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, REVIEW_RULES_POLICY)
+V3_POLICY = "radar-review-rules-v3"
+REVIEW_RULES_POLICY = "radar-review-rules-v4"
+REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, V3_POLICY, REVIEW_RULES_POLICY)
 REVIEW_RULES_REASONS = {
     "official_corporate_action_in_window", "adjustment_factor_unverified", "signal_price_anchor_mismatch",
+    "official_validation_price_missing", "validation_price_source_unavailable",
 }
 
 
@@ -133,12 +135,58 @@ def _v3_action_replay(inside, symbol, lane, signal, target, terms_for):
     return any(event["effective_date"] > dist_event["effective_date"] for event in inside)
 
 
-def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2):
+def _entry_action_replay(db, scope, inside, signal, target, terms_for):
+    from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
+
+    # The entry candle already trades ex-rights.
+    # A later paid issue is supported on TWSE, ordinary held dividends on either exchange.
+    events = sorted(inside, key=lambda event: event["effective_date"])
+    entry, *held = events
+    if entry["family"] != "rights" or entry.get("notice") not in {"權", "權息", "除權", "除權息", "息", "除息"}:
+        return False
+    if any(event["family"] != "rights" for event in held):
+        return False
+    paid = [event for event in held if event.get("notice") not in {"息", "除息"} or not event.get("cash_dividend")]
+    if paid and (len(held) != 1 or not scope["symbol"].endswith(".TW") or paid[0].get("notice") != "權"):
+        return False
+    if not scope.get("as_of_date") or not scope.get("calendar_revision") or not scope.get("window_days"):
+        return False
+    calendar = load_calendar(db, start_date=signal, as_of_date=date.fromisoformat(scope["as_of_date"]))
+    if calendar is None:
+        return False
+    days = [str(day) for day in calendar.sessions if signal <= day <= target]
+    if (len(days) != scope["window_days"] + 1 or days[0] != str(signal) or days[-1] != str(target)
+            or fingerprint(days) != scope["calendar_revision"] or entry["effective_date"] != days[1]
+            or any(event["effective_date"] not in days[2:] for event in held)):
+        return False
+    if paid:
+        terms = terms_for(paid[0], missing={"kind": paid[0].get("kind", "cash_rights_issue")})
+        if not terms or terms.get("kind") != "cash_rights_issue":
+            return False
+    if entry.get("notice") not in {"息", "除息"}:
+        terms = terms_for(entry, missing={"kind": entry.get("kind", "stock_distribution")})
+        if not terms or terms.get("kind") != "stock_distribution":
+            return False
+    return True
+
+
+def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed_v3):
     if REVIEW_RULES_POLICY in (scope.get("review_rules_policy"), result.get("review_rules_policy")):
         return False
     symbol = scope.get("symbol", "")
+    if window.reason == "official_validation_price_missing":
+        return symbol.endswith(".TWO") and window.lane in {"signal_close", "next_open"}
+    if window.reason == "validation_price_source_unavailable":
+        return window.lane == "signal_close" and symbol.endswith(".TW")
     if window.reason in {"adjustment_factor_unverified", "signal_price_anchor_mismatch"}:
-        return not reviewed_v2 and window.lane == "signal_close" and symbol.endswith(".TW")
+        if window.lane != "signal_close":
+            return False
+        if not reviewed_v2 and symbol.endswith(".TW"):
+            return True
+        # Some legacy inventories have only a reason, with no collection of
+        # the affected basis. A v3 receipt or a recorded price refusal identifies it.
+        collected = reviewed_v3 or any(row.get("skip_reason") == window.reason for row in result.get("after", []))
+        return collected and symbol.endswith((".TW", ".TWO"))
     if window.reason != "official_corporate_action_in_window":
         return False
     signal, target = scope.get("signal_date"), scope.get("expected_target_date")
@@ -149,7 +197,16 @@ def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2):
         inside = _review_window_events(outcome, signal, target, symbol)
         if not inside:
             continue
-        if _v3_action_replay(inside, symbol, window.lane, signal, target, terms_for):
+        # A saved action review can retain the concrete source failure from
+        # its last collection even when the stored row kept the older reason.
+        if (window.lane == "signal_close" and symbol.endswith(".TW")
+                and result.get("collection_gap") == "validation_price_source_unavailable"
+                and any(e["family"] == "reduction" for e in inside)
+                and _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end)):
+            return True
+        if window.lane == "next_open" and _entry_action_replay(db, scope, inside, start, end, terms_for):
+            return True
+        if not reviewed_v3 and _v3_action_replay(inside, symbol, window.lane, signal, target, terms_for):
             return True
         if reviewed_v2:
             continue
@@ -251,8 +308,10 @@ def reopen_reviewed_action(db, window, now):
         return
     waits = result.get('source_dependencies') or {}
     policies = (scope.get('review_rules_policy'), result.get('review_rules_policy'))
-    reviewed_v2 = PREVIOUS_REVIEW_RULES_POLICY in (*policies, scope.get('review_rules_policy_scheduled'))
-    review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2)
+    history = (*policies, scope.get('review_rules_policy_scheduled'))
+    reviewed_v3 = V3_POLICY in history
+    reviewed_v2 = reviewed_v3 or PREVIOUS_REVIEW_RULES_POLICY in history
+    review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2, reviewed_v3=reviewed_v3)
     mixed_issue = (REVIEW_RULES_POLICY not in policies and not reviewed_v2
                    and window.reason == 'official_corporate_action_in_window'
                    and _mixed_issue_replay_due(db, scope, result))

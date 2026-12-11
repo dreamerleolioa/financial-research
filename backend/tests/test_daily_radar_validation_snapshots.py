@@ -1,7 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+from io import BytesIO
 import re
-from unittest.mock import Mock, patch
+import sys
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -378,7 +382,6 @@ def test_pg_concurrent_writers_and_process_cache(pg17):
 @pytest.mark.parametrize("runner", ["legacy", "durable"])
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_cli_warm_failure_keeps_validation_exit_code(runner, exit_code, monkeypatch, capsys, tmp_path):
-    import sys
     import run_daily_radar_validation as legacy
     import run_daily_radar_jobs as durable
 
@@ -399,10 +402,85 @@ def test_cli_warm_failure_keeps_validation_exit_code(runner, exit_code, monkeypa
         main = durable.main
     monkeypatch.setattr(sys, "argv", args)
     assert main() == exit_code
-    post.assert_called_once_with("https://backend.invalid" + WARM_ENDPOINT, "fixture",
-                                 {"market": "TW", "as_of_date": str(AS_OF)}, timeout=60)
+    assert post.call_args_list == [
+        call("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+             {"market": "TW", "as_of_date": str(AS_OF), "lookback_days": [days]}, timeout=120)
+        for days in (90, 180, 365, 1095)
+    ]
     output = capsys.readouterr().out
     assert "Warning" in output and "private detail" not in output
+
+
+@pytest.mark.parametrize("failure", [None, "TimeoutError", "HTTPError", "ValueError"])
+def test_warm_snapshots_requests_each_lookback_independently(failure, monkeypatch, capsys):
+    import run_daily_radar_validation as runner
+
+    completed = {"status": "completed"}
+    body = BytesIO(b"private detail")
+    second_response = {
+        None: completed,
+        "TimeoutError": TimeoutError("private detail"),
+        "HTTPError": HTTPError("https://backend.invalid", 503, "private detail", {}, body),
+        "ValueError": {"status": "incomplete"},
+    }[failure]
+    post = Mock(side_effect=[completed, second_response, completed, completed])
+    deadline = Mock(side_effect=lambda seconds: nullcontext())
+    monkeypatch.setattr(runner, "post", post)
+    monkeypatch.setattr(runner, "request_deadline", deadline)
+
+    runner.warm_snapshots("https://backend.invalid/", "fixture", None)
+
+    assert post.call_args_list == [
+        call("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+             {"market": "TW", "lookback_days": [days]}, timeout=120)
+        for days in (90, 180, 365, 1095)
+    ]
+    assert deadline.call_args_list == [call(120)] * 4
+    output = capsys.readouterr().out.splitlines()
+    assert output == ([f"Warning: validation snapshot warm failed lookback_days=180 ({failure})"]
+                      if failure else [])
+    if failure == "HTTPError":
+        assert body.closed
+
+
+def test_warm_snapshots_uses_requested_lookbacks_and_timeout(monkeypatch):
+    import run_daily_radar_validation as runner
+
+    post = Mock(return_value={"status": "completed"})
+    deadline = Mock(return_value=nullcontext())
+    monkeypatch.setattr(runner, "post", post)
+    monkeypatch.setattr(runner, "request_deadline", deadline)
+    runner.warm_snapshots("https://backend.invalid/", "fixture", str(AS_OF),
+                          lookback_days_list=(365,), timeout_seconds=45)
+    post.assert_called_once_with("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+                                 {"market": "TW", "as_of_date": str(AS_OF), "lookback_days": [365]}, timeout=45)
+    deadline.assert_called_once_with(45)
+
+
+@pytest.mark.parametrize("run_date,settled_windows,should_warm", [
+    (None, 0, False), (None, 1, True), (str(AS_OF), 0, True),
+])
+def test_jobs_validation_warms_dated_or_newly_settled_windows(
+        run_date, settled_windows, should_warm, monkeypatch, tmp_path):
+    import run_daily_radar_jobs as durable
+    import run_daily_radar_validation as legacy
+
+    monkeypatch.setenv("ZEABUR_BACKEND_URL", "https://backend.invalid/")
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "fixture")
+    mode = ["--run-date", run_date] if run_date else ["--resume"]
+    monkeypatch.setattr(sys, "argv", ["runner", "--owner", "validation", "--output-dir", str(tmp_path), *mode])
+    result = dict(run_date=run_date, status="recorded_or_advanced", advanced_requests=1,
+                  settled_windows=settled_windows, validation_flow={}, stop_reason="idle",
+                  validation_alerts={}, readiness_deadline_passed=None)
+    monkeypatch.setattr(durable, "run", Mock(return_value=result))
+    warm = Mock()
+    monkeypatch.setattr(legacy, "warm_snapshots", warm)
+
+    assert durable.main() == 0
+    if should_warm:
+        warm.assert_called_once_with("https://backend.invalid/", "fixture", run_date)
+    else:
+        warm.assert_not_called()
 
 
 def test_failed_warm_rolls_back_only_its_own_transaction(storage, monkeypatch, caplog):

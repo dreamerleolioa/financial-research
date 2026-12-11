@@ -8,6 +8,7 @@ from ai_stock_sentinel.calibration.forward_validation import OHLC_PRICE_FIELDS, 
 from ai_stock_sentinel.daily_radar.price_acceptance import (
     _observed_forward_open,
     _price_lock,
+    _proportional_factor,
     _provider_index,
     _quote,
     _quotes_follow_calendar,
@@ -135,7 +136,7 @@ def _matches_tpex_dividend(cash, expected, later_factors):
     return False
 
 
-def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, dividends, terms):
+def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, dividends, terms, *, entry_rights=None):
     dates = {r["date"] for r in stock}
     index = _provider_index(vendor_benchmark, dates)
     if not index or set(index) != dates:
@@ -152,7 +153,7 @@ def _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, divide
         day = row["date"]
         if row.get("price_basis") != "unadjusted_price":
             return None
-        if day == stock[0]["date"]:
+        if day == stock[0]["date"] or day == entry_rights:
             continue
         if row.get("corporate_actions_checked") is not True or row.get("stock_splits") not in (0, 1):
             return None
@@ -202,6 +203,15 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
     events = sorted(
         (e for e in official.events if e["effective_date"] in scope), key=lambda e: e["effective_date"]
     )
+    entry_rights = None
+    if basis == "next_open" and len(events) > 1:
+        entering = [e for e in events if e["effective_date"] == dates[1]]
+        # A paid entry issue has an established receipt format. Keep those
+        # terms for replay even though its cash is excluded from the return.
+        if (len(entering) == 1 and entering[0]["family"] == "rights"
+                and official.rights_terms.get(dates[1], {}).get("kind") != "cash_rights_issue"):
+            entry_rights = dates[1]
+            events = [e for e in events if e["effective_date"] != entry_rights]
     if not events or (symbol.endswith(".TW") and basis == "next_open" and len(events) == 1
                       and events[0].get("notice") != "權息" and events[0]["effective_date"] != dates[1]):
         return None  # Keep existing single-issue TWSE next-open recovery and its proof format.
@@ -220,7 +230,12 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
     if not parsed:
         return None
     factors, dividends, terms = parsed
-    if not all(_matches_basis(row, raw, factors) for row, raw in zip(vendor, stock, strict=True)):
+    price_pairs = zip(vendor, stock, strict=True)
+    if entry_rights:
+        signal_quote, signal_raw = next(price_pairs)
+        if _proportional_factor(signal_quote, signal_raw) is None:
+            return None
+    if not all(_matches_basis(row, raw, factors) for row, raw in price_pairs):
         # A mixed issue can be quoted on a dividend-only scale by an adjusted
         # provider. Require that one scale to explain every field of the full window.
         if basis != "signal_close" or len(events) != 1 or not terms[0].get("cash_per_share"):
@@ -235,7 +250,8 @@ def accept_rights_prices(candidate, sessions, vendor_rows, official, *, basis, v
                                     for k in OHLC_PRICE_FIELDS):
                 return None
     if basis == "next_open":
-        prices = _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, dividends, terms)
+        prices = _research_prices(vendor, vendor_benchmark, stock, benchmark, factors, dividends, terms,
+                                  entry_rights=entry_rights)
         if prices is None:
             return None
         return _price_lock(

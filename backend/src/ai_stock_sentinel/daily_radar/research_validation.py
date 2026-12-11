@@ -26,7 +26,7 @@ from ai_stock_sentinel.daily_radar.forward_validation import (
     validate_forward_validation_benchmark,
 )
 from ai_stock_sentinel.daily_radar.price_acceptance import (
-    accept_next_open_prices, lock_reviewed_next_open, refused_prices,
+    AcceptedPrices, accept_next_open_prices, lock_reviewed_next_open, refused_prices,
 )
 from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
 from ai_stock_sentinel.daily_radar.work_queue import LostLease
@@ -227,7 +227,8 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
         "max_adverse_excursion_pct": min(0.0, pct_return(entry, min(prices[d]["low"] for d in days))),
         "max_favorable_excursion_pct": max(0.0, pct_return(entry, max(prices[d]["high"] for d in days))),
         "dividends_included": False,
-        "cash_dividends_excluded": sum(prices[d]["dividends"] for d in days),
+        "cash_dividends_excluded": sum(prices[d]["dividends"] for d in days
+                                       if d != days[0] or prices[d].get("corporate_action_source") != "official_reports"),
         "price_sources": sorted({prices[d]["price_source"] for d in days}),
         "benchmark_price_sources": sorted({benchmark[d]["price_source"] for d in days}),
         "corporate_action_sources": sorted({prices[d].get("corporate_action_source", prices[d]["price_source"]) for d in days}),
@@ -359,6 +360,17 @@ def _recovery_matches_official_events(outcome, events, days, *, rights_terms=Non
     payload = outcome["outcome"]
     if rights.PROVENANCE_KEY in payload:
         event = payload[rights.PROVENANCE_KEY]["event"]
+        if "entry_rights_notice" in event:
+            from ai_stock_sentinel.daily_radar.next_open_action_scope import entry_and_issue_match
+            from ai_stock_sentinel.daily_radar.signal_action_evidence import window_events
+
+            notices = window_events(events, list(map(str, days)))
+            issue_terms = (rights_terms or {}).get(event["ex_date"]) or {}
+            return (entry_and_issue_match(notices, event, str(days[1]))
+                    and issue_terms.get("kind") == "cash_rights_issue"
+                    and issue_terms.get("date") == event["ex_date"] and issue_terms.get("symbol") == event["symbol"]
+                    and all(issue_terms.get(k) == event[k] for k in ("subscription_price", "subscription_shares_per_thousand"))
+                    and all((issue_terms.get("source") or {}).get(k) == event[k] for k in ("snapshot_sha256", "source_url")))
         material = [(e["family"], e["effective_date"]) for e in notices
                     if not (e["family"] == "rights" and e.get("cash_dividend"))]
         return material == [("rights", event["ex_date"])]
@@ -504,6 +516,22 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
     event_diagnostics_start = len(diagnostics)
     from ai_stock_sentinel.daily_radar.price_acceptance import VENDOR_UNAVAILABLE
     accepted = accept_next_open_prices(candidate, days, yahoo, official)
+    entry_date = str(days[1])
+    entering = [e for e in official.events or () if e["effective_date"] == entry_date and e["family"] == "rights"]
+    held = [e for e in _next_open_window_events(official, list(map(str, days))) if e not in entering]
+    entry_then_issue = (candidate["symbol"].endswith(".TW") and len(entering) == len(held) == 1
+                        and held[0]["family"] == "rights" and held[0].get("notice") == "權"
+                        and held[0]["effective_date"] > entry_date)
+    non_cash_entry = [e for e in entering if not e.get("cash_dividend")]
+    if non_cash_entry and accepted.reason in (None, "official_validation_price_missing"):
+        # Retain paid-issue price/receipt checks and the existing retry contract
+        # for incomplete or ambiguous source data.
+        entry_kind = (official.rights_terms.get(entry_date) or {}).get("kind")
+        incomplete = (accepted.reason or not set(map(str, days)).issubset(r["date"] for r in benchmark)
+                      or not set(map(str, days)).issubset(r["date"] for r in yahoo))
+        unknown_otc = candidate["symbol"].endswith(".TWO") and not (entry_kind or entering[0].get("action"))
+        if len(entering) != 1 or incomplete or unknown_otc or entry_kind == "cash_rights_issue":
+            accepted = AcceptedPrices(reason="official_corporate_action_in_window")
     if accepted.reason == 'official_corporate_action_in_window':
         from ai_stock_sentinel.daily_radar.rights_prices import accept_rights_prices
         from ai_stock_sentinel.daily_radar.rights_terms import read_terms
@@ -512,7 +540,7 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
             if not capture or event.get("notice") != "權息":
                 continue
             day = date.fromisoformat(event["effective_date"])
-            if (not days[0] < day <= days[-1]
+            if (not days[0] < day <= days[-1] or entry_then_issue and str(day) == entry_date
                     or not candidate["symbol"].endswith(".TW") or str(day) in official.rights_terms):
                 continue
             try:
@@ -543,7 +571,9 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
         if not {str(day) for day in days}.issubset(vendor_dates):
             result["outcome"][VENDOR_UNAVAILABLE] = True
         return result
-    from ai_stock_sentinel.daily_radar.trading_status import suspended_outcome
+    from ai_stock_sentinel.daily_radar.trading_status import delisted_outcome, suspended_outcome
+    if delisted := delisted_outcome(base, candidate, days, official, accepted.reason):
+        return delisted
     if suspended := suspended_outcome(base, candidate, days, official):
         return suspended
     if (accepted.reason == "official_corporate_action_in_window"
@@ -565,11 +595,13 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
             as_of_date=as_of_date, benchmark_symbol=benchmark_symbol,
             trading_calendar=calendar.sessions, validate_signal_session=True,
         )
-        recovered = _recover_rights_window(
-            candidate, row, yahoo, marked, benchmark, calendar.sessions,
-            as_of_date=as_of_date, scoped=False, provider=provider,
-        ) if row["skip_reason"] == rights.CONFLICT_REASON else None
-        if recovered is None and row["skip_reason"] in {rights.CONFLICT_REASON, "missing_future_price"}:
+        recovered = None
+        if entry_then_issue or row["skip_reason"] == rights.CONFLICT_REASON:
+            recovered = _recover_rights_window(
+                candidate, row, yahoo, marked, benchmark, calendar.sessions,
+                as_of_date=days[-1] if entry_then_issue else as_of_date, scoped=entry_then_issue,
+                provider=provider, reviewed=entry_then_issue)
+        if recovered is None and not entry_then_issue and row["skip_reason"] in {rights.CONFLICT_REASON, "missing_future_price"}:
             recovered = _classify_corporate_action(row, yahoo, marked, benchmark, as_of_date=as_of_date,
                                                    provider=provider)
         if recovered and _recovery_matches_official_events(recovered, official.events, days,
@@ -609,7 +641,7 @@ def _fill_missing_vendor_prices(current, cached):
 def _collect_locked_research_prices(candidates, pending, *, calendar, request, as_of_date,
                                     collector, provider, durable_window):
     from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceEvidence
-    from ai_stock_sentinel.daily_radar.trading_status import proven_suspension
+    from ai_stock_sentinel.daily_radar.trading_status import vendor_price_targets
 
     by_symbol = defaultdict(list)
     for candidate in candidates:
@@ -630,7 +662,7 @@ def _collect_locked_research_prices(candidates, pending, *, calendar, request, a
                 raise
             official = dict.fromkeys(targets, OfficialPriceEvidence({}, {}, None,
                 suspension_error="research_source_dependency_waiting"))
-        tradable = [target for target in targets if not proven_suspension(official[target], symbol, target)]
+        tradable = vendor_price_targets(windows, official, symbol, accept_next_open_prices)
         diagnostics = getattr(provider, 'diagnostics', [])
         before_fetch = len(diagnostics)
         yahoo, benchmark = [], []

@@ -332,8 +332,13 @@ def current_run_validation_diagnostics(outcomes):
 
 
 def _proven_termination(*, symbol, signal_date, target_date, evaluation_date, payload):
-    evidence = termination_evidence(symbol, as_of_date=evaluation_date) if evaluation_date else None
-    return (evidence is not None and signal_date is not None and target_date is not None
+    from ai_stock_sentinel.daily_radar.trading_status import DELISTING_KEY, matches_delisting
+    if signal_date is None or target_date is None or evaluation_date is None or target_date > evaluation_date:
+        return False
+    if matches_delisting(_mapping(payload).get(DELISTING_KEY), symbol=symbol, signal_date=signal_date, target_date=target_date):
+        return True
+    evidence = termination_evidence(symbol, as_of_date=evaluation_date)
+    return (evidence is not None
             and signal_date < evidence.trading_stop_date <= target_date
             and _mapping(payload).get("market_lifecycle") == evidence.payload())
 
@@ -589,6 +594,8 @@ def upsert_forward_validation_results(
     calendar=None,
     expected_revisions: Mapping[tuple, str | None] | None = None,
 ) -> dict[str, int]:
+    from ai_stock_sentinel.daily_radar.trading_status import DELISTING_KEY, expected_target, matches_delisting
+    from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
     from ai_stock_sentinel.daily_radar.dividend_anchor import check_published_inputs
     from ai_stock_sentinel.daily_radar.price_acceptance import (
         PRICE_EVIDENCE, RETRYABLE_PRICE_REASONS, verify_price_lock,
@@ -665,13 +672,33 @@ def upsert_forward_validation_results(
         statement = statement.with_for_update().execution_options(populate_existing=True)
         existing = session.execute(statement).scalar_one_or_none()
         incoming_cutoff = _parse_date(outcome.get('evaluation_as_of_date'))
+        incoming_payload = _mapping(outcome.get("outcome"))
+        saved_payload = _mapping(existing.outcome) if existing is not None else {}
+        has_suspension = (outcome.get("skip_reason") == "target_session_suspended"
+                          or existing is not None and existing.skip_reason == "target_session_suspended")
         expected_day = None
-        if ((existing is not None and existing.skip_reason == "target_session_suspended")
-                or outcome.get("skip_reason") == "target_session_suspended"):
-            from ai_stock_sentinel.daily_radar.trading_status import CONFLICT, KEY, expected_target, matches, suspension_conflicts
-            from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
-            window_calendar = calendar or (load_calendar(session, start_date=signal_date, as_of_date=incoming_cutoff) if incoming_cutoff else None)
+        if has_suspension or DELISTING_KEY in incoming_payload or DELISTING_KEY in saved_payload:
+            window_calendar = calendar or (load_calendar(session, start_date=signal_date, as_of_date=incoming_cutoff)
+                                           if incoming_cutoff else None)
             expected_day = expected_target(window_calendar, signal_date, int(outcome["window_days"]), incoming_cutoff)
+        if DELISTING_KEY in incoming_payload:
+            if (expected_day is None or outcome.get("skip_reason") != "trading_terminated_in_window"
+                    or outcome.get("status") != "skipped" or _parse_date(outcome.get("target_date")) != expected_day
+                    or incoming_payload.get("expected_target_date") != str(expected_day)
+                    or not matches_delisting(incoming_payload[DELISTING_KEY], symbol=candidate_symbol,
+                                             signal_date=signal_date, target_date=expected_day)):
+                raise ValueError("invalid_target_delisting_evidence")
+            if existing is not None and existing.status == "validated":
+                continue
+        if (DELISTING_KEY in saved_payload and expected_day is not None and existing.target_date == expected_day
+                and existing.status == "skipped" and existing.skip_reason == "trading_terminated_in_window"
+                and existing.evaluation_as_of_date is not None and existing.evaluation_as_of_date >= expected_day
+                and saved_payload.get("expected_target_date") == str(expected_day)
+                and matches_delisting(saved_payload[DELISTING_KEY], symbol=candidate_symbol,
+                                      signal_date=signal_date, target_date=expected_day)):
+            continue
+        if has_suspension:
+            from ai_stock_sentinel.daily_radar.trading_status import CONFLICT, KEY, matches, suspension_conflicts
             if suspension_conflicts(existing, outcome, calendar=window_calendar, symbol=candidate_symbol):
                 preserved_conflicts.append({"candidate_id": candidate_id, "window_days": outcome["window_days"],
                                             "target_date": str(expected_day), "reason": CONFLICT})
@@ -1050,6 +1077,11 @@ def exclude_persisted_daily_radar_windows(
             from ai_stock_sentinel.daily_radar.signal_action_evidence import matches_calendar
             return matches_calendar(row, calendar, symbol=row['symbol'], signal=row['run_date'], cutoff=row['evaluation_as_of_date'],
                                     published_close=row['published_close'])
+        if row["skip_reason"] == "trading_terminated_in_window" and "official_tpex_delisting" in _mapping(row["outcome"]):
+            from ai_stock_sentinel.daily_radar.trading_status import expected_target
+            target = expected_target(calendar, row["run_date"], row["window_days"], row["evaluation_as_of_date"])
+            return (row["status"] == "skipped" and target is not None and _parse_date(row["target_date"]) == target
+                    and row["outcome"].get("expected_target_date") == str(target))
         if row['skip_reason'] == 'target_session_suspended':
             from ai_stock_sentinel.daily_radar.trading_status import KEY, matches
             from ai_stock_sentinel.daily_radar.trading_status import expected_target

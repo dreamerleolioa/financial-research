@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
@@ -55,6 +55,14 @@ class ActiveEtfHoldingRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ActiveEtfUnweightedEquity:
+    symbol: str
+    name: str
+    shares: int
+    reason: str = "weight_not_available"
+
+
+@dataclass(frozen=True, slots=True)
 class ActiveEtfFundSnapshot:
     fund: ActiveEtfFundDescriptor
     data_date: date
@@ -67,6 +75,7 @@ class ActiveEtfFundSnapshot:
     raw_payload: bytes = b""
     source_provider: str = "moneydj"
     source_url: str | None = None
+    unweighted_equities: tuple[ActiveEtfUnweightedEquity, ...] = ()
 
 
 class _HoldingsTableParser(HTMLParser):
@@ -216,6 +225,7 @@ def parse_moneydj_holdings_html(
         raise ActiveEtfProviderError("active_etf_holdings_row_limit_exceeded")
 
     holdings: list[ActiveEtfHoldingRow] = []
+    unweighted_equities: list[ActiveEtfUnweightedEquity] = []
     skipped_count = 0
     seen_symbols: set[str] = set()
     for row in table[1:]:
@@ -231,7 +241,12 @@ def parse_moneydj_holdings_html(
         seen_symbols.add(symbol)
         name = _holding_name(label, symbol)
         shares = _parse_nonnegative_integer(row[shares_index][0])
-        weight_pct = _parse_weight_pct(row[weight_index][0])
+        weight_text = row[weight_index][0]
+        if weight_text.strip().upper() == "N/A":
+            unweighted_equities.append(ActiveEtfUnweightedEquity(symbol, name, shares))
+            skipped_count += 1
+            continue
+        weight_pct = _parse_weight_pct(weight_text)
         holdings.append(
             ActiveEtfHoldingRow(
                 symbol=symbol,
@@ -261,6 +276,8 @@ def parse_moneydj_holdings_html(
             for row in holdings
         ],
     }
+    if unweighted_equities:
+        normalized_payload["unweighted_equities"] = [asdict(equity) for equity in unweighted_equities]
     normalized_hash = hashlib.sha256(
         json.dumps(normalized_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -269,6 +286,7 @@ def parse_moneydj_holdings_html(
         data_date=data_date,
         fetched_at=observed_at,
         holdings=tuple(holdings),
+        unweighted_equities=tuple(unweighted_equities),
         skipped_instrument_count=skipped_count,
         payload_hash=raw_hash,
         normalized_hash=normalized_hash,
@@ -418,6 +436,7 @@ __all__ = [
     "ActiveEtfFundSnapshot",
     "ActiveEtfHoldingRow",
     "ActiveEtfProviderError",
+    "ActiveEtfUnweightedEquity",
     "MoneyDjActiveEtfProvider",
     "parse_moneydj_holdings_html",
     "parse_twse_active_equity_funds",

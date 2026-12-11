@@ -3,12 +3,19 @@
 A bounded upcoming reduction search proves a halt only when its published
 interval contains the target. No match never proves that trading was normal.
 """
-from datetime import time, timedelta
+from datetime import date, time, timedelta
+import re
+from urllib.parse import parse_qsl, urlsplit
+
+from ai_stock_sentinel.calibration.research_prices import TPEX_CMODE_PATH
 from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as rights
 from ai_stock_sentinel.calibration.forward_validation import parse_date
 
 TWSE_HALT = "/rwd/zh/afterTrading/TWTAWU"
 TPEX_HALT = "/www/zh-tw/bulletin/sprcHis"
+
+TPEX_DELISTED = "/www/zh-tw/company/deListed"
+DELISTING_KEY = "official_tpex_delisting"
 
 REASON = 'target_session_suspended'
 KEY = 'official_target_suspension'
@@ -52,6 +59,71 @@ def _report_rows(table, required):
             or any(not isinstance(row, list) or len(row) != len(fields) for row in data)):
         raise ValueError("official_halt_report_format_invalid")
     return [dict(zip(fields, row, strict=True)) for row in data]
+
+
+def _delisting_from_report(raw, source, symbol, signal, target, year):
+    if not isinstance(raw, dict) or raw.get("stat") != "ok" or raw.get("date") != str(year):
+        raise ValueError("official_delisting_report_scope_invalid")
+    rows = actions.tpex_report_rows(raw, ("股票代號", "終止上櫃日期", "終止上櫃原因"))
+    own = [row for row in rows if row["股票代號"] == symbol.removesuffix(".TWO")]
+    if len(own) != 1:
+        return None
+    row, = own
+    day, reason = row["終止上櫃日期"], row["終止上櫃原因"]
+    if not isinstance(day, str) or not re.fullmatch(r"[0-9]{3}-[0-9]{2}-[0-9]{2}", day):
+        raise ValueError("official_delisting_date_invalid")
+    terminated = actions._roc_date(day.replace("-", "/"))
+    if terminated.year != year or not isinstance(reason, str) or not reason.strip():
+        raise ValueError("official_delisting_row_invalid")
+    if signal < terminated <= target:
+        return {"version": "official-tpex-delisted-v1", "symbol": symbol, "termination_date": str(terminated),
+                "reason": reason.strip(), "sources": [source], "reports": [raw]}
+    return None
+
+
+def collect_otc_delisting(provider, symbol, *, signal_date, target_date):
+    if not symbol.endswith(".TWO") or signal_date >= target_date:
+        return None
+    hits = []
+    for year in range(signal_date.year, target_date.year + 1):
+        params = {"date": str(year), "response": "json"}
+        raw, source = provider.capture_tpex_report(TPEX_DELISTED, params)
+        proof = _delisting_from_report(raw, source, symbol, signal_date, target_date, year)
+        if proof:
+            if not _report_matches(raw, source, "www.tpex.org.tw", TPEX_DELISTED, params):
+                raise ValueError("official_delisting_snapshot_mismatch")
+            hits.append(proof)
+    return hits[0] if len(hits) == 1 else None
+
+
+def matches_delisting(proof, *, symbol, signal_date, target_date):
+    if not isinstance(proof, dict) or not symbol.endswith(".TWO") or signal_date is None or target_date is None:
+        return False
+    try:
+        raw, = proof["reports"]
+        source, = proof["sources"]
+        terminated = date.fromisoformat(proof["termination_date"])
+        params = {"date": str(terminated.year), "response": "json"}
+        return (signal_date < terminated <= target_date
+                and _report_matches(raw, source, "www.tpex.org.tw", TPEX_DELISTED, params)
+                and _delisting_from_report(raw, source, symbol, signal_date, target_date, terminated.year) == proof)
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError):
+        return False
+
+
+def _parse_tpex_cmode_halt(provider, symbol, target):
+    if not symbol.endswith(".TWO"):
+        return None
+    report, source = provider.capture_tpex_report(TPEX_CMODE_PATH, {})
+    if not isinstance(report, list) or any(not isinstance(row, dict) for row in report):
+        raise ValueError("official_cmode_report_invalid")
+    expected_date = f"{target.year - 1911:03d}{target:%m%d}"
+    own = [row for row in report if row.get("SecuritiesCompanyCode") == symbol.removesuffix(".TWO")
+           and row.get("Date") == expected_date]
+    if len(own) == 1 and own[0].get("SuspensionOfTrading") == "Ｙ":
+        return {"version": VERSION, "symbol": symbol, "target_date": str(target),
+                "event_type": "tpex_cmode_suspension", "sources": [source]}
+    return None
 
 
 def _parse_historical_halt(provider, symbol, target):
@@ -125,25 +197,38 @@ def collect_target_suspension(provider, symbol, target):
     from ai_stock_sentinel.daily_radar.work_queue import LostLease
 
     error = None
-    try:
-        event = _parse_suspension(replay, symbol, target)
-    except LostLease:
-        raise
-    except (SourceDependencyBusy, ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
-        error, event = exc, None
-    if not event:
+    parsers = [_parse_suspension, _parse_historical_halt]
+    if symbol.endswith(".TWO"):
+        parsers.append(_parse_tpex_cmode_halt)
+    for parser in parsers:
         reports.clear()
-        event = _parse_historical_halt(replay, symbol, target)
-    if not event and error:
+        try:
+            event = parser(replay, symbol, target)
+        except LostLease:
+            raise
+        except (SourceDependencyBusy, ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+            error = exc
+            continue
+        if event:
+            return event | {"reports": reports}
+    if error:
         raise error
-    return event | {"reports": reports} if event else None
+    return None
+
+
+def _report_matches(raw, source, host, path, params):
+    from ai_stock_sentinel.daily_radar.terminal_integrity import _source
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    if not _source(source) or fingerprint(raw) != source["snapshot_sha256"]:
+        return False
+    url = urlsplit(source["source_url"])
+    covering = path == rights.REDUCTION and host == "www.twse.com.tw" and source.get("requested_subrange") == params
+    return (url.netloc == host and url.path == path and not url.fragment
+            and (covering or sorted(parse_qsl(url.query, keep_blank_values=True)) == sorted(params.items())))
 
 
 def matches(proof, *, symbol, target):
     from types import SimpleNamespace
-    from urllib.parse import urlsplit, parse_qsl
-    from ai_stock_sentinel.daily_radar.terminal_integrity import _source
-    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
     if not isinstance(proof, dict) or target is None:
         return False
     try:
@@ -153,17 +238,13 @@ def matches(proof, *, symbol, target):
         items = iter(zip(reports,sources))
         def read(host,path,params):
             raw, source = next(items)
-            if not _source(source) or fingerprint(raw) != source["snapshot_sha256"]:
-                raise ValueError("suspension_snapshot_mismatch")
-            url = urlsplit(source["source_url"])
-            covering = path == rights.REDUCTION and host == 'www.twse.com.tw' and source.get('requested_subrange') == params
-            if (url.netloc != host or url.path != path or url.fragment
-                    or not covering and sorted(parse_qsl(url.query,keep_blank_values=True)) != sorted(params.items())):
-                raise ValueError("suspension_request_mismatch")
+            if not _report_matches(raw, source, host, path, params):
+                raise ValueError("suspension_report_mismatch")
             return raw, source
         replay = SimpleNamespace(capture_twse_report=lambda p,q: read("www.twse.com.tw",p,q),
                                  capture_tpex_report=lambda p,q: read("www.tpex.org.tw",p,q))
-        parser = _parse_historical_halt if proof.get("event_type") == "exchange_halt" else _parse_suspension
+        parser = {"exchange_halt": _parse_historical_halt, "tpex_cmode_suspension": _parse_tpex_cmode_halt}.get(
+            proof.get("event_type"), _parse_suspension)
         expected = parser(replay, symbol, target)
         return expected is not None and next(items,None) is None and expected | {"reports":reports} == proof
     except (KeyError, ValueError, TypeError, StopIteration, AttributeError, IndexError, OverflowError):
@@ -189,6 +270,40 @@ def suspended_outcome(row, candidate, days, official):
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
     return bind_validation_input(candidate,row|{'status':'skipped','skip_reason':REASON,'target_date':str(days[-1]),
         'outcome':{'expected_target_date':str(days[-1]),KEY:official.target_suspension}})
+
+
+def _proven_delisting(official, symbol, signal, target):
+    from ai_stock_sentinel.daily_radar.price_acceptance import has_trade
+    proof = getattr(official, "target_delisting", None)
+    return (proof is not None and not has_trade(official.stock, target) and str(target) not in official.partial_stock_dates
+            and matches_delisting(proof, symbol=symbol, signal_date=signal, target_date=target))
+
+
+def vendor_price_targets(windows, by_target, symbol, accept_prices):
+    # Several signals can share a target. Keep the fetch if any of them still
+    # needs vendor inputs, including for a competing corporate-action review.
+    open_targets = {day for day, evidence in by_target.items() if not proven_suspension(evidence, symbol, day)}
+    needed = set()
+    for candidate, days in windows:
+        target = days[-1]
+        if target not in open_targets or target in needed:
+            continue
+        evidence = by_target[target]
+        if (_proven_delisting(evidence, symbol, days[0], target)
+                and accept_prices(candidate, days, [], evidence).reason == "official_validation_price_missing"):
+            continue
+        needed.add(target)
+    return needed
+
+
+def delisted_outcome(row, candidate, days, official, reason):
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+    target = days[-1]
+    if (reason != "official_validation_price_missing" or row.get("skip_reason") not in {"missing_future_price", "missing_benchmark"}
+            or not _proven_delisting(official, candidate["symbol"], days[0], target)):
+        return None
+    return bind_validation_input(candidate, row | {"status": "skipped", "skip_reason": "trading_terminated_in_window",
+        "target_date": str(target), "outcome": {"expected_target_date": str(target), DELISTING_KEY: official.target_delisting}})
 
 
 CONFLICT = "validated_return_conflicts_with_suspension"

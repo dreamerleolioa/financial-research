@@ -384,7 +384,7 @@ def main():
         (out / 'driver-error.json').write_text(json.dumps({'status': 'failed', 'error_type': type(exc).__name__}))
         print(json.dumps({'status': 'failed', 'error_type': type(exc).__name__}))
         return 1
-    if args.owner == 'validation':
+    if args.owner == 'validation' and (not args.resume or result.get('settled_windows', 0) > 0):
         from run_daily_radar_validation import warm_snapshots
         warm_snapshots(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'], args.run_date)
     print(json.dumps({'run_date': result['run_date'], 'status': result['status'],

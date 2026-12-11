@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -199,6 +200,77 @@ def test_parse_moneydj_snapshot_reads_equities_and_skips_futures() -> None:
     ]
     assert len(snapshot.payload_hash) == 64
     assert len(snapshot.normalized_hash) == 64
+    assert snapshot.normalized_hash == "a842f891b2a1e75b3dde9b72fdf4c5170020c893ed1f8c7c28135210d076a183"
+
+
+def _parse_00404a(odd_lot_row: str) -> ActiveEtfFundSnapshot:
+    html = f"""
+    <h1>主動聯博動能50(00404A.TW)-全部持股</h1>
+    <div>資料日期：2026/12/10</div>
+    <table>
+      <tr><th>持股名稱</th><th>投資比例(%)</th><th>持有股數 / 口數</th></tr>
+      <tr><td><a href="?etfid=2330.TW">台積電(2330.TW)</a></td><td>13.51</td><td>588,000</td></tr>
+      <tr><td><a href="?etfid=TOPIX.TF">TOPIX INDEX</a></td><td>0.02</td><td>2</td></tr>
+      {odd_lot_row}
+      <tr><td><a href="?etfid=2454.TW">聯發科(2454.TW)</a></td><td>4.82</td><td>26,000</td></tr>
+    </table>
+    """
+    return parse_moneydj_holdings_html(
+        html, fund=_fund("00404A", "主動聯博動能50"),
+        fetched_at=datetime(2026, 12, 10, 8, tzinfo=timezone.utc),
+    )
+
+
+def test_moneydj_unweighted_equity_is_recorded_and_revisions_update_snapshot(
+    etf_db_session: Session,
+) -> None:
+    row = '<tr><td><a href="?etfid=2890.TW">永豐金(2890.TW)</a></td><td>N/A</td><td>306</td></tr>'
+    snapshot = _parse_00404a(row)
+    expected = {"symbol": "2890.TW", "name": "永豐金", "shares": 306, "reason": "weight_not_available"}
+    assert [asdict(equity) for equity in snapshot.unweighted_equities] == [expected]
+    assert [(h.symbol, h.position_order) for h in snapshot.holdings] == [("2330.TW", 0), ("2454.TW", 1)]
+    assert snapshot.skipped_instrument_count == 2
+    provider = FakeProvider({"00404A": snapshot})
+    assert refresh_active_etf_holdings(etf_db_session, provider=provider).snapshots_created == 1
+    stored = etf_db_session.scalars(select(ActiveEtfHoldingSnapshot)).one()
+    assert (stored.holding_count, stored.skipped_instrument_count) == (2, 2)
+    assert stored.source_metadata["unweighted_equities"] == [expected]
+    assert set(etf_db_session.scalars(select(ActiveEtfHolding.symbol))) == {"2330.TW", "2454.TW"}
+    assert refresh_active_etf_holdings(etf_db_session, provider=provider).snapshots_reused == 1
+
+    assert _parse_00404a(row.replace("N/A", " n/a ")).normalized_hash == snapshot.normalized_hash
+    revised = _parse_00404a(row.replace("306", "307"))
+    assert revised.normalized_hash != snapshot.normalized_hash
+    provider.snapshots["00404A"] = revised
+    assert refresh_active_etf_holdings(etf_db_session, provider=provider).snapshots_updated == 1
+    assert stored.source_metadata["unweighted_equities"] == [{**expected, "shares": 307}]
+
+    provider.snapshots["00404A"] = _parse_00404a("")
+    assert refresh_active_etf_holdings(etf_db_session, provider=provider).snapshots_updated == 1
+    assert "unweighted_equities" not in stored.source_metadata
+    assert (stored.holding_count, stored.skipped_instrument_count) == (2, 1)
+
+
+@pytest.mark.parametrize("weight", ["abc", "-1", "101", "", "--", "N/A%"])
+def test_moneydj_rejects_invalid_equity_weights(weight: str) -> None:
+    row = f'<tr><td><a href="?etfid=2890.TW">永豐金(2890.TW)</a></td><td>{weight}</td><td>306</td></tr>'
+    with pytest.raises(ActiveEtfProviderError, match="^active_etf_holding_weight_invalid$"):
+        _parse_00404a(row)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "name", "shares", "error"),
+    [
+        ("2330.TW", "台積電", "306", "active_etf_duplicate_holding"),
+        ("2454.TW", "聯發科", "306", "active_etf_duplicate_holding"),
+        ("2890.TW", "", "306", "active_etf_holding_name_invalid"),
+        ("2890.TW", "永豐金", "-1", "active_etf_holding_shares_invalid"),
+    ],
+)
+def test_moneydj_validates_unweighted_equities(symbol: str, name: str, shares: str, error: str) -> None:
+    row = f'<tr><td><a href="?etfid={symbol}">{name}({symbol})</a></td><td>N/A</td><td>{shares}</td></tr>'
+    with pytest.raises(ActiveEtfProviderError, match=f"^{error}$"):
+        _parse_00404a(row)
 
 
 def test_parse_moneydj_snapshot_accepts_combined_shares_contracts_header() -> None:
@@ -251,9 +323,13 @@ def test_parse_moneydj_snapshot_reports_explicitly_unpublished_holdings() -> Non
             "active_etf_holdings_no_supported_equities",
         ),
         ("", "active_etf_holdings_empty"),
+        (
+            '<tr><td><a href="?etfid=2890.TW">永豐金(2890.TW)</a></td><td>N/A</td><td>306</td></tr>',
+            "active_etf_holdings_no_supported_equities",
+        ),
         ("<tr><td>ASML HOLDING NV</td><td>2.85</td></tr>", "active_etf_holding_row_invalid"),
     ],
-    ids=["unlinked-european-equities", "futures-only", "header-only", "incomplete-unlinked-row"],
+    ids=["unlinked-european-equities", "futures-only", "header-only", "unweighted-only", "incomplete-unlinked-row"],
 )
 def test_parse_moneydj_snapshot_classifies_tables_without_supported_holdings(
     rows: str,

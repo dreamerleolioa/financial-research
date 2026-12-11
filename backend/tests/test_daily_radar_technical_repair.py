@@ -1,5 +1,6 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pandas as pd
 import pytest
@@ -783,8 +784,8 @@ def test_same_date_rights_recovery_keeps_the_frozen_adjusted_history(invalid):
         assert frame.iloc[-1].Close == 60.10 and frame.iloc[-1].Volume == 12944382
 
 
-def test_same_day_rights_recovery_binds_prior_history_and_rechecks_archives(monkeypatch):
-    from datetime import timedelta
+@pytest.mark.parametrize("as_of_day", [26, 27])
+def test_same_day_rights_recovery_binds_prior_history_and_rechecks_archives(monkeypatch, as_of_day):
     from ai_stock_sentinel.daily_radar import technical_rights_extension as extension
     from ai_stock_sentinel.daily_radar.price_acceptance import verify_signal_bars
     from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
@@ -795,7 +796,7 @@ def test_same_day_rights_recovery_binds_prior_history_and_rechecks_archives(monk
     frame = _frame(end=str(previous))
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
-    store = SourceSnapshotStore(engine)
+    store = SourceSnapshotStore(engine, clock=lambda: datetime(2026, 11, as_of_day, 8, tzinfo=timezone.utc))
     monkeypatch.setattr("ai_stock_sentinel.daily_radar.raw_data.yf.download",
                         lambda *a, **kw: pd.concat({symbol: frame}, axis=1))
     _, _, base = _repair_fixture(symbol)
@@ -825,7 +826,10 @@ def test_same_day_rights_recovery_binds_prior_history_and_rechecks_archives(monk
                             lambda self, symbol, cutoff: ({"rows": [filing] if cutoff.month == 10 else []}, {"snapshot_sha256": "synthetic"}))
         monkeypatch.setattr(extension.OfficialTradingCalendarProvider, "fetch",
                             lambda *a, **kw: SimpleNamespace(sessions=(previous, today)))
-        monkeypatch.setattr(extension, "_events", lambda *a: [])
+        def no_events(ticker, first, last, provider, **kw):
+            assert first <= last <= date(2026, 11, as_of_day)
+            return []
+        monkeypatch.setattr(extension, "_events", no_events)
         payload = fetcher.fetch([symbol], run_date=today)[symbol]
         proof = payload["source_provenance"]["repair"]
         assert proof["previous_history"] == technical["source_provenance"]["accepted_adjusted_history"]
@@ -844,3 +848,497 @@ def test_same_day_rights_recovery_binds_prior_history_and_rechecks_archives(monk
         assert symbol not in fetcher.fetch([symbol], run_date=today)
         assert fetcher.diagnostics[symbol]["is_final"] is False
     engine.dispose()
+
+
+POST_SESSION_DAY = date(2026, 12, 9)
+DIVIDEND_FACTOR = (2120 - 7.000001) / 2120
+FIELDS = ["Open", "High", "Low", "Close"]
+POST_SESSION_RANGE = (("20261210", "20261210"),)
+HISTORY_RANGES = (("20260821", "20260831"), ("20260901", "20260930"), ("20261001", "20261031"),
+                  ("20261101", "20261130"), ("20261201", "20261209"))
+
+
+@pytest.fixture
+def action_db(monkeypatch):
+    monkeypatch.setenv("DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED", "true")
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        yield db
+    engine.dispose()
+
+
+def _post_session_prices(db, monkeypatch, symbol, *, factor=DIVIDEND_FACTOR, archive_count=None,
+                         as_of=datetime(2026, 12, 10, 8, tzinfo=timezone.utc)):
+    from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
+
+    day = POST_SESSION_DAY
+    original = _frame(end=str(day))
+    original.loc[original.index[-1], FIELDS] = [2110, 2135, 2100, 2120]
+    observed = original.copy()
+    observed[FIELDS] *= factor
+    if factor == DIVIDEND_FACTOR:
+        observed.loc[observed.index[-1], FIELDS] = [2103.033019, 2127.950472, 2093.066038, 2113.0]
+    _, _, base = _repair_fixture(symbol)
+    for index, row in (original if archive_count is None else original.tail(archive_count)).iterrows():
+        db.add(TaiwanDailyBar(**(vars(base) | {"trade_date": index.date(),
+            **{k.lower(): float(row[k]) for k in FIELDS}, "volume": int(row.Volume) + 123})))
+    db.commit()
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.raw_data.yf.download",
+                        lambda *a, **kw: pd.concat({symbol: observed}, axis=1))
+    store = SourceSnapshotStore(db.get_bind(), clock=lambda: as_of)
+    fetcher = LocalFirstBatchTechnicalFetcher(db, source_store=store, name_resolver=lambda _: None)
+    return original, observed, store, fetcher
+
+
+def _cash_dividend_reports(monkeypatch, symbol, *, notice_rows=None, face_value=False, ranges=POST_SESSION_RANGE):
+    """Stub transport only. Exercise exchange parsers, hashing and SQLite snapshot reads."""
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
+    from ai_stock_sentinel.calibration.research_prices import RecoveringResearchPriceProvider
+
+    code = symbol.split(".")[0]
+    def request(self, getter, url, *, params):
+        path = urlsplit(url).path
+        if path == twse.RIGHTS_DETAIL:
+            assert params == {"response": "json", "STK_NO": code, "T1": "20261210"}
+            return {"stat": "OK", "fields": ["股票代號", "(每股配發現金股利)除息",
+                    "A. 按普通股股東持股比例每千股無償配股", "B. 員工紅利轉增資", "C. (有償) 現金增資",
+                    "每股認購金額", "按股東持股比例每千股認購"],
+                    "data": [[code, "7.000001 元／股", "0 股", "0 股", "0 股", "0 元／股", "0 股"]]}
+        start, end = params["startDate"], params["endDate"]
+        interval = start.replace("/", ""), end.replace("/", "")
+        assert interval in ranges
+        if symbol.endswith(".TW"):
+            fields, rows = ["恢復買賣日期", "股票代號"], []
+            if path == twse.EX_RIGHTS:
+                fields = ["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料"]
+                rows = [["115/12/10", code, "2120", "息", f"{code},20261210"]] if notice_rows is None else notice_rows
+                rows = [row for row in rows if interval[0] <= actions._roc_date(row[0]).strftime("%Y%m%d") <= interval[1]]
+            elif path == twse.FACE_VALUE:
+                rows = [["115/12/10", code]] if face_value else []
+            else:
+                assert path == twse.REDUCTION
+            return {"stat": "OK", "strDate": start, "endDate": end, "fields": fields, "data": rows}
+        if path == actions.TPEX_DISTRIBUTIONS:
+            fields = ["除權息日期", "代號", "除權息前收盤價", "權/息", "現金股利", "每仟股無償配股",
+                      "現金增資股數", "現金增資認購價", "按持股比例仟股認購"]
+            rows = [["115/12/10", code, "2120", "除息", "7.000001", "0", "0", "0", "0"]] if notice_rows is None else notice_rows
+            rows = [row for row in rows if interval[0] <= actions._roc_date(row[0]).strftime("%Y%m%d") <= interval[1]]
+        else:
+            assert path == actions.TPEX_REDUCTIONS
+            fields, rows = ["恢復買賣日期", "股票代號", "最後交易日之收盤價格", "減資原因", "詳細資料"], []
+        return {"stat": "OK", "date": f"{start}~{end}".replace("/", ""),
+                "tables": [{"fields": fields, "data": rows, "totalCount": len(rows)}]}
+    monkeypatch.setattr(RecoveringResearchPriceProvider, "_request", request)
+
+
+def _store_prior_history(db, monkeypatch, fetcher, symbol, frame):
+    previous = frame.index[-1].date()
+    with monkeypatch.context() as patch:
+        patch.setattr("ai_stock_sentinel.daily_radar.raw_data.yf.download",
+                      lambda *a, **kw: pd.concat({symbol: frame}, axis=1))
+        prior = fetcher.fetch([symbol], run_date=previous)[symbol]
+    assert "official_signal_anchor" not in prior["source_provenance"]
+    db.add(StockRawData(symbol=symbol, record_date=previous, technical=prior, raw_data_is_final=True))
+    db.commit()
+
+
+@pytest.mark.parametrize("symbol,archive_count,prior_raw", [
+    ("2330.TW", None, False), ("2330.TW", 2, True), ("3264.TWO", None, False), ("3264.TWO", 2, True),
+])
+def test_post_session_dividend_restores_history_and_replays_source_receipts(
+    action_db, monkeypatch, symbol, archive_count, prior_raw,
+):
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from ai_stock_sentinel.daily_radar.work_handlers import WorkHandlers
+    from ai_stock_sentinel.db.models import RadarSourceSnapshot
+
+    db, day = action_db, POST_SESSION_DAY
+    original, _, store, fetcher = _post_session_prices(db, monkeypatch, symbol, archive_count=archive_count)
+    if prior_raw:
+        _store_prior_history(db, monkeypatch, fetcher, symbol, original.iloc[:-1])
+    _cash_dividend_reports(monkeypatch, symbol)
+    collection = prepare_daily_radar_raw_payloads(db, day, [symbol], technical_fetcher=fetcher)
+    db.rollback()
+    worker = WorkHandlers(db)
+    worker.store = store
+    claim = SimpleNamespace(scope={"symbol": symbol}, run_date=day)
+    store.capture_operation(operation="technical-refresh-payload", params={"symbol": symbol, "run_date": str(day)},
+                            fetch=lambda: {"payloads": {}, "conflicts": {}})
+    payloads, _ = worker._capture_technical_payloads(collection, claim)
+    assert symbol in payloads
+    payload = payloads[symbol]
+    source = payload["source_provenance"]
+    proof = source["repair"]
+    assert source["provider"] == ("twse" if symbol.endswith(".TW") else "tpex")
+    assert source["history_provider"] == "yfinance_unadjusted_to_run_date"
+    assert source["price_basis"] == "adjusted_price"
+    assert proof["kind"] == "verified_post_session_corporate_action"
+    assert proof["run_date"] == str(day) and proof["factor"] == pytest.approx(DIVIDEND_FACTOR)
+    assert proof["baseline_kind"] == ("prior_accepted_history" if prior_raw else "archived_official_bars")
+    assert proof["unscaled_from_date"] == str(original.index[0].date())
+    assert proof["events"][0]["cash_dividend"] == 7.000001
+    assert proof["official_bar"]["close"] == 2120 and proof["observed_bar"]["close"] == 2113
+    assert proof["sha256"] == fingerprint({k: v for k, v in proof.items() if k != "sha256"})
+    assert {urlsplit(s["source_url"]).path.rsplit("/", 1)[-1] for s in proof["sources"]} == (
+        {"TWT49U", "TWT49UDetail", "TWTAUU", "TWTB8U"} if symbol.endswith(".TW") else {"exDailyQ", "revivt"})
+    for receipt in proof["sources"]:
+        assert store._read(db.get(RadarSourceSnapshot, receipt["snapshot_id"]))[1] == receipt
+    history, _ = store._read(db.get(RadarSourceSnapshot, source["accepted_adjusted_history"]["snapshot_id"]))
+    restored = pd.DataFrame(history["records"]).set_index("date")
+    assert list(restored.index) == [str(d.date()) for d in original.index]
+    for field in FIELDS:
+        assert restored[field].tolist() == pytest.approx(original[field].tolist())
+        assert payload["ohlcv"][field.lower()] == original.iloc[-1][field]
+    assert restored.Volume.iloc[:-1].tolist() == original.Volume.iloc[:-1].tolist()
+    assert payload["ohlcv"]["volume"] == original.Volume.iloc[-1] + 123
+
+    store.seen.clear()
+    captured_count = store.captured_count
+    cached, _ = worker._capture_technical_payloads(collection, claim)
+    assert store.captured_count == captured_count
+    assert cached == payloads and all(store.seen[r["request_hash"]] == r for r in proof["sources"])
+    row, = ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads=cached)
+    assert row.raw_data_is_final and row.technical["ohlcv"]["close"] == 2120
+
+
+@pytest.mark.parametrize("defect", ["snapshot_missing", "incomplete", "anchor_changed"])
+def test_post_session_unusable_prior_falls_back_to_archive(action_db, monkeypatch, defect):
+    db, day, symbol = action_db, POST_SESSION_DAY, "2330.TW"
+    original, _, _, fetcher = _post_session_prices(db, monkeypatch, symbol)
+    previous = original.index[-2].date()
+    if defect == "snapshot_missing":
+        db.add(StockRawData(symbol=symbol, record_date=previous, technical={}, raw_data_is_final=True))
+        db.commit()
+    else:
+        prior = original.iloc[1:-1] if defect == "incomplete" else original.iloc[:-1]
+        _store_prior_history(db, monkeypatch, fetcher, symbol, prior)
+        if defect == "anchor_changed":
+            bar = db.query(TaiwanDailyBar).filter_by(symbol=symbol, trade_date=previous).one()
+            bar.high += 10
+            db.commit()
+    ranges = POST_SESSION_RANGE + HISTORY_RANGES if defect == "anchor_changed" else POST_SESSION_RANGE
+    _cash_dividend_reports(monkeypatch, symbol, ranges=ranges)
+    payloads = fetcher.fetch([symbol], run_date=day)
+    if defect == "anchor_changed":
+        assert symbol not in payloads
+        assert fetcher.diagnostics[symbol]["attempts"][-1]["reason"] == "post_session_action_history_mismatch"
+    else:
+        assert payloads[symbol]["source_provenance"]["repair"]["baseline_kind"] == "archived_official_bars"
+
+
+def test_partial_post_session_scaling_preserves_original_prefix():
+    from ai_stock_sentinel.daily_radar.technical_repair import unscale_post_session_history
+
+    factor = 0.9961427279
+    frame = _frame(end="2026-11-26", periods=4)
+    for field, offset in zip(FIELDS, [-5, 10, -10, 0], strict=True):
+        frame[field] = [float(close + offset) for close in (1605, 1610, 1620, 1630)]
+    bars = [{"date": str(index.date()), "volume": int(row.Volume),
+             **{k.lower(): row[k] for k in FIELDS}} for index, row in frame.iterrows()]
+    observed = frame.copy()
+    observed.loc[observed.index[2:], FIELDS] *= factor
+    restored, proof = unscale_post_session_history(observed, run_date=frame.index[-1].date(), bars=bars, factor=factor)
+    pd.testing.assert_frame_equal(restored.iloc[:2], frame.iloc[:2], check_exact=True)
+    assert restored.Close.iloc[:2].tolist() == [1605, 1610]
+    pd.testing.assert_frame_equal(restored.iloc[2:], frame.iloc[2:], rtol=1e-14)
+    assert proof["unscaled_from_date"] == "2026-11-25"
+
+
+@pytest.mark.parametrize("missing,reason", [
+    (True, "post_session_action_history_unverified"), (False, "post_session_action_history_mismatch"),
+])
+def test_post_session_missing_baseline_or_noncontiguous_scaling_rejects_final_row(action_db, monkeypatch, missing, reason):
+    symbol, day = "2330.TW", POST_SESSION_DAY
+    original, observed, _, fetcher = _post_session_prices(action_db, monkeypatch, symbol,
+                                                          archive_count=2 if missing else None)
+    if not missing:
+        observed.loc[observed.index[-3], FIELDS] = original.iloc[-3][FIELDS]
+    _cash_dividend_reports(monkeypatch, symbol, ranges=POST_SESSION_RANGE if missing else POST_SESSION_RANGE + HISTORY_RANGES)
+    payloads = fetcher.fetch([symbol], run_date=day)
+    assert symbol not in payloads
+    diagnostics = fetcher.diagnostics[symbol]
+    assert diagnostics["is_final"] is False
+    assert diagnostics["attempts"][-1]["reason"] == reason
+    assert ensure_daily_radar_raw_rows(action_db, day, [symbol], fetched_payloads=payloads) == []
+    assert action_db.query(StockRawData).count() == 0
+
+
+@pytest.mark.parametrize("prior_kind", ["none", "complete", "also_missing"])
+@pytest.mark.parametrize("omitted", [-2, 35])
+def test_post_session_missing_known_session_rejects_final_row(action_db, monkeypatch, prior_kind, omitted):
+    from ai_stock_sentinel.daily_radar.technical_repair import TechnicalRepairRejected, unscale_post_session_history
+    from ai_stock_sentinel.daily_radar.technical_rights_extension import _official_bars
+
+    db, symbol, day = action_db, "2330.TW", POST_SESSION_DAY
+    original, observed, _, fetcher = _post_session_prices(db, monkeypatch, symbol)
+    missing = original.index[omitted]
+    observed = observed.drop(index=missing)
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.raw_data.yf.download",
+                        lambda *a, **kw: pd.concat({symbol: observed}, axis=1))
+    prior = None
+    if prior_kind != "none":
+        prior = original.iloc[:-1]
+        if prior_kind == "also_missing":
+            prior = prior.drop(index=missing)
+        _store_prior_history(db, monkeypatch, fetcher, symbol, prior)
+    bars = _official_bars(db, symbol, original.index[0].date(), day)
+    assert len(bars) == 80
+    with pytest.raises(TechnicalRepairRejected, match="^post_session_action_history_unverified$"):
+        unscale_post_session_history(observed, run_date=day, bars=bars, factor=DIVIDEND_FACTOR, prior=prior)
+    _cash_dividend_reports(monkeypatch, symbol)
+    payloads = fetcher.fetch([symbol], run_date=day)
+    assert symbol not in payloads and fetcher.diagnostics[symbol]["is_final"] is False
+    assert fetcher.diagnostics[symbol]["attempts"][-1]["reason"] == "post_session_action_history_unverified"
+    assert ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads=payloads) == []
+    assert db.query(StockRawData).filter_by(symbol=symbol, record_date=day).count() == 0
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "out_of_order", "previous_differs"])
+def test_post_session_requires_ordered_bars_and_immediate_previous_session(defect):
+    from ai_stock_sentinel.daily_radar.technical_repair import TechnicalRepairRejected, unscale_post_session_history
+
+    original = _frame(periods=4)
+    observed = original.copy()
+    observed[FIELDS] *= .99
+    bars = [{"date": str(index.date()), "volume": int(row.Volume), **{k.lower(): row[k] for k in FIELDS}}
+            for index, row in original.iterrows()]
+    if defect == "duplicate":
+        bars.insert(0, bars[0])
+    elif defect == "out_of_order":
+        bars[0], bars[1] = bars[1], bars[0]
+    else:
+        del bars[-2]
+    with pytest.raises(TechnicalRepairRejected, match="^post_session_action_history_unverified$"):
+        unscale_post_session_history(observed, run_date=original.index[-1].date(), bars=bars, factor=.99,
+                                    prior=original.iloc[:-1])
+
+
+@pytest.mark.parametrize("defect,reason", [
+    (None, None), ("missing_event", "post_session_action_history_mismatch"),
+    ("wrong_close", "post_session_action_history_unverified"), ("tampered_high", "post_session_action_history_mismatch"),
+])
+def test_post_session_cold_start_preserves_verified_historical_dividend(action_db, monkeypatch, defect, reason):
+    from ai_stock_sentinel.daily_radar.technical_repair import TechnicalRepairRejected
+    from ai_stock_sentinel.daily_radar.technical_rights_extension import recover_post_session_corporate_action
+    from ai_stock_sentinel.db.models import RadarSourceSnapshot
+
+    db, symbol, day = action_db, "3264.TWO", POST_SESSION_DAY
+    original, observed, store, fetcher = _post_session_prices(db, monkeypatch, symbol, factor=.99)
+    expected = original.copy()
+    expected.loc[expected.index[:20], FIELDS] *= .98
+    observed.loc[observed.index[:20], FIELDS] *= .98
+    notices = [["115/12/10", "3264", "2120", "除息", "21.2", "0", "0", "0", "0"]]
+    if defect != "missing_event":
+        close = 121 if defect == "wrong_close" else 120
+        notices.append(["115/09/17", "3264", str(close), "除息", str(close * .02), "0", "0", "0", "0"])
+    if defect == "tampered_high":
+        observed.loc[observed.index[3], "High"] += .02
+    _cash_dividend_reports(monkeypatch, symbol, ranges=POST_SESSION_RANGE + HISTORY_RANGES, notice_rows=notices)
+    current = db.query(TaiwanDailyBar).filter_by(symbol=symbol, trade_date=day).one()
+    if reason:
+        with pytest.raises(TechnicalRepairRejected, match=f"^{reason}$"):
+            recover_post_session_corporate_action(store, symbol, observed, run_date=day, current=current)
+        payloads = fetcher.fetch([symbol], run_date=day)
+        assert symbol not in payloads and fetcher.diagnostics[symbol]["is_final"] is False
+        assert fetcher.diagnostics[symbol]["attempts"][-1]["reason"] == reason
+        assert ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads=payloads) == []
+        assert db.query(StockRawData).count() == 0
+        return
+
+    restored, source = recover_post_session_corporate_action(store, symbol, observed, run_date=day, current=current)
+    pd.testing.assert_frame_equal(restored[FIELDS], expected[FIELDS], rtol=1e-12)
+    payload = fetcher.fetch([symbol], run_date=day)[symbol]
+    proof = payload["source_provenance"]["repair"]
+    assert proof == source["repair"] and proof["baseline_kind"] == "archived_official_bars"
+    assert proof["factor"] == pytest.approx(.99)
+    event, = proof["history_events"]
+    assert event["effective_date"] == "2026-09-17" and event["previous_close"] == 120
+    assert event["factor"] == pytest.approx(.98)
+    reports = set()
+    for receipt in proof["sources"]:
+        snapshot = db.get(RadarSourceSnapshot, receipt["snapshot_id"])
+        assert store._read(snapshot)[1] == receipt
+        params = snapshot.request["params"]
+        reports.add((urlsplit(receipt["source_url"]).path.rsplit("/", 1)[-1],
+                     params["startDate"].replace("/", ""), params["endDate"].replace("/", "")))
+    assert reports == {(path, start, end) for path in ("exDailyQ", "revivt")
+                       for start, end in POST_SESSION_RANGE + HISTORY_RANGES}
+    accepted = payload["source_provenance"]["accepted_adjusted_history"]
+    history, _ = store._read(db.get(RadarSourceSnapshot, accepted["snapshot_id"]))
+    for field in FIELDS:
+        assert [row[field] for row in history["records"]] == pytest.approx(expected[field].tolist())
+    row, = ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads={symbol: payload})
+    assert row.raw_data_is_final and row.technical["ohlcv"]["close"] == current.close
+
+
+def test_post_session_day_twenty_backfill_includes_day_sixteen_dividend(action_db, monkeypatch):
+    day, symbol = POST_SESSION_DAY, "3264.TWO"
+    _, _, _, fetcher = _post_session_prices(action_db, monkeypatch, symbol,
+        as_of=datetime(2026, 12, 29, 8, tzinfo=timezone.utc))
+    _cash_dividend_reports(monkeypatch, symbol, ranges=(("20261210", "20261229"),), notice_rows=[
+        ["115/12/25", "3264", "2120", "除息", "7.000001", "0", "0", "0", "0"],
+    ])
+    payload = fetcher.fetch([symbol], run_date=day)[symbol]
+    proof = payload["source_provenance"]["repair"]
+    assert proof["checked_through"] == str(day + timedelta(days=20))
+    assert [e["effective_date"] for e in proof["events"]] == [str(day + timedelta(days=16))]
+    assert proof["factor"] == pytest.approx(DIVIDEND_FACTOR)
+    assert payload["ohlcv"]["close"] == 2120
+
+
+@pytest.mark.parametrize("defect", ["no_events", "wrong_low", "prior_high", "wrong_previous_close",
+                                    "duplicate", "face_value"])
+def test_post_session_unverified_event_or_quote_never_writes_a_final_row(action_db, monkeypatch, defect):
+    db, day, symbol = action_db, POST_SESSION_DAY, "2330.TW"
+    _, observed, _, fetcher = _post_session_prices(db, monkeypatch, symbol)
+    listing = ["115/12/10", "2330", "2120", "息", "2330,20261210"]
+    notices = [listing]
+    if defect == "no_events":
+        notices = []
+    elif defect == "wrong_low":
+        observed.loc[observed.index[-1], "Low"] += .01
+    elif defect == "prior_high":
+        observed.loc[observed.index[-2], "High"] += .01
+    elif defect == "wrong_previous_close":
+        listing[2] = "2121"  # The resulting factor still matches Yahoo within price tolerance.
+    elif defect == "duplicate":
+        notices.append(listing)
+    ranges = POST_SESSION_RANGE + HISTORY_RANGES if defect in {"prior_high", "wrong_low"} else POST_SESSION_RANGE
+    _cash_dividend_reports(monkeypatch, symbol, notice_rows=notices, face_value=defect == "face_value", ranges=ranges)
+    if defect != "no_events":
+        monkeypatch.setattr("ai_stock_sentinel.daily_radar.technical_rights_extension.recover",
+                            lambda *a, **kw: pytest.fail("a conflicting published action must reject the quote"))
+    payloads = fetcher.fetch([symbol], run_date=day)
+    assert symbol not in payloads and fetcher.diagnostics[symbol]["is_final"] is False
+    assert ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads=payloads) == []
+    assert db.query(StockRawData).count() == 0
+
+
+@pytest.mark.parametrize("notice_day,effective_date", [("115/12/11", "2026-12-11"), ("116/01/01", "2027-01-01")])
+def test_multiple_published_actions_use_dated_stock_and_cash_subscription_terms(action_db, monkeypatch, notice_day, effective_date):
+    day, symbol = POST_SESSION_DAY, "3264.TWO"
+    terms = [
+        [notice_day, "3264", "1900", "除權息", "2", "0", "1000000", "1500", "50"],
+        ["115/12/10", "3264", "2120", "除權息", "7", "100", "0", "0", "0"],
+    ]
+    stock = (2120 - 7) / (2120 * 1.1)
+    issue = (1900 - 2 + 1500 * .05) / (1900 * 1.05)
+    _, _, _, fetcher = _post_session_prices(action_db, monkeypatch, symbol, factor=stock * issue,
+        as_of=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    _cash_dividend_reports(monkeypatch, symbol, notice_rows=terms, ranges=(("20261210", "20261231"), ("20270101", "20270101")))
+    payload = fetcher.fetch([symbol], run_date=day)[symbol]
+    repair = payload["source_provenance"]["repair"]
+    assert repair["checked_through"] == "2027-01-01"
+    assert len(repair["sources"]) == 4  # Distribution and reduction reports for both months.
+    assert [e["effective_date"] for e in repair["events"]] == ["2026-12-10", effective_date]
+    assert [e["terms"]["kind"] for e in repair["events"]] == ["stock_distribution", "cash_rights_issue"]
+    assert repair["factor"] == pytest.approx(stock * issue)
+    assert payload["ohlcv"]["close"] == 2120
+
+
+def test_pending_dividend_detail_forwards_wait_and_partial_receipts(action_db, monkeypatch):
+    from ai_stock_sentinel.calibration.research_prices import RecoveringResearchPriceProvider
+    from ai_stock_sentinel.calibration.twse_rights_recovery import EX_RIGHTS, RIGHTS_DETAIL
+    from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
+
+    symbol = "2330.TW"
+    _, _, store, fetcher = _post_session_prices(action_db, monkeypatch, symbol)
+    _cash_dividend_reports(monkeypatch, symbol)
+    capture = RecoveringResearchPriceProvider.capture_twse_report
+    def capture_without_detail(provider, path, params):
+        if path == RIGHTS_DETAIL:
+            provider.source_store.dependencies["detail"] = store.clock().isoformat()
+            raise SourceDependencyBusy(["detail"], store.clock())
+        return capture(provider, path, params)
+    monkeypatch.setattr(RecoveringResearchPriceProvider, "capture_twse_report", capture_without_detail)
+    with pytest.raises(SourceDependencyBusy):
+        fetcher.fetch([symbol], run_date=POST_SESSION_DAY)
+    assert store.dependencies == {"detail": store.clock().isoformat()}
+    assert store.captured_count == 1
+    assert [urlsplit(receipt["source_url"]).path for receipt in store.seen.values()] == [EX_RIGHTS]
+
+
+@pytest.mark.parametrize("has_intervening_session", [True, False])
+def test_later_action_uses_its_own_official_previous_close(action_db, monkeypatch, has_intervening_session):
+    from ai_stock_sentinel.daily_radar.trading_calendar import OfficialTradingCalendarProvider
+
+    day, symbol, ex_date = POST_SESSION_DAY, "3264.TWO", date(2026, 12, 14)
+    _, _, _, fetcher = _post_session_prices(action_db, monkeypatch, symbol, factor=(2050 - 7) / 2050,
+        as_of=datetime(2026, 12, 14, 8, tzinfo=timezone.utc))
+    _cash_dividend_reports(monkeypatch, symbol, ranges=(("20261210", "20261214"),), notice_rows=[
+        ["115/12/14", "3264", "2050", "除息", "7", "0", "0", "0", "0"],
+    ])
+    sessions = (day, date(2026, 12, 11), ex_date) if has_intervening_session else (day, ex_date)
+    monkeypatch.setattr(OfficialTradingCalendarProvider, "fetch", lambda *a, **kw: SimpleNamespace(sessions=sessions))
+    payloads = fetcher.fetch([symbol], run_date=day)
+    if has_intervening_session:
+        assert payloads[symbol]["ohlcv"]["close"] == 2120
+    else:
+        assert symbol not in payloads and fetcher.diagnostics[symbol]["is_final"] is False
+
+
+@pytest.mark.parametrize("change", ["archive_missing", "official_high_changed"])
+def test_post_session_cached_repair_requires_official_candle_at_write(action_db, monkeypatch, change):
+    db, day, symbol = action_db, POST_SESSION_DAY, "2330.TW"
+    _, _, _, fetcher = _post_session_prices(db, monkeypatch, symbol)
+    _cash_dividend_reports(monkeypatch, symbol)
+    payloads = fetcher.fetch([symbol], run_date=day)
+    assert symbol in payloads
+    bar = db.query(TaiwanDailyBar).filter_by(symbol=symbol, trade_date=day).one()
+    if change == "archive_missing":
+        bar.is_final = False
+    else:
+        bar.high += 1
+    db.commit()
+    assert ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads=payloads) == []
+    assert db.query(StockRawData).count() == 0
+
+
+@pytest.mark.parametrize("official_available", [True, False])
+def test_managed_raw_replenishes_incomplete_final_row_without_losing_verified_anchor(action_db, monkeypatch, official_available):
+    from ai_stock_sentinel.daily_radar.price_acceptance import verify_signal_bars
+    from ai_stock_sentinel.daily_radar.work_handlers import WorkHandlers
+    from ai_stock_sentinel.db.models import DailyRadarPreparedRun
+
+    db, day, symbol = action_db, POST_SESSION_DAY, "2330.TW"
+    _, _, _, fetcher = _post_session_prices(db, monkeypatch, symbol, factor=1)
+    fresh = fetcher.fetch([symbol], run_date=day)[symbol]
+    row = StockRawData(symbol=symbol, record_date=day, technical=fresh, raw_data_is_final=True)
+    anchors, _ = verify_signal_bars(db, [row], run_date=day)
+    row.technical = fresh | {"indicators": fresh["indicators"] | {"ma60": None},
+        "source_provenance": fresh["source_provenance"] | {"official_signal_anchor": anchors[symbol]}}
+    if not official_available:
+        db.query(TaiwanDailyBar).filter_by(symbol=symbol, trade_date=day).one().is_final = False
+    db.add_all([row, DailyRadarPreparedRun(market="TW", run_date=day, selected_symbols=[symbol], universe=[])])
+    db.commit()
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.pipeline_support._industry_classifications_by_symbol",
+                        lambda symbols: {})
+    monkeypatch.setattr("ai_stock_sentinel.data_sources.symbol_metadata._DEFAULT_RESOLVER.resolve_name", lambda _: None)
+    claim = SimpleNamespace(scope={"symbol": symbol, "managed_symbols": [symbol]}, run_date=day)
+    work = WorkHandlers(db).collect_managed_raw(claim)
+    assert work.apply(db)["state"] == ("ready" if official_available else "waiting_provider")
+    db.commit()
+    assert row.technical["indicators"]["ma60"] == (fresh["indicators"]["ma60"] if official_available else None)
+    assert row.technical["source_provenance"]["official_signal_anchor"] == anchors[symbol]
+
+
+def test_unverified_existing_final_quote_is_excluded_from_managed_coverage(action_db, monkeypatch):
+    from ai_stock_sentinel.daily_radar.work_handlers import WorkHandlers
+    from ai_stock_sentinel.db.models import DailyRadarPreparedRun
+
+    db, day, symbol = action_db, POST_SESSION_DAY, "3264.TWO"
+    _, _, store, _ = _post_session_prices(db, monkeypatch, symbol)
+    legacy = YFinanceBatchTechnicalFetcher(name_resolver=lambda _: None).fetch([symbol], run_date=day)[symbol]
+    row = StockRawData(symbol=symbol, record_date=day, technical=legacy, raw_data_is_final=True)
+    db.add_all([row, DailyRadarPreparedRun(market="TW", run_date=day, selected_symbols=[symbol], universe=[])])
+    db.commit()
+    _cash_dividend_reports(monkeypatch, symbol, notice_rows=[])
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.pipeline_support._industry_classifications_by_symbol",
+                        lambda symbols: {})
+    worker = WorkHandlers(db)
+    worker.store = store
+    work = worker.collect_managed_raw(SimpleNamespace(scope={"symbol": symbol, "managed_symbols": [symbol]}, run_date=day))
+    assert work.apply(db)["state"] == "waiting_provider"
+    assert ensure_daily_radar_raw_rows(db, day, [symbol], fetched_payloads={}) == []
+    assert row.technical == legacy
