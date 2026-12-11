@@ -1,165 +1,129 @@
-import type {
-  DailyRadarObservationStats as Stats,
-  DailyRadarValidationCohort,
-  DailyRadarValidationResponse,
-} from "../../lib/dailyRadarTypes";
+import type { ReactNode } from "react";
+import type { DailyRadarValidationCohort } from "../../lib/dailyRadarTypes";
+import { isPartial, lead, meansAvailable, observationCoverage, panel, percent, publishable, rate, unavailable } from "./ValidationHelpers";
 import {
-  calendarIssue,
-  cutoffLabel,
-  difference,
-  lead,
-  observationCoverage,
-  panel,
-  percent,
-  isPartial,
-  meetsPartialThreshold,
-  publishable,
-  rate,
-  unavailable,
-} from "./ValidationHelpers";
+  breakoutNarrative, confidenceSummary, distribution, horizons, rankingVerdict, returnNarrative, scopes,
+  selectedVerdict, waitingNarrative, type ReturnBasis, type ValidationScope,
+} from "./ValidationNarrative";
 
-function Rhythm({ stats, risk = false }: { stats?: Stats; risk?: boolean }) {
-  if (!stats || !publishable(stats))
-    return (
-      <span className="mt-2 block text-sm text-text-muted">
-        {unavailable(stats)}
-        {stats?.coverage_ratio != null && ` · 覆蓋率 ${percent(stats.coverage_ratio, 100)}`}
-      </span>
-    );
+type Selection = { cohort: DailyRadarValidationCohort; scope: ValidationScope; windowDays: number; activeBasis: ReturnBasis; cost: string };
+
+export function DistributionBar({ segments, detailed = false }: {
+  segments: NonNullable<ReturnType<typeof distribution>>; detailed?: boolean;
+}) {
   return (
-    <span className="mt-2 block space-y-1 text-xs leading-relaxed text-text-muted">
-      <span className="block font-medium text-text-primary">
-        突破 {rate(stats, "confirmation_rate")} ／ 失效 {rate(stats, "invalidation_rate")}
-      </span>
-      <span className="block">
-        平均等 {lead(stats)}
-        {risk && ` · 平均等待最大不利波動 ${percent(stats.mean_waiting_max_adverse_excursion_pct)}`}
-      </span>
-      {isPartial(stats) && <span className="block">{observationCoverage(stats)}</span>}
+    <span role="img"
+      aria-label={`滿期結果分佈：${segments.map(s => `${s.label} ${percent(s.fraction, 100)}`).join("、")}`}
+      className={`flex w-full overflow-hidden rounded-full ${detailed ? "h-3" : "h-1.5"}`}>
+      {segments.map(s => <span key={s.label} className={s.color} style={{ width: `${s.fraction * 100}%` }} />)}
     </span>
   );
 }
 
-type Selection = { cohort: DailyRadarValidationCohort; priority: number; windowDays: number };
+function Question({ title, basis, children }: { title: string; basis: string; children: ReactNode }) {
+  return (
+    <article aria-label={title} className={`${panel} space-y-3`}>
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <h3 className="text-sm font-semibold text-text-primary">{title}</h3>
+        <span className="ui-badge">{basis}</span>
+      </header>
+      {children}
+    </article>
+  );
+}
 
-export function Verdict({
-  data,
-  cohort,
-  priority,
-  windowDays,
-  hasIssue,
-  openAudit,
-}: Selection & {
-  data: DailyRadarValidationResponse;
-  hasIssue: boolean;
-  openAudit: () => void;
+const headline = "text-2xl font-semibold tabular-nums text-text-primary";
+const explanation = "text-sm leading-relaxed text-text-secondary";
+
+export function VerdictCards({ cohort, scope, windowDays, activeBasis, cost, calendarGap, effectiveDate }: Selection & {
+  calendarGap: boolean; effectiveDate: string | null;
 }) {
   const groups = cohort.windows[windowDays];
-  const focused = groups?.[`top_${priority}`];
-  const remaining = groups?.[`remaining_after_${priority}`];
-  const readable = focused && publishable(focused) && (!isPartial(focused) || meetsPartialThreshold(focused));
-  const status = hasIssue ? "有資料缺口" : readable ? "可判讀" : unavailable(focused);
-  const firstCount = focused && focused.selected_count - focused.excluded_repeat_count;
-  const immature = focused?.immature_observation_count;
+  const focused = groups?.[scope];
+  const segments = distribution(focused);
+  const returns = returnNarrative(cohort, windowDays, scope, activeBasis, cost);
+  const ranking = scope !== "all_selected" ? rankingVerdict(groups, scope) : null;
+  const selected = selectedVerdict(returns.comparison);
+
   return (
-    <section aria-label="策略體檢結論" className="grid gap-3 lg:grid-cols-[1fr_1.45fr_1fr]">
-      <div className={panel}>
-        <h3 className="text-sm text-text-muted">資料可信度 · {windowDays} 日</h3>
-        <p className="mt-2 flex items-center gap-2 text-lg font-semibold">
-          <span
-            aria-hidden="true"
-            className={`size-2.5 rounded-full ${hasIssue ? "bg-negative" : readable ? "bg-positive" : "bg-signal"}`}
-          />
-          {status}
+    <section aria-label="策略體檢結論" className="grid gap-3 md:grid-cols-2">
+      <Question title="首次入選後，有多少檔突破？" basis="首次入選去重">
+        <p className={headline} data-testid="confirmation-rate">{rate(focused, "confirmation_rate")}</p>
+        <p className={explanation}>{breakoutNarrative(focused, windowDays, { calendarGap, effectiveDate })}</p>
+        {segments && <div className="space-y-1.5">
+          <DistributionBar segments={segments} />
+          <p className="text-xs text-text-muted">
+            {segments.map(s => `${s.label} ${percent(s.fraction, 100)}`).join(" · ")}
+          </p>
+        </div>}
+      </Question>
+      <Question title="通常等幾天，期間會回撤多少？" basis="首次入選去重">
+        <p className={headline}>{focused && meansAvailable(focused) ? lead(focused) : unavailable(focused)}</p>
+        <p className={explanation}>{waitingNarrative(focused, { calendarGap, effectiveDate })}</p>
+      </Question>
+      <Question title="有多少訊號跑贏大盤，下檔風險多大？" basis="每日全部訊號">
+        <p className={headline}><span className="mr-2 text-sm font-medium text-text-muted">勝大盤比例</span>{returns.winRate}</p>
+        <dl className="grid grid-cols-2 gap-2 border-y border-border-subtle py-2 text-xs sm:grid-cols-3">
+          {[["超額報酬中位數", returns.excess], ["中位回撤", returns.drawdown, returns.riskPartial], ["最差 10% 平均", returns.tail]].map(([label, value, note]) =>
+            <div key={label}>
+              <dt className="text-text-muted">{label}</dt>
+              <dd className="mt-1 font-semibold tabular-nums">
+                <span>{value}</span>
+                {note && <small className="block font-normal text-text-muted">{note}</small>}
+              </dd>
+            </div>)}
+        </dl>
+        <p className={explanation}>{returns.summary}</p>
+        <p className="text-xs text-text-muted">{scopes[scope].short} · {returns.basisNote}</p>
+      </Question>
+      <Question title={ranking ? "排名靠前的候選更有優勢嗎？" : "全部入池比未入選對照組表現好嗎？"} basis={ranking ? "首次入選去重" : "每日全部訊號"}>
+        <p className="w-fit rounded-lg bg-accent-soft px-3 py-1.5 text-lg font-semibold text-text-primary">{ranking ? ranking.badge : selected.badge}</p>
+        {ranking ? <>
+          <p className="text-sm text-text-secondary">{scopes[scope].short}與其餘候選的差距（pp 為百分點）</p>
+          <p className="flex flex-wrap gap-x-4 gap-y-1 text-sm font-semibold tabular-nums">
+            <span className={ranking.breakout.tone}>{ranking.breakout.text}</span>
+            <span className={ranking.invalidation.tone}>{ranking.invalidation.text}</span>
+          </p>
+          {ranking.coverage && <p className="text-xs text-text-muted">{ranking.coverage}</p>}
+        </> : <>
+          <p className={explanation}>{selected.medians}</p>
+          <p className="text-xs text-text-muted">{returns.basisNote}{selected.coverage && ` · ${selected.coverage}`}</p>
+        </>}
+        <p className="border-t border-border-subtle pt-2 text-xs leading-relaxed text-text-muted">
+          每日全部訊號 · 入池與未入選對照組 · {confidenceSummary(returns.confidence)}
         </p>
-        {focused && (
-          <p className="mt-2 text-xs text-text-muted">
-            每日前 {priority} 檔 · {observationCoverage(focused)}
-          </p>
-        )}
-        {!calendarIssue(data) && firstCount != null && firstCount > 0 && immature != null && (
-          <p className="mt-1 text-xs text-text-muted">
-            首次觀察中，已滿期 {firstCount - immature} 筆（{percent((firstCount - immature) / firstCount, 100)}
-            ），未滿期 {immature} 筆（{percent(immature / firstCount, 100)}）。
-          </p>
-        )}
-        {!hasIssue && status === "樣本累積中" && !!immature && <p className="mt-1 text-xs">正常等待滿期，非異常</p>}
-        <p className="mt-2 text-xs text-text-muted">{cutoffLabel(data)}</p>
-        {hasIssue && (
-          <button className="mt-2 text-sm text-accent underline" onClick={openAudit}>
-            查看稽核明細
-          </button>
-        )}
-      </div>
-      <div className={panel}>
-        <h3 className="text-sm text-text-muted">短／中波段突破節奏 · 每日前 {priority} 檔</h3>
-        <div className="mt-3 grid grid-cols-2 divide-x divide-border">
-          {[10, 40].map((day) => (
-            <div key={day} className="pr-2 last:pl-3">
-              <h4 className="text-sm font-semibold">
-                {day === 10 ? "短波段" : "中波段"}（{day} 日）
-              </h4>
-              <Rhythm stats={cohort.windows[day]?.[`top_${priority}`]} />
-            </div>
-          ))}
-        </div>
-      </div>
-      <div className={panel}>
-        <h3 className="text-sm text-text-muted">排序有效度 · {windowDays} 日</h3>
-        <p className="my-2 text-sm font-semibold">每日前 {priority} 檔 − 其餘候選</p>
-        {(
-          [
-            ["突破確認率差", "confirmation_rate"],
-            ["突破前失效率差", "invalidation_rate"],
-          ] as const
-        ).map(([label, key]) => (
-          <p key={key} className="flex flex-wrap justify-between gap-x-2 text-sm">
-            {label}
-            <strong className="tabular-nums">{difference(focused, remaining, key)}</strong>
-          </p>
-        ))}
-        <p className="mt-2 text-xs text-text-muted">pp 表示兩組相差的百分點。</p>
-      </div>
+      </Question>
     </section>
   );
 }
 
-export function WindowOverview({
-  cohort,
-  priority,
-  windowDays,
-  onChange,
-}: Selection & { onChange: (days: number) => void }) {
+export function HorizonEvolution({ cohort, scope, windowDays, activeBasis, cost, onChange }: Selection & { onChange: (day: number) => void }) {
   return (
-    <section className={panel} aria-label="短／中波段全週期總覽">
-      <h3 className="font-semibold">全週期總覽 · 每日前 {priority} 檔</h3>
-      <div className="mt-3 grid gap-4 lg:grid-cols-[2fr_3fr]">
-        {[
-          [5, 10],
-          [20, 40, 60],
-        ].map((days) => (
-          <div key={days[0]}>
-            <h4 className="mb-2 text-xs font-semibold text-text-muted">{days.length === 2 ? "短波段" : "中波段"}</h4>
-            <div className={`grid grid-cols-2 gap-2 ${days.length === 3 ? "sm:grid-cols-3" : ""}`}>
-              {days.map((day) => (
-                <button
-                  key={day}
-                  type="button"
-                  aria-label={`${day} 日`}
-                  aria-pressed={day === windowDays}
-                  aria-describedby={`rhythm-${day}`}
-                  onClick={() => onChange(day)}
-                  className={`rounded-lg border p-3 text-left ${day === windowDays ? "border-accent bg-accent-soft" : "border-border hover:bg-card-hover"}`}
-                >
-                  <span className="font-semibold">{day} 日</span>
-                  <span id={`rhythm-${day}`} className="block">
-                    <Rhythm stats={cohort.windows[day]?.[`top_${priority}`]} risk />
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        ))}
+    <section aria-label="各天期演變一覽" className={panel}>
+      <h3 className="font-semibold">各天期演變一覽 · {scopes[scope].short}</h3>
+      <div className="mt-3 space-y-1">
+        {horizons.map(day => {
+          const stats = cohort.windows[day]?.[scope];
+          const segments = distribution(stats);
+          const returns = returnNarrative(cohort, day, scope, activeBasis, cost);
+          return (
+            <button type="button" key={day} aria-label={`檢視 ${day} 日明細`} aria-pressed={windowDays === day}
+              aria-describedby={`validation-horizon-${day}`} onClick={() => onChange(day)}
+              className={`block w-full rounded-lg border p-3 text-left ${day === windowDays ? "border-accent bg-accent-soft" : "border-border-subtle bg-surface hover:bg-card-hover"}`}>
+              <span id={`validation-horizon-${day}`} className="grid grid-cols-2 items-start gap-2 text-xs md:grid-cols-[0.85fr_1.4fr_1fr_1fr_1fr]">
+                <span><strong className="block text-sm">{day} 日</strong><span className="text-text-muted">{day <= 10 ? "短波段" : "中波段"}</span></span>
+                <span className="space-y-1">
+                  <span className="block">突破 {rate(stats, "confirmation_rate")} ／ 失效 {rate(stats, "invalidation_rate")}</span>
+                  {segments && <DistributionBar segments={segments} />}
+                  {stats && publishable(stats) && isPartial(stats) && <span className="block text-text-muted">{observationCoverage(stats)}</span>}
+                </span>
+                <span>平均等候 <strong className="block tabular-nums">{stats && meansAvailable(stats) ? lead(stats) : unavailable(stats)}</strong></span>
+                <span>勝大盤比例 <strong className="block tabular-nums">{returns.winRate}</strong>{returns.partial}</span>
+                <span>超額中位數 <strong className="block tabular-nums">{returns.excess}</strong></span>
+              </span>
+            </button>
+          );
+        })}
       </div>
     </section>
   );

@@ -59,7 +59,8 @@ def read_observation_validation(session: Session, *, market: str, as_of_date: da
     outcomes, close_invalid = check_outcome_calendars(outcomes, evidence)
     research_outcomes, research_invalid = check_outcome_calendars(research_outcomes, evidence)
     calendar_invalid = close_invalid + research_invalid
-    report = observation_report(candidates, outcomes, windows, as_of_date=as_of_date, calendar=calendar)
+    report = observation_report(candidates, outcomes, windows, as_of_date=as_of_date,
+                                calendar=calendar, research_outcomes=research_outcomes)
     from ai_stock_sentinel.daily_radar.reviewed_publication_close import performance_rows
     comparisons = pool_comparisons(candidates, performance_rows(candidates, outcomes), windows, calendar=calendar)
     research_comparisons = research_pool_comparisons(candidates, research_outcomes, windows, calendar=calendar)
@@ -78,6 +79,7 @@ def read_observation_validation(session: Session, *, market: str, as_of_date: da
                               for group, stats in groups.items()} for window, groups in cohort["windows"].items()},
             pool_comparison=comparisons.get(key, {}),
             research_pool_comparison=research_comparisons.get(key, {}),
+            recent_examples=cohort["recent_examples"],
         ))
     # Date/id ordering reflects the latest published selected signal, not a
     # lexicographic version sort or the cohort with the best-looking results.

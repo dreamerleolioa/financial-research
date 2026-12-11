@@ -357,6 +357,22 @@ class DailyRadarResearchComparison(BaseModel):
     cost_scenarios: dict[str, DailyRadarResearchPoolComparison]
 
 
+class DailyRadarValidationExample(BaseModel):
+    symbol: str
+    name: str
+    signal_date: date
+    daily_rank: int
+    primary_bucket: DailyRadarBucket
+    status: Literal["confirmed", "invalidated", "unconfirmed"]
+    support_reference: float | None = None
+    resistance_reference: float | None = None
+    lead_trading_days: int | None = None
+    event_date: date | None = None
+    waiting_max_adverse_excursion_pct: float | None = None
+    next_open_return_pct: float | None = None
+    next_open_excess_return_pct: float | None = None
+
+
 class DailyRadarValidationCohort(BaseModel):
     id: str
     strategy: dict[str, str]
@@ -365,6 +381,7 @@ class DailyRadarValidationCohort(BaseModel):
     windows: dict[str, dict[str, DailyRadarObservationStats]]
     pool_comparison: dict[str, DailyRadarPoolComparison] = Field(default_factory=dict)
     research_pool_comparison: dict[str, DailyRadarResearchComparison] = Field(default_factory=dict)
+    recent_examples: dict[str, list[DailyRadarValidationExample]] = Field(default_factory=dict)
 
 
 class DailyRadarValidationResponse(BaseModel):

@@ -74,6 +74,33 @@ def test_public_snapshot_hit_and_source_change(storage):
     assert session.scalar(select(table.c.source_watermark)) == before
 
 
+def test_v2_snapshot_is_bypassed_and_v3_preserves_recent_examples(storage):
+    session, client, _ = storage
+    table.create(session.connection())
+    add_result(session, add_candidate(session, add_run(session)))
+    add_calendar(session)
+    session.commit()
+
+    legacy = read_observation_validation(session, **SCOPE).model_dump(mode="json")
+    legacy["cohorts"][0].pop("recent_examples", None)
+    old_version = "daily-radar-validation-read-v2"
+    session.execute(table.insert().values(
+        snapshot_key=f"TW:{AS_OF}:90:{old_version}", market="TW", as_of_date=str(AS_OF), lookback_days=90,
+        schema_version=old_version, source_watermark=snapshots.compute_validation_source_watermark(session, **SCOPE),
+        payload=legacy, updated_at=datetime(2026, 6, 30),
+    ))
+    session.commit()
+    live = client.get("/daily-radar/validation").json()
+    example, = live["cohorts"][0]["recent_examples"]["5"]
+    assert example["symbol"] == "2330.TW" and example["status"] == "confirmed"
+    warm = snapshots.warm_validation_read_snapshots(session, as_of_date=AS_OF, lookback_days_list=[90])
+    assert warm["warmed"] == [90]
+    session.commit()
+    assert session.scalar(select(table.c.payload).where(table.c.schema_version == "daily-radar-validation-read-v3")) == live
+    with patch.object(snapshots, "read_observation_validation", side_effect=AssertionError("snapshot missed")):
+        assert client.get("/daily-radar/validation").json() == live
+
+
 def test_same_second_calendar_extension_invalidates_snapshot(storage):
     session, client, _ = storage
     table.create(session.connection())

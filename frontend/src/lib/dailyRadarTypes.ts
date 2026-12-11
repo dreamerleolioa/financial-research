@@ -149,6 +149,22 @@ export interface DailyRadarObservationStats extends DailyRadarCoverageStats {
   means_scope: string;
 }
 
+export interface DailyRadarValidationExample {
+  symbol: string;
+  name: string;
+  signal_date: string;
+  daily_rank: number;
+  primary_bucket: DailyRadarBucket;
+  status: "confirmed" | "invalidated" | "unconfirmed";
+  support_reference?: number | null;
+  resistance_reference?: number | null;
+  lead_trading_days?: number | null;
+  event_date?: string | null;
+  waiting_max_adverse_excursion_pct?: number | null;
+  next_open_return_pct?: number | null;
+  next_open_excess_return_pct?: number | null;
+}
+
 export interface DailyRadarValidationCohort {
   id: string;
   strategy: Record<string, string>;
@@ -157,6 +173,7 @@ export interface DailyRadarValidationCohort {
   windows: Record<string, Record<string, DailyRadarObservationStats>>;
   pool_comparison?: Record<string, DailyRadarPoolComparison>;
   research_pool_comparison?: Record<string, DailyRadarResearchComparison>;
+  recent_examples?: Record<string, DailyRadarValidationExample[]>;
 }
 
 export interface DailyRadarPoolQualityStats extends DailyRadarCoverageStats {
