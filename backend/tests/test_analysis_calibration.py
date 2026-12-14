@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-import json
+import datetime
 import importlib.util
+import json
+import socket
+import urllib.request
 from copy import deepcopy
 from datetime import date
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from time import perf_counter
 from types import ModuleType
+from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 import pytest
+import yaml
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi.testclient import TestClient
@@ -1294,6 +1302,181 @@ def test_forward_validation_and_monthly_workflows_fail_on_gaps_and_encrypt_artif
     assert "path: artifacts/*.tar.gz.gpg" in monthly
     assert "issues: write" not in monthly
     assert "contents: write" not in monthly
+
+
+_DISCORD_TOKEN = "test-token.DO_NOT_LOG"
+_WEBHOOK = f"https://discord.com/api/webhooks/123/{_DISCORD_TOKEN}"
+_RUN_URL = "https://github.com/example/repo/actions/runs/42"
+_NOTIFIER_UA = "ai-stock-sentinel-calibration-notifier/1.0"
+
+
+@pytest.fixture(scope="module")
+def notification_step():
+    path = Path(__file__).parents[2] / ".github/workflows/monthly-analysis-calibration.yml"
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert workflow["permissions"] == {"contents": "read"}
+    step = workflow["jobs"]["calibration-report"]["steps"][-1]
+    assert step["name"] == "Notify Discord on calibration outcome"
+    return step
+
+
+def test_calibration_notification_contract(notification_step) -> None:
+    assert notification_step["if"] == "${{ always() && !cancelled() }}"
+    assert notification_step["continue-on-error"] is True
+    assert notification_step["env"] == {
+        "DISCORD_WEBHOOK_URL": "${{ secrets.DISCORD_WEBHOOK_URL }}",
+        "JOB_STATUS": "${{ job.status }}",
+        "REPORT_MONTH": "${{ steps.context.outputs.report_month }}",
+        "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+    }
+    run = notification_step["run"]
+    for required in ("timeout=15", _NOTIFIER_UA, "discord.com", "discordapp.com",
+                     "canary.discord.com", "ptb.discord.com"):
+        assert required in run
+    for forbidden in ("reports/calibration", "artifacts/", "/tmp/", "manifest"):
+        assert forbidden not in run
+
+
+@pytest.fixture
+def notify(notification_step, monkeypatch, capsys):
+    shell, script = notification_step["run"].strip().split("python - <<'PY'\n")
+    assert shell.strip() == "set -euo pipefail"
+    assert script.endswith("\nPY")
+    code = compile(script.removesuffix("\nPY"), "calibration-notifier", "exec")
+    send = Mock()
+    monkeypatch.setattr(urllib.request, "urlopen", send)
+    monkeypatch.setenv("RUN_URL", _RUN_URL)
+
+    def run(*, url=_WEBHOOK, status="success", month="2026-11", transport=None):
+        if url is None:
+            monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+        else:
+            monkeypatch.setenv("DISCORD_WEBHOOK_URL", url)
+        monkeypatch.setenv("JOB_STATUS", status)
+        monkeypatch.setenv("REPORT_MONTH", month)
+        send.side_effect = transport
+        exit_code = 0
+        try:
+            exec(code, {"__name__": "__main__"})
+        except SystemExit as exc:
+            exit_code = exc.code
+        out, err = capsys.readouterr()
+        for stream in (out, err):
+            assert _DISCORD_TOKEN not in stream
+            if url and url.strip():
+                assert url.strip() not in stream
+        if transport is None:
+            send.assert_not_called()
+        else:
+            send.assert_called_once()
+        return exit_code, out
+
+    return run
+
+
+@pytest.fixture
+def discord_server():
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            posts.append((self.headers, json.loads(body)))
+            self.send_response(self.server.reply_status)
+            self.end_headers()
+            if self.server.reply_status == 500:
+                self.wfile.write(_WEBHOOK.encode())
+
+    # A connected socket pair carries real HTTP without a listening port or DNS.
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler, bind_and_activate=False) as server:
+        server.reply_status = 204
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def connect(connection):
+            connection.sock, peer = socket.socketpair()
+            connection.sock.settimeout(connection.timeout)
+            server.process_request(peer, server.server_address)
+
+        def redirect(request, *, timeout):
+            assert request.full_url == _WEBHOOK
+            assert timeout == 15
+            request.full_url = "http://127.0.0.1/"
+            with patch.object(HTTPConnection, "connect", connect):
+                return opener.open(request, timeout=timeout)
+
+        yield server, posts, redirect
+
+
+@pytest.mark.parametrize("status,month", [
+    (" Success ", "2026-11"), ("failure", "2026-11"), ("failure", ""), ("success", ""),
+])
+def test_calibration_notification_payload(notify, discord_server, monkeypatch, status, month):
+    class FrozenDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # UTC December 31 is already January 1 in Taipei.
+            return cls(2026, 12, 31, 16, 30, tzinfo=datetime.UTC).astimezone(tz)
+
+    monkeypatch.setattr(datetime, "datetime", FrozenDateTime)
+    _, posts, redirect = discord_server
+    code, out = notify(status=status, month=month, transport=redirect)
+    assert code == 0, out
+    assert "Discord notification sent" in out
+    [(headers, payload)] = posts
+    assert headers["Content-Type"] == "application/json"
+    assert headers["User-Agent"] == _NOTIFIER_UA
+    if status == " Success ":
+        expected = (
+            "📊 [Daily Radar] 2026-11 月度校準報表已產出（analysis-calibration-2026-11），"
+            f"請於 2027-01-31 前至 GitHub Actions 下載保存：{_RUN_URL}"
+        )
+    else:
+        expected = (
+            f"⚠️ [Daily Radar] {month or '（未解析月份）'} 月度校準報表執行失敗，"
+            f"請至 GitHub Actions 檢視並補跑：{_RUN_URL}"
+        )
+    assert payload == {"content": expected}
+
+
+@pytest.mark.parametrize("url", [None, "", "  "])
+def test_calibration_notification_optional_secret(notify, url):
+    code, out = notify(url=url)
+    assert code == 0
+    assert "skipping Discord notification" in out
+
+
+@pytest.mark.parametrize("prefix", [
+    "https://discord.com.example.org/api/webhooks/123",
+    "http://discord.com/api/webhooks/123",
+    "https://discord.com/api/messages/123",
+    "https://user:pass@discord.com/api/webhooks/123",
+    "https://discord.com:444/api/webhooks/123",
+    "https://discord.com:invalid/api/webhooks/123",
+    "https://[invalid/api/webhooks/123",
+])
+def test_calibration_notification_rejects_invalid_url(notify, prefix):
+    code, out = notify(url=f"{prefix}/{_DISCORD_TOKEN}")
+    assert code == 1
+    assert "Invalid DISCORD_WEBHOOK_URL" in out
+
+
+def test_calibration_notification_http_error_is_redacted(notify, discord_server):
+    server, posts, redirect = discord_server
+    server.reply_status = 500
+    code, out = notify(transport=redirect)
+    assert len(posts) == 1
+    assert code == 1
+    assert "500" in out
+
+
+@pytest.mark.parametrize("error", [URLError(_WEBHOOK), TimeoutError(_WEBHOOK)])
+def test_calibration_notification_transport_error_is_redacted(notify, error):
+    code, out = notify(transport=error)
+    assert code == 1
+    assert type(error).__name__ in out
 
 
 def test_analysis_calibration_migration_creates_append_only_tables_and_constraints() -> None:
