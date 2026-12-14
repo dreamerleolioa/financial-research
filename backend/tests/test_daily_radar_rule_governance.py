@@ -769,8 +769,8 @@ def test_replay_workload_counts_bucket_local_ablation_passes_at_limit() -> None:
     expected_passes = (
         1
         + rule_governance_module.SCORING_CANDIDATE_CONFIG_COUNT
-        + 8
-        + 16
+        + 14
+        + 22
     )
     maximum_candidates = maximum // expected_passes
 
@@ -783,8 +783,8 @@ def test_replay_workload_counts_bucket_local_ablation_passes_at_limit() -> None:
         candidate_window_row_count=0,
     )
 
-    assert at_limit["active_ablation_group_count"] == 8
-    assert at_limit["active_bucket_ablation_count"] == 16
+    assert at_limit["active_ablation_group_count"] == 14
+    assert at_limit["active_bucket_ablation_count"] == 22
     assert at_limit["scoring_pass_count"] == expected_passes
     assert at_limit["capacity_exceeded"] is False
     assert over_limit["capacity_exceeded"] is True
@@ -1278,6 +1278,7 @@ def _price_history(run_date: date, days: int, *, last_close: float, daily_move: 
 def _monthly_replay_engine(
     *, history_days: int = 60, days: tuple[int, ...] = (5, 12),
     candidates_per_day: int = 2, wide_pool_size: int = 21,
+    selection_signals: dict[str, Any] | None = None,
 ):
     engine = _sqlite_engine()
     Base.metadata.create_all(engine, tables=[
@@ -1298,6 +1299,9 @@ def _monthly_replay_engine(
                 for index in range(pool_size):
                     symbol = f"{2300 + index}.TW"
                     record = _replay_record(symbol, positive_days=(5, 1, 2)[index % 3])
+                    if selection_signals is not None:
+                        record["selection_signals"] = selection_signals
+                        record["technical_profile"]["temporal_evidence"] = {"atr_pct_percentile_60d": 30}
                     record.update(record_date=run_date.isoformat(), price_history=history)
                     record["data_dates"] = dict.fromkeys(record["data_dates"], run_date.isoformat())
                     scored = score_daily_radar_record(
@@ -1334,6 +1338,45 @@ def _monthly_replay_engine(
                         ))
         session.commit()
     return engine
+
+
+def test_v3_monthly_replay_attributes_selection_rules_and_ablates_all_groups() -> None:
+    signals = {
+        "fundamental": {"eps_growth_signal": True, "is_loss_making": False, "pe_band": "fair"},
+        "chip": {"lending_pressure": "elevated", "major_holders_freshness": "fresh", "thousand_lot_delta_pct_pts": 1},
+        "active_etf": {"freshness": "fresh", "direction": "increase", "active_buy_fund_count": 2,
+                       "active_sell_fund_count": 0},
+        "avwap": {"freshness": "fresh", "anchors": {"high_volume_60d": {"available": True, "distance_to_avwap_pct": 2}}},
+        "peer_strength": {"market_excess_return_20d": 0.02, "market_return_percentile": 90},
+    }
+    engine = _monthly_replay_engine(days=(5,), candidates_per_day=1, wide_pool_size=1, selection_signals=signals)
+    with Session(engine) as session:
+        report = build_monthly_rule_review_report(session, market="TW", year=2026, month=6, min_sample_count=1).json_report
+    assert report["replay_coverage"]["ranking_pool_status"] == "complete"
+    assert report["replay_coverage"]["exclusion_reasons"] == {}
+    assert report["version_manifest"]["scoring_config_version"] == "daily-radar-scoring-config-v3"
+    groups = {
+        "volatility_and_slope": "bottoming_volatility_squeeze",
+        "avwap_structure": "support_retest_avwap_support",
+        "fundamental_signals": "cross_confirmation_fundamental_growth",
+        "active_etf_consensus": "cross_confirmation_active_etf",
+        "major_holders_and_lending": "risk_lending_pressure",
+        "peer_strength": "cross_confirmation_peer_strength",
+    }
+    counts = {r["rule_code"]: r["max_window_sample_count"] for r in report["rule_recommendations"]}
+    registry = get_rule_registry()
+    for group, code in groups.items():
+        rows = [r for r in report["ablation_summary"] if r["group"] == group]
+        assert rows and all(r["method"] == "same_input_counterfactual_replay" for r in rows)
+        assert all(code in r["excluded_rule_codes"] for r in rows)
+        assert counts[code] == 1
+        for excluded in rows[0]["excluded_rule_codes"]:
+            assert registry[excluded].first_version == "daily-radar-rules-v3.0"
+            assert registry[excluded].ablation_group == group
+            if excluded.startswith("risk_"):
+                assert registry[excluded].tier == "risk_modifier"
+            elif excluded.startswith("cross_confirmation_"):
+                assert registry[excluded].tier == "confirming_evidence"
 
 
 def _materialized_monthly_context(session, *, market, benchmark_symbol, validation_version, cohort, **kwargs):
@@ -1799,17 +1842,7 @@ def _governance_replay_row(
         market_context=market_context,
         prefilter_result=prefilter_result,
     )
-    replay_input = (
-        {
-            "schema_version": "daily-radar-replay-input-v2",
-            "record": record,
-            "market_context": market_context,
-            "prefilter_result": prefilter_result,
-            "baseline_config": ScoringConfig().to_dict(),
-        }
-        if with_replay_input
-        else {}
-    )
+    snapshot = baseline["input_snapshot"]
     return {
         "candidate_id": candidate_id,
         "symbol": f"{candidate_id:04d}.TW",
@@ -1831,16 +1864,26 @@ def _governance_replay_row(
             "matched_rule_codes": [
                 rule["rule_id"] for rule in baseline["matched_rules"]
             ],
-            "input_snapshot": {
-                "versions": {
-                    "scoring_version": rule_governance_module.SCORING_VERSION,
-                    "rule_version": rule_governance_module.RULE_VERSION,
-                    "config_version": rule_governance_module.SCORING_CONFIG_VERSION,
-                },
-                "replay_input": replay_input,
-            },
+            "input_snapshot": snapshot if with_replay_input else snapshot | {"replay_input": {}},
         },
     }
+
+
+def test_governance_rejects_missing_or_divergent_selection_signals_even_if_score_is_capped() -> None:
+    row = _governance_replay_row(1, with_replay_input=True)
+    snapshot = row["candidate_snapshot"]["input_snapshot"]
+    record = snapshot["replay_input"]["record"]
+    assert rule_governance_module._is_complete_daily_radar_replay_input(row)
+    snapshot["selection_signals"] = {"chip": {"lending_pressure": "elevated"}}
+    assert not rule_governance_module._is_complete_daily_radar_replay_input(row)
+    record.pop("selection_signals")
+    assert not rule_governance_module._is_complete_daily_radar_replay_input(row)
+
+
+def test_counterfactual_input_is_not_a_production_baseline() -> None:
+    row = _governance_replay_row(1, with_replay_input=True)
+    row["candidate_snapshot"]["input_snapshot"]["replay_input"]["excluded_rule_codes"] = ["risk_lending_pressure"]
+    assert not rule_governance_module._is_complete_daily_radar_replay_input(row)
 
 
 def test_governance_replay_accepts_zero_baseline_margin_reason() -> None:

@@ -17,6 +17,8 @@ from ai_stock_sentinel.daily_radar.calibration import (
     calibration_candidates_from_fixture,
     calibration_candidates_from_runs,
 )
+from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_fixture_records
+from ai_stock_sentinel.daily_radar.scoring import score_daily_radar_record
 from ai_stock_sentinel.db.models import DailyRadarCandidate, DailyRadarRun
 from ai_stock_sentinel.db.session import Base
 
@@ -60,7 +62,7 @@ def test_calibration_fixture_report_is_stable_and_structured() -> None:
         "price_volume_strengthening": 1,
         "support_retest": 1,
     }
-    assert first["version_manifest"]["scoring_version"] == "daily-radar-scoring-v2.7"
+    assert first["version_manifest"]["scoring_version"] == "daily-radar-scoring-v3.0"
     assert first["version_manifest"]["live_scoring_changed"] is False
 
 
@@ -164,6 +166,21 @@ def test_calibration_report_covers_risk_penalty_overheat_and_relative_strength_i
     assert report["relative_strength_impact"]["negative_samples"] == 1
     assert report["relative_strength_impact"]["average_score_adjustment"] == -1.0
     assert report["skip_reasons"] == {"relative_strength:insufficient_aligned_history": 1}
+
+
+def test_valuation_and_technical_overheat_count_as_one_sample_with_separate_penalties() -> None:
+    record = next(row for row in load_daily_radar_fixture_records(FIXTURE_DIR) if row["symbol"] == "2330.TW")
+    record["indicators"]["bias20"] = 21
+    record["selection_signals"] = {"fundamental": {"pe_band": "expensive"}}
+    scored = score_daily_radar_record(record)
+    report = build_calibration_report([scored], market="TW", sample_source="unit")
+    assert report["overheat_impact"]["samples"] == 1
+    assert report["risk_penalty_impact"]["label_counts"] == {"overextended": 1}
+    assert report["risk_penalty_impact"]["total_adjustment"] == -28
+    for code, remaining in (("risk_label_overextended", -10), ("risk_valuation_overheated", -18)):
+        ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+        assert ablated["risk_labels"] == ["overextended"]
+        assert ablated["score_breakdown"]["risk_adjustment"] == remaining
 
 
 def test_calibration_report_records_invalid_sample_skip_reason_without_silent_drop() -> None:

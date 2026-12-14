@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+from test_daily_radar_local_selection_signals import LOCAL_SELECTION_MODELS
 
 from ai_stock_sentinel.data_sources.fundamental.interface import FundamentalData
 
@@ -719,8 +720,13 @@ def test_prepare_explores_market_archive_outside_institutional_leaders(monkeypat
         _clear_daily_radar_api_overrides()
     assert response.status_code == 200
     assert "1234.TW" in response.json()["selected_symbols"]
+    assert "6488.TWO" in response.json()["selected_symbols"]
     prepared = daily_radar_db_session.query(DailyRadarPreparedRun).one()
-    assert prepared.step_statuses["prepare-universe"]["market_exploration"]["discovered_symbol_count"] == 1
+    exploration = prepared.step_statuses["prepare-universe"]["market_exploration"]
+    assert exploration["discovered_symbol_count"] == 2
+    assert exploration["track_counts"] == {"market_trend": 1, "market_price_volume": 0,
+                                            "market_bottoming_squeeze": 0, "market_support_retest": 1}
+    assert exploration["trust_early_accumulation"]["status"] == "insufficient_institutional_history"
 
 
 def test_prepare_requires_current_archive_for_both_markets(monkeypatch, daily_radar_db_session):
@@ -1310,13 +1316,17 @@ def test_daily_radar_one_shot_run_persists_discovery_audit(monkeypatch, daily_ra
     assert response.json()["candidate_count"] > 0, response.json()
     daily_radar_db_session.expire_all()
     run = daily_radar_db_session.get(DailyRadarRun, response.json()["run_id"])
+    assert all("peer_strength" in c.input_snapshot["replay_input"]["record"]["selection_signals"]
+               for c in run.candidates)
     summary = public_run_response(run, bucket=None, limit=1).pool_summary.discovery_summary
     assert summary is not None
     assert summary.run_date == day
     assert summary.scanned_symbol_count == 3
     assert summary.eligible_symbol_count == 3
-    assert summary.discovered_symbol_count == 1
+    assert summary.discovered_symbol_count == 3
     assert summary.track_counts["market_trend"] == 1
+    assert summary.track_counts == {"market_trend": 1, "market_price_volume": 0,
+                                     "market_bottoming_squeeze": 0, "market_support_retest": 2}
 
 
 def test_daily_radar_run_endpoint_accepts_authenticated_explicit_run_date(monkeypatch, daily_radar_db_session: Session) -> None:
@@ -3611,12 +3621,9 @@ def daily_radar_db_session() -> Session:
             DailyRadarRun.__table__,
             DailyRadarPreparedRun.__table__,
             DailyRadarCandidate.__table__,
-            Phase1AvwapSnapshot.__table__,
-            SharedBackgroundContext.__table__,
+            *(model.__table__ for model in LOCAL_SELECTION_MODELS),
             StockAnalysisCache.__table__,
-            StockRawData.__table__,
             TaiwanInstitutionalReportSnapshot.__table__,
-            TaiwanDailyBar.__table__,
             TaiwanInstitutionalFlow.__table__,
             User.__table__,
             UserPortfolio.__table__,

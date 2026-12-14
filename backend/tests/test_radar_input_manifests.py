@@ -8,13 +8,13 @@ from ai_stock_sentinel.db.models import DailyRadarRun, DailyRadarCandidate, Rada
 from ai_stock_sentinel.db.session import Base
 from ai_stock_sentinel.daily_radar.input_manifests import save_manifest, link_run_input, reusable_public_run
 from test_daily_radar_validation_read import add_run
+from test_daily_radar_local_selection_signals import LOCAL_SELECTION_MODELS
 
 
 def test_live_scoring_freezes_inputs_replays_and_versions_execution_options(monkeypatch):
     import json
     from pathlib import Path
     from copy import deepcopy
-    from ai_stock_sentinel.db.models import DailyRadarCandidate, Phase1AvwapSnapshot
     from ai_stock_sentinel.daily_radar.service import run_daily_radar
     from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_fixture_records
     root = Path(__file__).parent / 'fixtures/daily_radar'
@@ -23,7 +23,7 @@ def test_live_scoring_freezes_inputs_replays_and_versions_execution_options(monk
     context = json.loads((root / 'market_context.json').read_text())
     engine = create_engine('sqlite+pysqlite:///:memory:')
     Base.metadata.create_all(engine, tables=[m.__table__ for m in (
-        DailyRadarRun, DailyRadarCandidate, Phase1AvwapSnapshot, RadarInputManifest, RadarRunInput)])
+        DailyRadarRun, DailyRadarCandidate, *LOCAL_SELECTION_MODELS, RadarInputManifest, RadarRunInput)])
     monkeypatch.setenv('DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED', 'true')
     with Session(engine) as db:
         kwargs = dict(session=db, records=records, market_context=context, allow_fixture_fallback=False)
@@ -76,8 +76,7 @@ def test_run_input_replay_is_idempotent_but_never_resurrects_old_revision():
 def test_readiness_detects_current_inputs_changed_after_publication(monkeypatch):
     from copy import deepcopy
     from decimal import Decimal
-    from ai_stock_sentinel.db.models import (DailyRadarPreparedRun, StockRawData, DailyRadarCandidate,
-        DailyRadarForwardValidationResult, SharedBackgroundContext, Phase1AvwapSnapshot, TaiwanDailyBar)
+    from ai_stock_sentinel.db.models import DailyRadarPreparedRun, StockRawData, DailyRadarForwardValidationResult
     from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
     from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
     from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_cache_records
@@ -87,8 +86,8 @@ def test_readiness_detects_current_inputs_changed_after_publication(monkeypatch)
     from test_daily_radar_api import _seed_current_margin, _technical_payload, _market_context, _completed_segmented_step_statuses
     engine = create_engine('sqlite+pysqlite:///:memory:')
     Base.metadata.create_all(engine, tables=[m.__table__ for m in (DailyRadarRun, DailyRadarPreparedRun,
-        StockRawData, DailyRadarCandidate, DailyRadarForwardValidationResult, SharedBackgroundContext,
-        Phase1AvwapSnapshot, RadarInputManifest, RadarRunInput, TaiwanDailyBar)])
+        DailyRadarCandidate, DailyRadarForwardValidationResult, *LOCAL_SELECTION_MODELS,
+        RadarInputManifest, RadarRunInput)])
     monkeypatch.setenv('DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED', 'true')
     day = date(2026, 6, 1)
     with Session(engine) as db:
@@ -139,14 +138,13 @@ def test_incomplete_output_gets_a_new_revision_and_preserves_old_run(monkeypatch
     import json
     from pathlib import Path
     from sqlalchemy import delete, func
-    from ai_stock_sentinel.db.models import DailyRadarCandidate, Phase1AvwapSnapshot
     from ai_stock_sentinel.daily_radar.service import run_daily_radar
     from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_fixture_records
     root = Path(__file__).parent / 'fixtures/daily_radar'
     records, context = load_daily_radar_fixture_records(root), json.loads((root / 'market_context.json').read_text())
     engine = create_engine('sqlite+pysqlite:///:memory:')
     Base.metadata.create_all(engine, tables=[m.__table__ for m in (
-        DailyRadarRun, DailyRadarCandidate, Phase1AvwapSnapshot, RadarInputManifest, RadarRunInput)])
+        DailyRadarRun, DailyRadarCandidate, *LOCAL_SELECTION_MODELS, RadarInputManifest, RadarRunInput)])
     monkeypatch.setenv('DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED', 'true')
     with Session(engine) as db:
         kwargs = dict(session=db, records=records, market_context=context, allow_fixture_fallback=False)

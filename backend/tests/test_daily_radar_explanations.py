@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from ai_stock_sentinel.daily_radar.explanations import generate_candidate_explanation
+from ai_stock_sentinel.daily_radar.scoring import score_daily_radar_record
 
 
 PROHIBITED_EXPLANATION_COPY = (
@@ -177,6 +178,33 @@ def test_generate_candidate_explanation_localizes_relative_strength_missing_reas
 
     assert expected_label in evidence
     assert missing_reason not in evidence
+
+
+@pytest.mark.parametrize(("signals", "phrases"), [
+    ({"fundamental": {"eps_growth_signal": True, "is_loss_making": False, "pe_band": "fair"},
+      "peer_strength": {"market_return_percentile": 80, "market_excess_return_20d": 0.1}}, ["獲利", "同市場"]),
+    ({"avwap": {"freshness": "fresh", "anchors": {"swing_low_60d": {"available": True, "distance_to_avwap_pct": 1}}},
+      "chip": {"major_holders_freshness": "fresh", "thousand_lot_delta_pct_pts": 1}}, ["AVWAP", "大戶"]),
+    ({"active_etf": {"freshness": "fresh", "direction": "increase", "active_buy_fund_count": 2,
+                     "active_sell_fund_count": 0}}, ["主動式 ETF"]),
+    ({"active_etf": {"freshness": "fresh", "active_buy_fund_count": 0, "active_sell_fund_count": 2},
+      "chip": {"lending_pressure": "elevated"}, "fundamental": {"pe_band": "expensive"}},
+     ["主動式 ETF", "借券", "估值"]),
+])
+def test_selection_explanations_reflect_only_scored_evidence(signals, phrases) -> None:
+    record = _candidate("support_retest", symbol="2330.TW", name="TSMC")["input_snapshot"]
+    record.update(symbol="2330.TW", name="TSMC", selection_signals=signals)
+    record["indicators"].update(bias20=10, resistance_level=55)
+    scored = score_daily_radar_record(record)
+    explanation = generate_candidate_explanation(scored)
+    assert 3 <= len(explanation["evidence_points"]) <= 5
+    for phrase in phrases:
+        assert phrase in " ".join(explanation["evidence_points"])
+    for prohibited in PROHIBITED_EXPLANATION_COPY:
+        assert prohibited not in explanation["text"].lower()
+    ablated = score_daily_radar_record(record, excluded_rule_codes=set(scored["score_breakdown"]["selection_rule_codes"]))
+    for phrase in phrases:
+        assert phrase not in generate_candidate_explanation(ablated)["text"]
 
 
 def test_generated_explanation_copy_uses_observation_language_only() -> None:

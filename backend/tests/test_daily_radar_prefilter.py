@@ -13,6 +13,7 @@ from ai_stock_sentinel.daily_radar.data_loader import (
     load_daily_radar_fixture_records,
 )
 from ai_stock_sentinel.daily_radar.prefilter import (
+    PrefilterConfig,
     prefilter_record,
     run_stage1_prefilter,
     run_stage1_prefilter_with_shadow,
@@ -58,9 +59,74 @@ def test_constructive_medium_trend_keeps_heat_as_caveat_without_relaxing_data_or
 def test_actual_turnover_overrides_price_volume_estimate_and_invalid_actual_fails_closed() -> None:
     record = copy.deepcopy(_records_by_symbol()["2330.TW"])
     record["ohlcv"]["avg_turnover_value_million"] = 200
+    assert prefilter_record(record)["prefilter_status"] == "accepted"
+    record["ohlcv"]["avg_turnover_value_million"] = 149.99
     assert "low_liquidity" in _reason_codes(prefilter_record(record))
     record["ohlcv"]["avg_turnover_value_million"] = None
     assert "data_gap" in _reason_codes(prefilter_record(record))
+
+
+@pytest.mark.parametrize(("primary", "tracks", "tier", "threshold"), [
+    ("market_trend", [], "standard", 150),
+    ("market_bottoming_squeeze", [], "early_setup", 60),
+    ("market_trend", ["market_trend", "market_support_retest"], "early_setup", 60),
+    ("market_trend", ["trust_early_accumulation"], "early_setup", 60),
+])
+def test_turnover_tier_uses_any_early_track(primary, tracks, tier, threshold) -> None:
+    record = _records_by_symbol()["2330.TW"]
+    record["institutional_flow"].update(universe_primary_track=primary, institutional_universe_tracks=tracks)
+    for amount in (80, threshold, threshold - 0.01):
+        record["ohlcv"]["avg_turnover_value_million"] = amount
+        result = prefilter_record(record)
+        assert result["debug"]["liquidity"]["effective_threshold"] == threshold
+        assert result["debug"]["liquidity"]["liquidity_tier"] == tier
+        if amount >= threshold:
+            assert result["prefilter_status"] == "accepted"
+        else:
+            assert _reason_codes(result) == {"low_liquidity"}
+            assert result["prefilter_reasons"][0]["details"]["threshold"] == threshold
+    record["ohlcv"]["avg_turnover_value_million"] = 80
+    config = PrefilterConfig(min_avg_turnover_value_million=75, min_early_setup_turnover_value_million=65)
+    assert prefilter_record(record, config=config)["debug"]["liquidity"]["effective_threshold"] == (
+        65 if tier == "early_setup" else 75
+    )
+
+
+@pytest.mark.parametrize(("history", "ttm", "reason"), [
+    ("complete", -2.0, "non_positive_ttm_eps"),
+    ("pending", None, "negative_cumulative_eps"),
+])
+def test_fundamental_loss_is_a_comparable_shadow_with_eps_evidence(history, ttm, reason) -> None:
+    record = _records_by_symbol()["2330.TW"]
+    details = dict(loss_reason=reason, history_status=history, ttm_eps=ttm,
+                   latest_cumulative_eps=-1.0, latest_quarter_eps=-0.5)
+    signals = {"fundamental": {"is_loss_making": True, **details}}
+    record["selection_signals"] = signals
+    batch = run_stage1_prefilter_with_shadow([record])
+    assert not batch["selected"] and not batch["excluded"]
+    shadow, = batch["shadow"]
+    assert shadow["shadow_cohort"] == "comparable"
+    assert shadow["source_record"]["selection_signals"] == signals
+    assert shadow["prefilter_reasons"] == [{
+        "code": "fundamental_loss", "text": "近期財報處於虧損且無單季轉盈證據", "details": details,
+    }]
+    record["source_record"] = {"selection_signals": record.pop("selection_signals")}
+    assert _reason_codes(prefilter_record(record)) == {"fundamental_loss"}
+
+
+@pytest.mark.parametrize(("history", "cumulative", "quarter"), [
+    ("pending", 1.5, None), ("unavailable", None, None), ("pending", -0.5, 0.2),
+])
+def test_partial_eps_history_or_turnaround_does_not_exclude(history, cumulative, quarter) -> None:
+    record = _records_by_symbol()["2330.TW"]
+    record["selection_signals"] = {"fundamental": {
+        "history_status": history, "is_loss_making": False, "latest_cumulative_eps": cumulative,
+        "latest_quarter_eps": quarter, "ttm_eps": None,
+    }}
+    result = prefilter_record(record)
+    assert result["prefilter_status"] == "accepted"
+    assert result["prefilter_reasons"] == []
+    assert result["source_record"]["selection_signals"] == record["selection_signals"]
 
 
 def test_prefilter_shadow_pool_keeps_overflow_and_valid_rejections_but_excludes_bad_data() -> None:

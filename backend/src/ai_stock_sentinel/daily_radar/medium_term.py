@@ -5,7 +5,7 @@ from math import isfinite
 from typing import Any
 
 MEDIUM_TERM_VERSION = "medium-term-v1"
-SELECTION_VERSION = "quality-selection-v1"
+SELECTION_VERSION = "quality-selection-v2"
 
 
 def build_medium_term_context(record: Mapping[str, Any], market_context: Mapping[str, Any]) -> dict[str, Any]:

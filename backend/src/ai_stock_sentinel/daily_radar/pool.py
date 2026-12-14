@@ -2,11 +2,12 @@
 from collections import Counter, defaultdict
 from typing import Any
 
+from ai_stock_sentinel.daily_radar.market_exploration import DISCOVERY_SUMMARY_TRACKS
 from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
 
 DATA_REASONS = frozenset({"data_gap", "stale_core_data"})
 ELIGIBILITY_REASONS = frozenset({"low_liquidity", "min_price", "unsupported_daily_radar_symbol"})
-SIGNAL_REASONS = frozenset({"overextended", "weak_structure", "margin_crowding"})
+SIGNAL_REASONS = frozenset({"overextended", "weak_structure", "margin_crowding", "fundamental_loss"})
 
 
 def research_status(snapshot: dict[str, Any], data_dates: dict[str, Any], record_date: str) -> str:
@@ -36,7 +37,7 @@ def freeze_discovery_summary(run: Any, audit: dict[str, Any] | None) -> None:
         "version": "candidate-pool-discovery-v1", "run_date": str(run.run_date),
         **{field: audit[field] for field in fields},
         "track_counts": {key: value for key, value in (tracks if isinstance(tracks, dict) else {}).items()
-                         if key in {"market_trend", "market_price_volume"} and type(value) is int and value >= 0},
+                         if key in DISCOVERY_SUMMARY_TRACKS and type(value) is int and value >= 0},
         "excluded_reason_counts": dict(sorted(Counter(value for value in
             (exclusions if isinstance(exclusions, dict) else {}).values() if isinstance(value, str)).items())),
     }

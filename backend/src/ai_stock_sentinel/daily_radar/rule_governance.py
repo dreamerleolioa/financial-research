@@ -101,6 +101,12 @@ DEFAULT_ABLATION_GROUPS = (
     "margin_related_risk_labels",
     "relative_strength",
     "market_regime_penalty",
+    "fundamental_signals",
+    "active_etf_consensus",
+    "major_holders_and_lending",
+    "avwap_structure",
+    "volatility_and_slope",
+    "peer_strength",
 )
 _OUTCOME_FIELDS = (
     "forward_return_pct",
@@ -412,6 +418,7 @@ def _iter_validation_rows(
             .as_json().label("candidate_benchmark"),
             candidate.score_breakdown["market_context"]["details"]["regime"].as_string().label("score_regime"),
             candidate.score_breakdown["relative_strength"].as_json().label("relative_strength"),
+            candidate.score_breakdown["selection_rule_codes"].as_json().label("selection_rule_codes"),
         ))
     if projection == "full":
         columns.extend((candidate.repeat_status, candidate.score_breakdown, candidate.data_dates, validation.outcome))
@@ -1041,6 +1048,7 @@ def _projected_candidate_snapshot(row: Mapping[str, Any], projection: str) -> di
     }
     if projection == "monthly":
         return snapshot | {
+            "selection_rule_codes": row["selection_rule_codes"] or [],
             "market_regime": str(row["input_regime"] or row["score_regime"] or "unknown"),
             "relative_strength_bucket": _relative_strength_bucket({"relative_strength": row["relative_strength"]}),
         }
@@ -1053,6 +1061,7 @@ def _projected_candidate_snapshot(row: Mapping[str, Any], projection: str) -> di
     )
     if projection == "full":
         score_breakdown = row["score_breakdown"] or {}
+        snapshot["selection_rule_codes"] = score_breakdown.get("selection_rule_codes") or []
         market_context = _mapping(snapshot["input_snapshot"].get("market_context"))
         score_market = _mapping(_mapping(score_breakdown.get("market_context")).get("details"))
         snapshot.update(
@@ -1841,6 +1850,8 @@ def _is_complete_daily_radar_replay_input(
         return False
     if replay_input.get("schema_version") != DAILY_RADAR_REPLAY_INPUT_VERSION:
         return False
+    if replay_input.get("excluded_rule_codes"):
+        return False
     if not isinstance(replay_input.get("market_context"), Mapping):
         return False
     if not isinstance(replay_input.get("prefilter_result"), Mapping):
@@ -1852,6 +1863,12 @@ def _is_complete_daily_radar_replay_input(
         return False
     record = replay_input.get("record")
     if not isinstance(record, Mapping):
+        return False
+    # An empty mapping is valid. Dropped evidence can change an ablation even
+    # when a family cap hides the difference in the baseline score.
+    if not isinstance(record.get("selection_signals"), Mapping) or (
+        record["selection_signals"] != input_snapshot.get("selection_signals")
+    ):
         return False
     for key in (
         "ohlcv",
@@ -2504,10 +2521,12 @@ def _rule_groups(row: Mapping[str, Any]) -> list[str]:
 def _rule_codes(row: Mapping[str, Any]) -> list[str]:
     snapshot = _mapping(row.get("candidate_snapshot"))
     codes = snapshot.get("matched_rule_codes")
-    if isinstance(codes, list):
-        return [str(code) for code in codes]
-    matched_rules = snapshot.get("matched_rules")
-    return _matched_rule_codes(matched_rules)
+    if not isinstance(codes, list):
+        codes = _matched_rule_codes(snapshot.get("matched_rules"))
+    # Keep the baseline signature tied to matched_rules, but include independent
+    # confirmations, risk adjustments and sub-threshold buckets in attribution.
+    selection = _as_list(snapshot.get("selection_rule_codes"))
+    return list(dict.fromkeys(str(code) for code in (*codes, *selection)))
 
 
 def _matched_rule_codes(value: Any) -> list[str]:

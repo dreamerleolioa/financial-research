@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+from dataclasses import replace
 from datetime import date
 from io import StringIO
 from pathlib import Path
@@ -10,7 +11,7 @@ from types import ModuleType
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
@@ -18,6 +19,9 @@ from sqlalchemy.orm import Session
 from ai_stock_sentinel.daily_radar.background_context import (
     BackgroundContextPayload,
     build_background_context_labels,
+    collect_background_context_refresh,
+    persist_background_context_refresh,
+    prepare_background_context_refresh,
     update_background_chip_context_cache,
 )
 from ai_stock_sentinel.data_sources.finmind_client import FinMindClient
@@ -533,6 +537,66 @@ def test_update_background_chip_context_cache_fixture_flow_writes_selected_symbo
         context_types=["weekly_major_holders", "full_margin"],
     )
     assert [context["freshness"] for context in traces["2330.TW"]] == ["fresh", "fresh"]
+
+
+def _weekly_refresh(session, size):
+    symbols = [f"{2330+i}.TW" for i in range(size)]
+    csv = "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\n" + "".join(
+        f"20260605,{symbol[:4]},15,10,9000000,22.50\n" for symbol in symbols
+    )
+    provider = TdccWeeklyMajorHoldersProvider(request_get=lambda *args, **kwargs: _FakeTextResponse(csv))
+    return collect_background_context_refresh(prepare_background_context_refresh(
+        session, run_date=date(2026, 6, 7), market="TW", provider=provider,
+        symbols=symbols, context_types=["weekly_major_holders"],
+    ))
+
+
+def test_weekly_refresh_batches_reads_and_flushes_for_new_and_existing_symbols(db_session):
+    selects, flushes = [], []
+
+    @event.listens_for(db_session.connection(), "before_cursor_execute")
+    def count_selects(conn, cursor, statement, *args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    @event.listens_for(db_session, "after_flush")
+    def count_flushes(*args):
+        flushes.append(1)
+
+    def measure(size):
+        collected = _weekly_refresh(db_session, size)
+        selects.clear()
+        flushes.clear()
+        result = persist_background_context_refresh(db_session, collected)
+        assert result["status"] == "completed" and result["records_written"] == size
+        return len(selects), len(flushes)
+
+    small, large = measure(5), measure(30)
+    assert small == large == (1, 1)
+    assert len(db_session.scalars(select(SharedBackgroundContext)).all()) == 30
+
+
+def test_weekly_replay_is_idempotent_and_preserves_per_payload_errors(db_session):
+    collected = _weekly_refresh(db_session, 2)
+    for _ in range(2):
+        result = persist_background_context_refresh(db_session, collected)
+        assert result["status"] == "completed" and result["records_written"] == 2
+        db_session.commit()
+    first, second = collected.payloads
+    correction = replace(first, payload={**first.payload, "thousand_lot_holder_ratio": 23.5})
+    unexpected = replace(first, symbol="9999.TW")
+    result = persist_background_context_refresh(db_session, replace(
+        collected, payloads=(first, unexpected, correction, second),
+    ))
+    assert result["records_written"] == 3 and result["status"] == "failed"
+    assert result["errors"] == [{"code": "background_context_provider_unexpected_payload",
+                                 "symbol": "9999.TW", "context_type": "weekly_major_holders"}]
+    db_session.expire_all()
+    rows = db_session.scalars(select(SharedBackgroundContext).order_by(SharedBackgroundContext.symbol)).all()
+    assert [row.replay_key for row in rows] == [first.replay_key, second.replay_key]
+    assert [row.payload["thousand_lot_holder_ratio"] for row in rows] == [23.5, 22.5]
+    db_session.rollback()
+    assert rows[0].payload["thousand_lot_holder_ratio"] == 22.5
 
 
 def test_finmind_background_provider_builds_full_margin_and_lending_payloads() -> None:

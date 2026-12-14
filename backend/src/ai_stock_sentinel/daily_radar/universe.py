@@ -20,6 +20,9 @@ DailyRadarUniverseTrack: TypeAlias = Literal[
     "support_retake",
     "market_trend",
     "market_price_volume",
+    "market_bottoming_squeeze",
+    "market_support_retest",
+    "trust_early_accumulation",
     "foreign_scaled_accumulation",
     "trust_scaled_accumulation",
 ]
@@ -59,8 +62,21 @@ TECHNICAL_TRIGGER_TRACKS: tuple[DailyRadarUniverseTrack, ...] = (
     "reversal",
     "support_retake",
 )
-TRACK_PRIORITY: tuple[DailyRadarUniverseTrack, ...] = (*INSTITUTIONAL_TRACKS, *TECHNICAL_TRIGGER_TRACKS,
-    "market_trend", "market_price_volume", "foreign_scaled_accumulation", "trust_scaled_accumulation")
+TRACK_PRIORITY: tuple[DailyRadarUniverseTrack, ...] = (
+    *INSTITUTIONAL_TRACKS,
+    *TECHNICAL_TRIGGER_TRACKS,
+    "market_trend",
+    "market_price_volume",
+    "market_bottoming_squeeze",
+    "market_support_retest",
+    "trust_early_accumulation",
+    "foreign_scaled_accumulation",
+    "trust_scaled_accumulation",
+)
+EARLY_SETUP_UNIVERSE_TRACKS = frozenset({
+    "market_bottoming_squeeze", "market_support_retest", "reversal", "support_retake",
+    "trust_early_accumulation", "trust_same_day", "trust_recent_accumulation", "trust_scaled_accumulation",
+})
 
 
 def merge_discovery_universe(
@@ -726,6 +742,7 @@ __all__ = [
     "DailyRadarUniverseEntry",
     "DailyRadarUniverseProvider",
     "DailyRadarUniverseTrack",
+    "EARLY_SETUP_UNIVERSE_TRACKS",
     "InstitutionalLeaderRow",
     "SEGMENTED_INSTITUTIONAL_TRACKS",
     "SegmentedInstitutionalUniverseTrack",

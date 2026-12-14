@@ -44,7 +44,11 @@ def test_evidence_migration_roundtrip_preserves_existing_runs(pg_engine):
 
 
 def test_concurrent_identical_scoring_publishes_one_atomic_revision(pg_engine, monkeypatch):
+    from ai_stock_sentinel.db.session import Base
+    from test_daily_radar_local_selection_signals import LOCAL_SELECTION_MODELS
+
     prepare(pg_engine)
+    Base.metadata.create_all(pg_engine, tables=[model.__table__ for model in LOCAL_SELECTION_MODELS])
     root = Path(__file__).parent / 'fixtures/daily_radar'
     records = load_daily_radar_fixture_records(root)
     context = json.loads((root / 'market_context.json').read_text())

@@ -10,6 +10,7 @@ from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_RISK_LABELS
 from ai_stock_sentinel.daily_radar.data_quality import missing_scoring_fields
 from ai_stock_sentinel.daily_radar.types import DailyRadarRiskLabel
 from ai_stock_sentinel.daily_radar.medium_term import MEDIUM_TERM_VERSION
+from ai_stock_sentinel.daily_radar.universe import EARLY_SETUP_UNIVERSE_TRACKS
 
 
 PrefilterStatus = Literal["accepted", "rejected", "stale_data"]
@@ -19,7 +20,7 @@ SHADOW_ELIGIBILITY_REASON_CODES = frozenset({"low_liquidity", "min_price"})
 
 @dataclass(frozen=True)
 class PrefilterConfig:
-    min_avg_turnover_value_million: float = 300.0
+    min_avg_turnover_value_million: float = 150.0
     min_price: float = 20.0
     max_missing_trading_days_60: int = 3
     max_core_data_lag_days: int = 2
@@ -29,10 +30,12 @@ class PrefilterConfig:
     max_volume_ratio: float = 2.5
     max_margin_delta_pct: float = 10.0
     max_margin_to_volume: float = 4.0
+    min_early_setup_turnover_value_million: float = 60.0
 
 
 REASON_TEXT: dict[str, str] = {
     "low_liquidity": "20日平均成交金額低於觀察門檻",
+    "fundamental_loss": "近期財報處於虧損且無單季轉盈證據",
     "min_price": "收盤價低於最低觀察門檻",
     "data_gap": "近60個交易日資料缺漏過多",
     "stale_core_data": "核心資料日期過舊",
@@ -51,6 +54,20 @@ def prefilter_record(
     ohlcv = _mapping(record.get("ohlcv"))
     indicators = _mapping(record.get("indicators"))
     institutional_flow = _mapping(record.get("institutional_flow"))
+    primary_track = str(institutional_flow.get("universe_primary_track") or "").strip()
+    tracks = institutional_flow.get("institutional_universe_tracks")
+    early_setup = primary_track in EARLY_SETUP_UNIVERSE_TRACKS or (
+        isinstance(tracks, (list, tuple, set, frozenset))
+        and any(str(track).strip() in EARLY_SETUP_UNIVERSE_TRACKS for track in tracks)
+    )
+    effective_min_turnover = (
+        active_config.min_early_setup_turnover_value_million
+        if early_setup else active_config.min_avg_turnover_value_million
+    )
+    selection_signals = record.get("selection_signals")
+    if not isinstance(selection_signals, Mapping):
+        selection_signals = _mapping(record.get("source_record")).get("selection_signals")
+    fundamental = _mapping(_mapping(selection_signals).get("fundamental"))
     margin = _mapping(record.get("margin"))
     data_dates = {key: str(value) for key, value in _mapping(record.get("data_dates")).items()}
 
@@ -80,6 +97,8 @@ def prefilter_record(
     caveats: list[dict[str, Any]] = []
     debug["liquidity"]["basis"] = "official_amount_20d" if has_actual_turnover else "close_times_avg_volume_estimate"
     debug["liquidity"]["turnover_context"] = dict(_mapping(ohlcv.get("turnover_context")))
+    debug["liquidity"]["effective_threshold"] = effective_min_turnover
+    debug["liquidity"]["liquidity_tier"] = "early_setup" if early_setup else "standard"
     if has_actual_turnover and (actual_turnover is None or actual_turnover <= 0):
         reasons.append(_reason("data_gap", missing_fields=["avg_turnover_value_million"]))
     missing_fields = missing_scoring_fields(
@@ -93,14 +112,24 @@ def prefilter_record(
     if missing_fields:
         reasons.append(_reason("data_gap", missing_fields=missing_fields))
 
-    if avg_turnover_value_million < active_config.min_avg_turnover_value_million:
+    if avg_turnover_value_million < effective_min_turnover:
         reasons.append(
             _reason(
                 "low_liquidity",
                 value=round(avg_turnover_value_million, 3),
-                threshold=active_config.min_avg_turnover_value_million,
+                threshold=effective_min_turnover,
             )
         )
+
+    if fundamental.get("is_loss_making") is True:
+        reasons.append(_reason(
+            "fundamental_loss",
+            loss_reason=fundamental.get("loss_reason"),
+            history_status=fundamental.get("history_status"),
+            ttm_eps=fundamental.get("ttm_eps"),
+            latest_cumulative_eps=fundamental.get("latest_cumulative_eps"),
+            latest_quarter_eps=fundamental.get("latest_quarter_eps"),
+        ))
 
     if close < active_config.min_price:
         reasons.append(_reason("min_price", value=close, threshold=active_config.min_price))
@@ -169,6 +198,8 @@ def prefilter_record(
         "source_record": {
             "ohlcv": dict(ohlcv),
             "indicators": dict(indicators),
+            "technical_profile": dict(_mapping(record.get("technical_profile"))),
+            **({"selection_signals": dict(selection_signals)} if isinstance(selection_signals, Mapping) else {}),
             "institutional_flow": dict(institutional_flow),
             "margin": dict(margin),
         },
@@ -289,6 +320,7 @@ def _build_debug(
     return {
         "thresholds": {
             "min_avg_turnover_value_million": config.min_avg_turnover_value_million,
+            "min_early_setup_turnover_value_million": config.min_early_setup_turnover_value_million,
             "min_price": config.min_price,
             "max_missing_trading_days_60": config.max_missing_trading_days_60,
             "max_core_data_lag_days": config.max_core_data_lag_days,

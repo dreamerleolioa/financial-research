@@ -12,7 +12,14 @@ import pytest
 from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_BUCKETS, DAILY_RADAR_RISK_LABELS
 from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_fixture_records
 from ai_stock_sentinel.daily_radar.prefilter import prefilter_record
-from ai_stock_sentinel.daily_radar.scoring import score_daily_radar_record, score_daily_radar_records
+from ai_stock_sentinel.daily_radar.scoring import (
+    RULE_BUCKETS,
+    RULE_SCORE_ADJUSTMENTS,
+    RULE_SIGNAL_FAMILIES,
+    ScoringConfig,
+    score_daily_radar_record,
+    score_daily_radar_records,
+)
 
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "daily_radar"
@@ -649,10 +656,10 @@ def test_daily_radar_scoring_preserves_traceable_bucket_rules_and_breakdown() ->
     assert breakdown["risk_penalties"] == []
     assert result["data_dates"]["market_index"] == "2026-05-29"
     assert result["input_snapshot"]["market_context"]["regime"] == "constructive"
-    assert result["scoring_version"] == "daily-radar-scoring-v2.7"
-    assert result["rule_version"] == "daily-radar-rules-v2.6"
-    assert breakdown["scoring_version"] == "daily-radar-scoring-v2.7"
-    assert breakdown["rule_version"] == "daily-radar-rules-v2.6"
+    assert result["scoring_version"] == "daily-radar-scoring-v3.0"
+    assert result["rule_version"] == "daily-radar-rules-v3.0"
+    assert breakdown["scoring_version"] == "daily-radar-scoring-v3.0"
+    assert breakdown["rule_version"] == "daily-radar-rules-v3.0"
 
 
 def test_daily_radar_counterfactual_exclusion_uses_same_input_without_mutating_default_score() -> None:
@@ -752,9 +759,9 @@ def test_daily_radar_scoring_applies_relative_strength_component_and_replayable_
     assert result["data_dates"]["relative_strength"] == "2026-05-29"
     assert result["input_snapshot"]["relative_strength"] == relative_strength
     assert result["input_snapshot"]["versions"] == {
-        "scoring_version": "daily-radar-scoring-v2.7",
-        "rule_version": "daily-radar-rules-v2.6",
-        "config_version": "daily-radar-scoring-config-v2",
+        "scoring_version": "daily-radar-scoring-v3.0",
+        "rule_version": "daily-radar-rules-v3.0",
+        "config_version": "daily-radar-scoring-config-v3",
     }
     assert result["input_snapshot"]["replay_input"]["schema_version"] == "daily-radar-replay-input-v2"
     assert result["input_snapshot"]["replay_input"]["baseline_config"]["primary_bucket_weight"] == 0.8
@@ -900,3 +907,261 @@ def test_daily_radar_scoring_output_uses_observation_risk_language_only() -> Non
 
     for prohibited in PROHIBITED_FIXTURE_COPY:
         assert prohibited.lower() not in output_text
+
+
+def _selection_record() -> dict[str, Any]:
+    record = _joined_records_by_symbol()["2330.TW"]
+    record["technical_profile"] = {"temporal_evidence": {
+        "bollinger_bandwidth_percentile_60d": 35, "atr_pct_percentile_60d": 65,
+        "ma20_slope_pct_5d": 0.3, "macd_hist_slope_pct_3d": 0.2,
+    }}
+    record["selection_signals"] = {
+        "fundamental": {"eps_growth_signal": True, "is_loss_making": False, "pe_band": "fair"},
+        "avwap": {"freshness": "fresh", "anchors": {
+            "high_volume_60d": {"available": True, "distance_to_avwap_pct": 6},
+            "swing_low_60d": {"available": True, "distance_to_avwap_pct": 0},
+        }},
+        "active_etf": {"freshness": "fresh", "direction": "increase", "active_buy_fund_count": 2,
+                       "active_sell_fund_count": 0, "added_fund_count": 1},
+        "chip": {"major_holders_freshness": "fresh", "thousand_lot_delta_pct_pts": 0.5},
+        "peer_strength": {"market_excess_return_20d": 0.01, "market_return_percentile": 70,
+                          "industry_rank_percentile": 60},
+    }
+    return record
+
+
+def _bucket_codes(result: dict[str, Any]) -> set[str]:
+    return {
+        code
+        for bucket in result["score_breakdown"]["bucket_signal_families"].values()
+        for family in bucket["families"].values()
+        for code in family["rule_codes"]
+    }
+
+
+def test_v3_bucket_rules_are_capped_once_and_individually_removable() -> None:
+    record = _selection_record()
+    result = score_daily_radar_record(record)
+    families = result["score_breakdown"]["bucket_signal_families"]
+    expected = {
+        "price_volume_volatility_squeeze_breakout": ("volatility", 12, 12),
+        "price_volume_slope_aligned": ("momentum", 8, 18),
+        "bottoming_volatility_squeeze": ("volatility", 12, 12),
+        "bottoming_momentum_slope_turning": ("momentum", 8, 50),
+        "support_retest_avwap_support": ("avwap", 10, 10),
+        "price_volume_avwap_reclaim": ("avwap", 10, 10),
+        "institutional_active_etf_consensus": ("institutional_flow", 8, 65),
+        "institutional_major_holders_rising": ("major_holders", 6, 6),
+    }
+    assert "institutional_active_etf_new_entry" not in _bucket_codes(result)
+    for code, (family, points, cap) in expected.items():
+        assert RULE_SIGNAL_FAMILIES[code] == family
+        assert RULE_SCORE_ADJUSTMENTS[code] == points
+        bucket = RULE_BUCKETS[code]
+        trace = families[bucket]["families"][family]
+        assert trace["rule_codes"].count(code) == 1
+        assert trace["cap"] == cap
+        ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+        assert _bucket_codes(ablated) == _bucket_codes(result) - {code}
+        assert families[bucket]["raw_score"] - ablated["score_breakdown"]["bucket_signal_families"][bucket]["raw_score"] == points
+    assert families["price_volume_strengthening"]["families"]["momentum"]["effective_score"] == 18
+    disabled = score_daily_radar_record(record, excluded_rule_codes=set(result["score_breakdown"]["selection_rule_codes"]))
+    assert result["observation_score"] > disabled["observation_score"]
+    assert {"institutional_active_etf_consensus", "institutional_major_holders_rising",
+            "price_volume_volatility_squeeze_breakout", "price_volume_slope_aligned",
+            "support_retest_avwap_support"} <= {rule["rule_id"] for rule in result["matched_rules"]}
+
+
+def test_v3_temporal_alternatives_and_breakout_require_all_operands() -> None:
+    record = _selection_record()
+    record["technical_profile"]["temporal_evidence"] = {
+        "atr_pct_percentile_60d": 0, "ma20_slope": {"value": 0.4}, "macd_hist_trend": {"value": 0.1},
+    }
+    record["indicators"]["volume_ratio"] = 1.25
+    codes = _bucket_codes(score_daily_radar_record(record))
+    assert {"bottoming_volatility_squeeze", "price_volume_volatility_squeeze_breakout",
+            "price_volume_slope_aligned", "bottoming_momentum_slope_turning"} <= codes
+    for section, key, value in [
+        ("ohlcv", "previous_close", None), ("ohlcv", "previous_close", record["ohlcv"]["close"]),
+        ("indicators", "ma20", record["ohlcv"]["close"]), ("indicators", "ma20", None),
+        ("indicators", "volume_ratio", 1.249), ("indicators", "volume_ratio", float("inf")),
+    ]:
+        modified = deepcopy(record)
+        modified[section][key] = value
+        codes = _bucket_codes(score_daily_radar_record(modified))
+        assert "price_volume_volatility_squeeze_breakout" not in codes
+        assert ("bottoming_volatility_squeeze" in codes) == (key != "previous_close")
+
+
+@pytest.mark.parametrize("bad", [None, False, float("nan"), float("inf"), -float("inf"), "invalid"])
+def test_v3_invalid_or_missing_operands_are_neutral(bad) -> None:
+    record = _selection_record()
+    signals = record["selection_signals"]
+    signals["active_etf"].update(active_sell_fund_count=bad, active_buy_fund_count=bad, added_fund_count=bad)
+    signals["chip"].update(thousand_lot_delta_pct_pts=bad, retail_delta_pct_pts=bad, large_holder_400_lot_plus_ratio=65)
+    signals["fundamental"] = {"eps_growth_signal": True, "pe_percentile": bad}
+    signals["peer_strength"]["industry_rank_percentile"] = bad if bad is not None else 50
+    record["indicators"]["bias20"] = 10
+    record["technical_profile"]["temporal_evidence"] = {
+        "bollinger_bandwidth_percentile_60d": bad, "macd_hist_slope_pct_3d": bad, "ma20_slope_pct_5d": 1,
+    }
+    signals["avwap"]["anchors"] = {"swing_low_60d": {"available": True, "distance_to_avwap_pct": bad}}
+    result = score_daily_radar_record(record)
+    record.pop("selection_signals")
+    record.pop("technical_profile")
+    baseline = score_daily_radar_record(record)
+    for key in ("risk_labels", "bucket_scores", "observation_score", "matched_rules"):
+        assert result[key] == baseline[key]
+    assert result["score_breakdown"]["cross_confirmation"] == baseline["score_breakdown"]["cross_confirmation"]
+
+
+@pytest.mark.parametrize(("freshness", "available", "distance", "expected"), [
+    ("fresh", True, 0, True), ("fresh", True, 6, True), ("fresh", True, -0.01, False),
+    ("fresh", True, 6.01, False), ("fresh", False, 4, False), ("stale", True, 4, False),
+])
+def test_avwap_fresh_support_window(freshness, available, distance, expected) -> None:
+    record = _selection_record()
+    record["selection_signals"]["avwap"] = {"freshness": freshness, "anchors": {
+        "breakout_20d": {"available": True, "distance_to_avwap_pct": 1},
+        "swing_low_60d": {"available": available, "distance_to_avwap_pct": distance},
+    }}
+    codes = _bucket_codes(score_daily_radar_record(record))
+    assert ("support_retest_avwap_support" in codes) == expected
+    assert ("price_volume_avwap_reclaim" in codes) == expected
+
+
+def test_etf_new_entry_and_holder_alternatives_need_fresh_evidence() -> None:
+    record = _selection_record()
+    signals = record["selection_signals"]
+    signals["active_etf"]["active_buy_fund_count"] = 1
+    for holder in ({"large_holder_400_delta_pct_pts": 0.5},
+                   {"large_holder_400_lot_plus_ratio": 65, "retail_delta_pct_pts": -0.1}):
+        signals["chip"] = {"major_holders_freshness": "fresh", **holder}
+        result = score_daily_radar_record(record)
+        codes = _bucket_codes(result)
+        assert "institutional_active_etf_new_entry" in codes
+        assert RULE_SCORE_ADJUSTMENTS["institutional_active_etf_new_entry"] == 4
+        ablated = score_daily_radar_record(record, excluded_rule_codes={"institutional_active_etf_new_entry"})
+        assert _bucket_codes(ablated) == codes - {"institutional_active_etf_new_entry"}
+        assert "institutional_active_etf_consensus" not in codes
+        assert "institutional_major_holders_rising" in codes
+        assert "active_etf" in result["score_breakdown"]["cross_confirmation"]["components"]
+    signals["active_etf"]["freshness"] = "stale"
+    signals["chip"]["major_holders_freshness"] = "stale"
+    stale = score_daily_radar_record(record)
+    assert not {"institutional_active_etf_new_entry", "institutional_major_holders_rising"} & _bucket_codes(stale)
+    assert "active_etf" not in stale["score_breakdown"]["cross_confirmation"]["components"]
+
+
+def test_v3_cross_confirmation_cap_and_independent_ablation() -> None:
+    record = _selection_record()
+    cross = score_daily_radar_record(record)["score_breakdown"]["cross_confirmation"]
+    assert cross["score"] == 14
+    assert set(cross["components"]) == {
+        "institutional_flow", "price_volume", "technical", "fundamental_growth", "active_etf", "peer_strength",
+    }
+    old = {"cross_confirmation_institutional_flow", "cross_confirmation_price_volume", "cross_confirmation_technical"}
+    for component, points in (("fundamental_growth", 4), ("active_etf", 2), ("peer_strength", 4)):
+        result = score_daily_radar_record(record, excluded_rule_codes=old | {f"cross_confirmation_{component}"})
+        actual = result["score_breakdown"]["cross_confirmation"]
+        assert actual["score"] == 10 - points
+        assert set(actual["components"]) == {"fundamental_growth", "active_etf", "peer_strength"} - {component}
+    for field, value in (("is_loss_making", True), ("pe_band", "expensive"), ("eps_growth_signal", False)):
+        changed = deepcopy(record)
+        changed["selection_signals"]["fundamental"][field] = value
+        assert "fundamental_growth" not in score_daily_radar_record(changed)["score_breakdown"]["cross_confirmation"]["components"]
+
+
+@pytest.mark.parametrize(("market_excess", "market_rank", "industry_rank", "industry_excess", "expected"), [
+    (0.1, 70, None, None, True), (0.1, 70, 59, 1, False), (0, 90, 60, None, False),
+    (0.1, 69, 60, None, False), (0.1, 69, 65, 0.01, True), (None, None, 65, 0, False),
+])
+def test_peer_confirmation_market_or_industry(market_excess, market_rank, industry_rank, industry_excess, expected) -> None:
+    record = _selection_record()
+    record["selection_signals"]["peer_strength"] = {
+        "market_excess_return_20d": market_excess, "market_return_percentile": market_rank,
+        "industry_rank_percentile": industry_rank, "industry_excess_return_20d": industry_excess,
+    }
+    components = score_daily_radar_record(record)["score_breakdown"]["cross_confirmation"]["components"]
+    assert ("peer_strength" in components) == expected
+
+
+def _selection_risk_record() -> dict[str, Any]:
+    record = _selection_record()
+    record["indicators"]["bias20"] = 10
+    record["selection_signals"].update(
+        fundamental={"pe_percentile": 85},
+        chip={"major_holders_freshness": "fresh", "large_holder_400_delta_pct_pts": -1,
+              "lending_pressure": "elevated"},
+        active_etf={"freshness": "fresh", "direction": "decrease",
+                    "active_buy_fund_count": 0, "active_sell_fund_count": 2},
+    )
+    return record
+
+
+def test_selection_penalties_are_independently_ablated_without_new_labels() -> None:
+    record = _selection_risk_record()
+    result = score_daily_radar_record(record)
+    _assert_score_contract(result)
+    breakdown = result["score_breakdown"]
+    expected = {"risk_valuation_overheated": -10, "risk_lending_pressure": -8, "risk_active_etf_exit": -8}
+    assert {p["rule_code"]: p["score_adjustment"] for p in breakdown["risk_penalties"]} == expected
+    assert breakdown["risk_adjustment"] == -26
+    for code, points in expected.items():
+        ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+        assert ablated["observation_score"] == result["observation_score"] - points
+        assert {p["rule_code"] for p in ablated["score_breakdown"]["risk_penalties"]} == expected.keys() - {code}
+        assert ablated["bucket_scores"] == result["bucket_scores"]
+    for code in ("institutional_active_etf_exit", "institutional_major_holders_distributing"):
+        assert code in _bucket_codes(result)
+        assert RULE_SCORE_ADJUSTMENTS[code] == -8
+        ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+        assert _bucket_codes(ablated) == _bucket_codes(result) - {code}
+        assert ablated["score_breakdown"]["risk_adjustment"] == -26
+    record["indicators"]["bias20"] = 21
+    record["selection_signals"]["fundamental"] = {"pe_band": "expensive"}
+    hot = score_daily_radar_record(record, excluded_rule_codes={"risk_label_overextended"})
+    assert hot["score_breakdown"]["risk_adjustment"] == -26
+    assert score_daily_radar_record(record)["risk_labels"].count("overextended") == 1
+
+
+@pytest.mark.parametrize("resistance", [None, 952, 950, float("inf")])
+def test_selection_risk_does_not_infer_missing_zeroes_or_unbroken_resistance(resistance) -> None:
+    record = _selection_risk_record()
+    record["indicators"].update(resistance_level=resistance, bias20=9.99)
+    signals = record["selection_signals"]
+    signals["active_etf"].pop("active_buy_fund_count")
+    signals["chip"]["major_holders_freshness"] = "stale"
+    result = score_daily_radar_record(record)
+    assert result["score_breakdown"]["risk_adjustment"] == 0
+    assert not {"institutional_active_etf_exit", "institutional_major_holders_distributing"} & _bucket_codes(result)
+    signals["active_etf"].update(freshness="stale", active_buy_fund_count=0)
+    assert score_daily_radar_record(record)["score_breakdown"]["risk_adjustment"] == 0
+
+
+def test_nested_selection_signals_do_not_hide_top_level_prices_or_indicators() -> None:
+    record = _selection_risk_record()
+    baseline = score_daily_radar_record(record)
+    record["source_record"] = {"selection_signals": record.pop("selection_signals")}
+    assert score_daily_radar_record(record) == baseline
+
+
+@pytest.mark.parametrize("factory", [_selection_record, _selection_risk_record])
+@pytest.mark.parametrize("excluded", [set(), {"price_volume_slope_aligned", "risk_lending_pressure"}])
+def test_selection_replays_from_serialized_snapshot_alone(factory, excluded) -> None:
+    record = factory()
+    prefiltered = prefilter_record(record)
+    scored = score_daily_radar_record(
+        prefiltered, market_context=_market_context(), prefilter_result=prefiltered, excluded_rule_codes=excluded,
+    )
+    snapshot = scored["input_snapshot"]
+    replay = json.loads(json.dumps(snapshot["replay_input"], allow_nan=False))
+    assert snapshot["selection_signals"] == replay["record"]["selection_signals"] == record["selection_signals"]
+    assert replay["record"]["technical_profile"] == record["technical_profile"]
+    assert replay.get("excluded_rule_codes", []) == sorted(excluded)
+    reproduced = score_daily_radar_record(
+        replay["record"], market_context=replay["market_context"], prefilter_result=replay["prefilter_result"],
+        config=ScoringConfig(**replay["baseline_config"]), excluded_rule_codes=set(replay.get("excluded_rule_codes", [])),
+    )
+    for field in ("observation_score", "primary_bucket", "secondary_buckets", "bucket_scores", "risk_labels", "matched_rules"):
+        assert reproduced[field] == scored[field]

@@ -58,15 +58,12 @@ def test_one_shot_collects_every_source_before_domain_write(db, monkeypatch, sna
             assert seen == {'raw', 'avwap', 'chip', 'market'}
     event.listen(db.get_bind(), 'before_cursor_execute', before_write)
     if failure == 'write':
-        from ai_stock_sentinel.daily_radar import background_context
-        upsert = background_context.upsert_shared_background_context
         writes = []
-        def fail_second(*args, **kwargs):
-            writes.append(kwargs['context_type'])
+        def fail_second(mapper, connection, target):
+            writes.append(target.context_type)
             if len(writes) == 2:
                 raise RuntimeError('fixture context write failure')
-            return upsert(*args, **kwargs)
-        monkeypatch.setattr(background_context, 'upsert_shared_background_context', fail_second)
+        event.listen(SharedBackgroundContext, 'after_insert', fail_second)
     kwargs = dict(payload=DailyRadarRunRequest(run_date=DAY, market='TW'), db=db,
         universe_provider=FakeUniverseProvider(), market_session_provider=FakeMarketSessionProvider(),
         technical_fetcher=checked(FakeBatchTechnicalFetcher(), 'fetch', 'raw'),
@@ -78,6 +75,8 @@ def test_one_shot_collects_every_source_before_domain_write(db, monkeypatch, sna
             with pytest.raises(HTTPException) as error:
                 run_router.run_daily_radar_endpoint(**kwargs)
             assert error.value.status_code == 503
+            if failure == 'write':
+                assert len(writes) == 2
             db.commit()
         else:
             result = run_router.run_daily_radar_endpoint(**kwargs)
@@ -88,6 +87,8 @@ def test_one_shot_collects_every_source_before_domain_write(db, monkeypatch, sna
             assert count == 0 if failure != 'none' else count > 0
     finally:
         event.remove(db.get_bind(), 'before_cursor_execute', before_write)
+        if failure == 'write':
+            event.remove(SharedBackgroundContext, 'after_insert', fail_second)
 
 
 @pytest.mark.parametrize('context', ['lending', 'full_margin'])

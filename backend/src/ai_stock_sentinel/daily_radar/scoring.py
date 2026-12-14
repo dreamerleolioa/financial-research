@@ -22,9 +22,9 @@ from ai_stock_sentinel.daily_radar.types import DailyRadarBucket, DailyRadarRisk
 from ai_stock_sentinel.technical.metrics import normalize_price_value_pct
 
 
-SCORING_VERSION = "daily-radar-scoring-v2.7"
-RULE_VERSION = "daily-radar-rules-v2.6"
-SCORING_CONFIG_VERSION = "daily-radar-scoring-config-v2"
+SCORING_VERSION = "daily-radar-scoring-v3.0"
+RULE_VERSION = "daily-radar-rules-v3.0"
+SCORING_CONFIG_VERSION = "daily-radar-scoring-config-v3"
 
 RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "institutional_consecutive_flow": 28,
@@ -42,6 +42,11 @@ RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "institutional_not_overextended": 12,
     "institutional_margin_contained": 6,
     "institutional_close_below_open": -8,
+    "institutional_active_etf_consensus": 8,
+    "institutional_active_etf_new_entry": 4,
+    "institutional_active_etf_exit": -8,
+    "institutional_major_holders_rising": 6,
+    "institutional_major_holders_distributing": -8,
     "price_volume_expanded_participation": 25,
     "price_volume_constructive_participation": 10,
     "price_volume_near_range_high": 18,
@@ -52,6 +57,9 @@ RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "price_volume_macd_positive": 10,
     "price_volume_close_above_previous": 6,
     "price_volume_volume_without_range_reclaim": -10,
+    "price_volume_volatility_squeeze_breakout": 12,
+    "price_volume_slope_aligned": 8,
+    "price_volume_avwap_reclaim": 10,
     "bottoming_low_holds_support_zone": 20,
     "bottoming_close_recovers": 10,
     "bottoming_macd_improving": 18,
@@ -62,6 +70,8 @@ RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "bottoming_rsi_mid_recovery": 10,
     "bottoming_margin_easing": 8,
     "bottoming_participation_insufficient": -12,
+    "bottoming_volatility_squeeze": 12,
+    "bottoming_momentum_slope_turning": 8,
     "support_retest_near_key_level": 22,
     "support_retest_reclaimed_area": 18,
     "support_retest_ma20_area": 16,
@@ -72,6 +82,7 @@ RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "support_retest_margin_not_expanding": 8,
     "support_retest_macd_stable": 7,
     "support_retest_close_below_support": -20,
+    "support_retest_avwap_support": 10,
 }
 
 RULE_BUCKETS: dict[str, str] = (
@@ -113,6 +124,11 @@ RULE_SIGNAL_FAMILIES: dict[str, str] = {
     "institutional_not_overextended": "momentum",
     "institutional_margin_contained": "margin",
     "institutional_close_below_open": "price_structure",
+    "institutional_active_etf_consensus": "institutional_flow",
+    "institutional_active_etf_new_entry": "institutional_flow",
+    "institutional_active_etf_exit": "institutional_flow",
+    "institutional_major_holders_rising": "major_holders",
+    "institutional_major_holders_distributing": "major_holders",
     "price_volume_expanded_participation": "participation",
     "price_volume_constructive_participation": "participation",
     "price_volume_near_range_high": "price_structure",
@@ -123,6 +139,9 @@ RULE_SIGNAL_FAMILIES: dict[str, str] = {
     "price_volume_macd_positive": "momentum",
     "price_volume_close_above_previous": "price_structure",
     "price_volume_volume_without_range_reclaim": "price_structure",
+    "price_volume_volatility_squeeze_breakout": "volatility",
+    "price_volume_slope_aligned": "momentum",
+    "price_volume_avwap_reclaim": "avwap",
     "bottoming_low_holds_support_zone": "price_structure",
     "bottoming_close_recovers": "price_structure",
     "bottoming_macd_improving": "momentum",
@@ -133,6 +152,8 @@ RULE_SIGNAL_FAMILIES: dict[str, str] = {
     "bottoming_rsi_mid_recovery": "momentum",
     "bottoming_margin_easing": "margin",
     "bottoming_participation_insufficient": "participation",
+    "bottoming_volatility_squeeze": "volatility",
+    "bottoming_momentum_slope_turning": "momentum",
     "support_retest_near_key_level": "price_structure",
     "support_retest_reclaimed_area": "price_structure",
     "support_retest_ma20_area": "price_structure",
@@ -143,18 +164,22 @@ RULE_SIGNAL_FAMILIES: dict[str, str] = {
     "support_retest_margin_not_expanding": "margin",
     "support_retest_macd_stable": "momentum",
     "support_retest_close_below_support": "price_structure",
+    "support_retest_avwap_support": "avwap",
 }
 
 BUCKET_SIGNAL_FAMILY_CAPS: dict[str, dict[str, int]] = {
-    "institutional_accumulation": {"institutional_flow": 65},
+    "institutional_accumulation": {"institutional_flow": 65, "major_holders": 6},
     "price_volume_strengthening": {
         "participation": 40,
         "price_structure": 36,
-        "momentum": 10,
+        "momentum": 18,
+        "volatility": 12,
+        "avwap": 10,
     },
     "bottoming_reversal": {
         "price_structure": 30,
         "momentum": 50,
+        "volatility": 12,
         "participation": 12,
         "margin": 8,
     },
@@ -162,10 +187,14 @@ BUCKET_SIGNAL_FAMILY_CAPS: dict[str, dict[str, int]] = {
         "price_structure": 50,
         "participation": 20,
         "volatility": 10,
+        "avwap": 10,
         "momentum": 7,
         "margin": 8,
     },
 }
+
+
+SELECTION_CONFIRMATION_POINTS = {"fundamental_growth": 4, "active_etf": 2, "peer_strength": 4}
 
 
 @dataclass(frozen=True)
@@ -224,16 +253,16 @@ def score_daily_radar_record(
     active_config = config or ScoringConfig()
     excluded = excluded_rule_codes or frozenset()
     normalized = _normalize_record(record)
-    price_input = _mapping(record.get("source_record")) or record
     quote_fields = {}
-    if price_input.get("signal_quote") is not None:
+    if normalized["signal_quote"] is not None:
         quote_fields["signal_quote"] = checked_quote(
-            price_input["signal_quote"], symbol=normalized["symbol"],
+            normalized["signal_quote"], symbol=normalized["symbol"],
             trade_date=normalized["record_date"], ohlcv=normalized["ohlcv"],
         )
     ohlcv = normalized["ohlcv"]
     indicators = normalized["indicators"]
     technical_profile = normalized["technical_profile"]
+    selection_signals = normalized["selection_signals"]
     flow = normalized["institutional_flow"]
     margin = normalized["margin"]
 
@@ -243,6 +272,18 @@ def score_daily_radar_record(
         "bottoming_reversal": _score_bottoming_reversal(ohlcv, indicators, margin),
         "support_retest": _score_support_retest(ohlcv, indicators, margin),
     }
+    # Keep evidence from low-scoring buckets available to diagnostics without
+    # changing the threshold for the public matched_rules list.
+    selection_rule_codes = []
+    for rule in _selection_bucket_rules(ohlcv, indicators, technical_profile, selection_signals):
+        code = rule["rule_id"]
+        if code in excluded:
+            continue
+        selection_rule_codes.append(code)
+        bucket = RULE_BUCKETS[code]
+        score, rules = raw_bucket_rule_sets[bucket]
+        rules.append(rule)
+        raw_bucket_rule_sets[bucket] = (score + RULE_SCORE_ADJUSTMENTS[code], rules)
     if excluded:
         raw_bucket_rule_sets = {
             bucket: _without_rules(rule_set, excluded)
@@ -281,13 +322,26 @@ def score_daily_radar_record(
         for penalty in risk_penalties
         if _risk_penalty_rule_code(penalty) not in excluded
     ]
+    # Calibration counts labels on penalties. Keep both independent adjustments
+    # but attribute a shared warning only once, after applying exclusions.
+    if selection_signals:
+        standard_labels = {p["label"] for p in risk_penalties if not p.get("rule_code")}
+        for penalty in risk_penalties:
+            if penalty.get("rule_code") and penalty["label"] in standard_labels:
+                penalty["label"] = None
     risk_labels = _risk_labels(risk_penalties)
     cross_confirmation = _cross_confirmation(
         ohlcv,
         indicators,
         flow,
+        selection_signals,
         excluded_rule_codes=excluded,
     )
+    selection_rule_codes.extend(
+        f"cross_confirmation_{component}" for component in cross_confirmation["components"]
+        if component in SELECTION_CONFIRMATION_POINTS
+    )
+    selection_rule_codes.extend(p["rule_code"] for p in risk_penalties if p.get("rule_code"))
     market_component = _market_context_component(
         market_context,
         risk_labels,
@@ -383,6 +437,7 @@ def score_daily_radar_record(
             ),
             "technical_profile": _technical_profile_breakdown(technical_profile),
             "risk_penalties": risk_penalties,
+            "selection_rule_codes": selection_rule_codes,
             "risk_adjustment": risk_adjustment,
             "observation_score": observation_score,
             "config_version": SCORING_CONFIG_VERSION,
@@ -399,6 +454,7 @@ def score_daily_radar_record(
             "ohlcv": dict(ohlcv),
             "indicators": dict(indicators),
             "technical_profile": dict(technical_profile),
+            "selection_signals": dict(selection_signals),
             "price_history": _price_history_trace(normalized["price_history"]),
             "institutional_flow": dict(flow),
             "universe": _universe_trace(flow),
@@ -413,6 +469,7 @@ def score_daily_radar_record(
             "medium_term_context": build_medium_term_context(normalized, _mapping(market_context)),
             "replay_input": {
                 "schema_version": DAILY_RADAR_REPLAY_INPUT_VERSION,
+                **({"excluded_rule_codes": sorted(excluded)} if excluded else {}),
                 "record": {
                     **quote_fields,
                     "symbol": normalized["symbol"],
@@ -421,6 +478,7 @@ def score_daily_radar_record(
                     "ohlcv": dict(ohlcv),
                     "indicators": dict(indicators),
                     "technical_profile": dict(technical_profile),
+                    "selection_signals": dict(selection_signals),
                     "price_history": list(normalized["price_history"]),
                     "institutional_flow": dict(flow),
                     "margin": dict(margin),
@@ -696,6 +754,98 @@ def _score_support_retest(
     return score, rules
 
 
+def _selection_bucket_rules(
+    ohlcv: Mapping[str, Any],
+    indicators: Mapping[str, Any],
+    technical_profile: Mapping[str, Any],
+    signals: Mapping[str, Any],
+) -> Iterable[dict[str, Any]]:
+    temporal = _mapping(technical_profile.get("temporal_evidence"))
+    yield from _temporal_rules(ohlcv, indicators, temporal)
+
+    avwap = _mapping(signals.get("avwap"))
+    if avwap.get("freshness") == "fresh":
+        anchors = _mapping(avwap.get("anchors"))
+        for key in ("high_volume_60d", "swing_low_60d"):
+            anchor = _mapping(anchors.get(key))
+            distance = _finite_float_or_none(anchor.get("distance_to_avwap_pct"))
+            if anchor.get("available") is True and distance is not None and 0 <= distance <= 6:
+                details = {"anchor": key, "distance_to_avwap_pct": distance}
+                yield _rule("support_retest_avwap_support", "收盤守在錨定均價附近", **details)
+                yield _rule("price_volume_avwap_reclaim", "收盤位於錨定均價上方或持平", **details)
+                break
+
+    etf = _mapping(signals.get("active_etf"))
+    if etf.get("freshness") == "fresh":
+        increasing = _finite_float_or_none(etf.get("active_buy_fund_count"))
+        decreasing = _finite_float_or_none(etf.get("active_sell_fund_count"))
+        added = _finite_float_or_none(etf.get("added_fund_count"))
+        if decreasing == 0 and etf.get("direction") == "increase" and increasing is not None and increasing >= 2:
+            yield _rule("institutional_active_etf_consensus", "多檔主動式 ETF 同步增持", fund_count=increasing)
+        elif decreasing == 0 and added is not None and added >= 1:
+            yield _rule("institutional_active_etf_new_entry", "主動式 ETF 新增持股", fund_count=added)
+        elif _active_etf_exit(etf):
+            yield _rule("institutional_active_etf_exit", "多檔主動式 ETF 同步減持", fund_count=decreasing)
+
+    chip = _mapping(signals.get("chip"))
+    if chip.get("major_holders_freshness") == "fresh":
+        deltas = {
+            key: value for key in ("thousand_lot_delta_pct_pts", "large_holder_400_delta_pct_pts")
+            if (value := _finite_float_or_none(chip.get(key))) is not None
+        }
+        large_ratio = _finite_float_or_none(chip.get("large_holder_400_lot_plus_ratio"))
+        retail_delta = _finite_float_or_none(chip.get("retail_delta_pct_pts"))
+        if any(delta >= 0.5 for delta in deltas.values()) or (
+            large_ratio is not None and large_ratio >= 65 and retail_delta is not None and retail_delta < 0
+        ):
+            yield _rule("institutional_major_holders_rising", "大戶持股集中度偏強",
+                        **deltas, large_holder_400_lot_plus_ratio=large_ratio, retail_delta_pct_pts=retail_delta)
+        if any(delta <= -1 for delta in deltas.values()):
+            yield _rule("institutional_major_holders_distributing", "大戶持股比重下降", **deltas)
+
+
+def _temporal_rules(
+    ohlcv: Mapping[str, Any],
+    indicators: Mapping[str, Any],
+    temporal: Mapping[str, Any],
+) -> Iterable[dict[str, Any]]:
+    squeeze = {}
+    for key in ("bollinger_bandwidth_percentile_60d", "atr_pct_percentile_60d"):
+        value = _finite_float_or_none(temporal.get(key) if temporal.get(key) is not None else indicators.get(key))
+        if value is not None and 0 <= value <= 35:
+            squeeze[key] = value
+    close = _finite_float_or_none(ohlcv.get("close"))
+    previous = _finite_float_or_none(ohlcv.get("previous_close"))
+    if squeeze and close is not None and previous is not None and close > previous:
+        yield _rule("bottoming_volatility_squeeze", "波動收斂後收盤回升", **squeeze)
+        ma20 = _finite_float_or_none(indicators.get("ma20"))
+        volume_ratio = _finite_float_or_none(indicators.get("volume_ratio"))
+        if ma20 is not None and close > ma20 and volume_ratio is not None and volume_ratio >= 1.25:
+            yield _rule("price_volume_volatility_squeeze_breakout", "波動收斂後放量站上 MA20",
+                        **squeeze, close=close, ma20=ma20, volume_ratio=volume_ratio)
+
+    # The v5 profile carries these same slopes in the nested signal values.
+    macd_slope = _finite_float_or_none(temporal.get(
+        "macd_hist_slope_pct_3d", _mapping(temporal.get("macd_hist_trend")).get("value"),
+    ))
+    ma20_slope = _finite_float_or_none(temporal.get(
+        "ma20_slope_pct_5d", _mapping(temporal.get("ma20_slope")).get("value"),
+    ))
+    if macd_slope is not None and macd_slope > 0:
+        yield _rule("bottoming_momentum_slope_turning", "MACD 柱狀體斜率為正", macd_hist_slope_pct_3d=macd_slope)
+        if ma20_slope is not None and ma20_slope > 0:
+            yield _rule("price_volume_slope_aligned", "MA20 與 MACD 柱狀體斜率同步為正",
+                        ma20_slope_pct_5d=ma20_slope, macd_hist_slope_pct_3d=macd_slope)
+
+
+def _active_etf_exit(etf: Mapping[str, Any]) -> bool:
+    decreasing = _finite_float_or_none(etf.get("active_sell_fund_count"))
+    return (
+        etf.get("freshness") == "fresh" and decreasing is not None and decreasing >= 2
+        and _finite_float_or_none(etf.get("active_buy_fund_count")) == 0
+    )
+
+
 def _risk_penalties(
     record: Mapping[str, Any],
     *,
@@ -772,6 +922,31 @@ def _risk_penalties(
             data_dates=dict(_mapping(record.get("data_dates"))),
         ))
 
+    signals = _mapping(record.get("selection_signals"))
+    fundamental = _mapping(signals.get("fundamental"))
+    pe_percentile = _finite_float_or_none(fundamental.get("pe_percentile"))
+    bias = _finite_float_or_none(indicators.get("bias20"))
+    if bias is not None and bias >= 10 and (
+        fundamental.get("pe_band") == "expensive" or (pe_percentile is not None and 85 <= pe_percentile <= 100)
+    ):
+        penalties.append(_penalty(
+            "overextended", -10, "估值偏高且短線乖離擴大", rule_code="risk_valuation_overheated",
+            bias20=bias, pe_band=fundamental.get("pe_band"), pe_percentile=pe_percentile,
+        ))
+    close = _finite_float_or_none(_mapping(record.get("ohlcv")).get("close"))
+    resistance = _finite_float_or_none(indicators.get("resistance_level"))
+    if (_mapping(signals.get("chip")).get("lending_pressure") == "elevated"
+            and resistance is not None and close is not None and close < resistance):
+        penalties.append(_penalty(
+            None, -8, "借券壓力偏高且收盤仍低於壓力區", rule_code="risk_lending_pressure",
+            close=close, resistance_level=resistance,
+        ))
+    etf = _mapping(signals.get("active_etf"))
+    if _active_etf_exit(etf):
+        penalties.append(_penalty(
+            "flow_conflict", -8, "多檔主動式 ETF 同步減持", rule_code="risk_active_etf_exit",
+            fund_count=etf["active_sell_fund_count"],
+        ))
     return penalties
 
 
@@ -779,6 +954,7 @@ def _cross_confirmation(
     ohlcv: Mapping[str, Any],
     indicators: Mapping[str, Any],
     flow: Mapping[str, Any],
+    selection_signals: Mapping[str, Any],
     *,
     excluded_rule_codes: set[str] | frozenset[str],
 ) -> dict[str, Any]:
@@ -814,7 +990,44 @@ def _cross_confirmation(
     ):
         score += 2
         components.append("technical")
-    return {"score": min(8, score), "components": components}
+    if selection_signals:
+        fundamental = _mapping(selection_signals.get("fundamental"))
+        pe_band = fundamental.get("pe_band")
+        etf = _mapping(selection_signals.get("active_etf"))
+        increasing = _finite_float_or_none(etf.get("active_buy_fund_count"))
+        added = _finite_float_or_none(etf.get("added_fund_count"))
+        confirmations = {
+            "fundamental_growth": (
+                fundamental.get("eps_growth_signal") is True
+                and fundamental.get("is_loss_making") is False
+                and isinstance(pe_band, str) and bool(pe_band) and pe_band != "expensive"
+            ),
+            "active_etf": (
+                etf.get("freshness") == "fresh" and etf.get("direction") == "increase"
+                and ((increasing is not None and increasing >= 2) or (added is not None and added >= 1))
+            ),
+            "peer_strength": _peer_strength_confirmed(_mapping(selection_signals.get("peer_strength"))),
+        }
+        for component, confirmed in confirmations.items():
+            if confirmed and f"cross_confirmation_{component}" not in excluded_rule_codes:
+                score += SELECTION_CONFIRMATION_POINTS[component]
+                components.append(component)
+    return {"score": min(14, score), "components": components}
+
+
+def _peer_strength_confirmed(peer: Mapping[str, Any]) -> bool:
+    market_excess = _finite_float_or_none(peer.get("market_excess_return_20d"))
+    market_rank = _finite_float_or_none(peer.get("market_return_percentile"))
+    industry_rank = _finite_float_or_none(peer.get("industry_rank_percentile"))
+    industry_excess = _finite_float_or_none(peer.get("industry_excess_return_20d"))
+    return (
+        market_excess is not None and market_excess > 0
+        and market_rank is not None and 70 <= market_rank <= 100
+        and (peer.get("industry_rank_percentile") is None or (industry_rank is not None and 60 <= industry_rank <= 100))
+    ) or (
+        industry_rank is not None and 65 <= industry_rank <= 100
+        and industry_excess is not None and industry_excess > 0
+    )
 
 
 def _market_context_component(
@@ -864,29 +1077,24 @@ def _weighted_component(
 
 def _normalize_record(record: Mapping[str, Any]) -> dict[str, Any]:
     source_record = _mapping(record.get("source_record"))
-    if source_record:
-        ohlcv = _mapping(source_record.get("ohlcv"))
-        indicators = _mapping(source_record.get("indicators"))
-        technical_profile = _mapping(source_record.get("technical_profile"))
-        flow = _mapping(source_record.get("institutional_flow"))
-        margin = _mapping(source_record.get("margin"))
-    else:
-        ohlcv = _mapping(record.get("ohlcv"))
-        indicators = _mapping(record.get("indicators"))
-        technical_profile = _mapping(record.get("technical_profile"))
-        flow = _mapping(record.get("institutional_flow"))
-        margin = _mapping(record.get("margin"))
+    selection_signals = record.get("selection_signals")
+    if not isinstance(selection_signals, Mapping):
+        selection_signals = source_record.get("selection_signals")
+    # A signal-only wrapper is not a replacement for the original price record.
+    source = record if not source_record or source_record.keys() == {"selection_signals"} else source_record
 
     return {
         "symbol": str(record.get("symbol")),
         "name": str(record.get("name")),
         "record_date": str(record.get("record_date")),
-        "ohlcv": ohlcv,
-        "indicators": indicators,
-        "technical_profile": technical_profile,
-        "price_history": _as_list(source_record.get("price_history") if source_record else record.get("price_history")),
-        "institutional_flow": flow,
-        "margin": margin,
+        "signal_quote": source.get("signal_quote"),
+        "ohlcv": _mapping(source.get("ohlcv")),
+        "indicators": _mapping(source.get("indicators")),
+        "technical_profile": _mapping(source.get("technical_profile")),
+        "selection_signals": dict(_mapping(selection_signals)),
+        "price_history": _as_list(source.get("price_history")),
+        "institutional_flow": _mapping(source.get("institutional_flow")),
+        "margin": _mapping(source.get("margin")),
         "data_dates": _mapping(record.get("data_dates")),
     }
 
@@ -1147,11 +1355,15 @@ def _apply_signal_family_caps(
 
 
 def _risk_penalty_rule_code(penalty: Mapping[str, Any]) -> str:
-    return f"risk_label_{penalty.get('label')}"
+    return str(penalty.get("rule_code") or f"risk_label_{penalty.get('label')}")
 
 
-def _penalty(label: DailyRadarRiskLabel, score_adjustment: int, reason: str, **details: Any) -> dict[str, Any]:
+def _penalty(
+    label: DailyRadarRiskLabel | None, score_adjustment: int, reason: str,
+    *, rule_code: str | None = None, **details: Any,
+) -> dict[str, Any]:
     return {
+        **({"rule_code": rule_code} if rule_code else {}),
         "label": label,
         "score_adjustment": score_adjustment,
         "reason": reason,
@@ -1263,7 +1475,7 @@ def _finite_float_or_none(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 

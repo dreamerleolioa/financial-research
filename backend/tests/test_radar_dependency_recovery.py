@@ -387,7 +387,9 @@ def test_automatic_audit_preserves_an_unchanged_frozen_margin_proof(db, monkeypa
     from decimal import Decimal
     from fastapi import HTTPException
     from ai_stock_sentinel.daily_radar.data_loader import load_daily_radar_cache_records
-    from ai_stock_sentinel.daily_radar.input_manifests import freeze_execution_inputs, link_run_input, prepared_input_context
+    from ai_stock_sentinel.daily_radar.input_manifests import (
+        collect_execution_inputs, link_run_input, prepared_input_context, save_manifest,
+    )
     from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
     from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
     from ai_stock_sentinel.daily_radar.repository import get_shared_background_context_trace_by_symbol
@@ -416,8 +418,11 @@ def test_automatic_audit_preserves_an_unchanged_frozen_margin_proof(db, monkeypa
         as_of_date=day, freshness="fresh", payload=proof, applicable_consumers=["daily_radar"])
     # Previously published records came from raw OHLCV; this can predate the margin update.
     contexts = get_shared_background_context_trace_by_symbol(db, symbols=[symbol], reference_date=day, point_in_time=True)
-    manifest, _ = freeze_execution_inputs(db, run_date=day, market="TW", records=load_daily_radar_cache_records([raw]),
+    records = load_daily_radar_cache_records([raw])
+    inputs = collect_execution_inputs(db, run_date=day, market="TW", records=records,
         market_context=prepared.market_context, background_contexts=contexts, input_context=prepared_input_context(prepared, [raw]))
+    # The pre-margin publication also predates selection_signals on raw records.
+    manifest = save_manifest(db, run_date=day, market="TW", payload=inputs | {"records": records})
     published = add_run(db, day)
     add_candidate(db, published)
     link_run_input(db, run_id=published.id, manifest=manifest)

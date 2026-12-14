@@ -31,6 +31,34 @@ def _recovery_frame(end='2026-09-15', periods=80):
     }, index=dates)
 
 
+def test_raw_volatility_percentiles_reach_scoring_without_temporal_evidence():
+    from ai_stock_sentinel.daily_radar.raw_data import _build_technical_payload
+    from ai_stock_sentinel.daily_radar.scoring import score_daily_radar_record
+
+    record = _build_technical_payload("2330.TW", _recovery_frame(), run_date=date(2026, 9, 15))
+    record.update(symbol="2330.TW", record_date="2026-09-15", institutional_flow={}, margin={})
+    indicators = record["indicators"]
+    atr, bandwidth = "atr_pct_percentile_60d", "bollinger_bandwidth_percentile_60d"
+    assert indicators[atr] == indicators[bandwidth] == 1.7
+
+    def squeeze():
+        result = score_daily_radar_record(record)
+        return "bottoming_volatility_squeeze" in result["score_breakdown"]["selection_rule_codes"]
+
+    assert squeeze()
+    record["technical_profile"] = {}
+    for key, other in ((atr, bandwidth), (bandwidth, atr)):
+        indicators.update({key: 0, other: None})
+        assert squeeze()
+        record["technical_profile"] = {"temporal_evidence": {key: 90}}
+        assert not squeeze()
+        record["technical_profile"] = {"temporal_evidence": {key: None}}
+        assert squeeze()
+        indicators[key] = None
+        assert not squeeze()
+        record["technical_profile"] = {}
+
+
 def test_stale_batch_retries_only_stale_symbols_and_clips_future_bars(monkeypatch):
     calls = []
     def download(symbols, **kwargs):
