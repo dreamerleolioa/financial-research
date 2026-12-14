@@ -5,6 +5,7 @@ from sqlalchemy import select, text, func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from ai_stock_sentinel.daily_radar.local_selection_signals import build_local_selection_signals
 from ai_stock_sentinel.daily_radar.observation_validation import canonical_radar_run_ids
 from ai_stock_sentinel.daily_radar.repository import get_symbol_candidate_history
 from ai_stock_sentinel.daily_radar.scoring import SCORING_VERSION, RULE_VERSION, SCORING_CONFIG_VERSION
@@ -12,6 +13,7 @@ from ai_stock_sentinel.daily_radar.medium_term import SELECTION_VERSION
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint, canonical_json
 from ai_stock_sentinel.db.models import RadarInputManifest, RadarRunInput, DailyRadarRun, DailyRadarCandidate
 from ai_stock_sentinel.phase1_avwap.projection import read_phase1_avwap_contexts_for_daily_radar
+from ai_stock_sentinel.taiwan_symbols import normalize_taiwan_symbol
 
 MANIFEST_VERSION = "radar-scoring-input-v1"
 
@@ -76,19 +78,52 @@ def reusable_public_run(db, manifest):
     return run if total == expected_total and selected == run.candidate_count else None
 
 
+def collect_selection_inputs(db, *, run_date, market, records, background_contexts):
+    """Use the same local evidence for the prefilter, replay and candidate detail."""
+    symbols = [str(row["symbol"]) for row in records]
+    avwap = read_phase1_avwap_contexts_for_daily_radar(db, symbols=symbols, data_date=run_date)
+    closes = {}
+    for row in records:
+        if "selection_signals" not in row:
+            # Service deduplication keeps the first record for each symbol.
+            closes.setdefault(normalize_taiwan_symbol(row["symbol"]), (row.get("ohlcv") or {}).get("close"))
+    if not closes:
+        return records, avwap
+    # A late, empty snapshot changes the optional attachment, but provides
+    # no scoring evidence. Keep the original trace for strict rechecks.
+    scoring_avwap = {
+        symbol: context if context.get("anchors") or context.get("freshness") != "fresh"
+        else context | {"freshness": "missing"}
+        for symbol, context in avwap.items()
+    }
+    signals = build_local_selection_signals(
+        db, symbols=list(closes), run_date=run_date, market=market, close_by_symbol=closes,
+        background_contexts_by_symbol=background_contexts, avwap_contexts_by_symbol=scoring_avwap,
+    )
+    enriched = [
+        row if "selection_signals" in row else
+        dict(row, selection_signals=signals[normalize_taiwan_symbol(row["symbol"])])
+        for row in records
+    ]
+    return enriched, avwap
+
+
 def collect_execution_inputs(db, *, run_date, market, records, market_context,
                              background_contexts, history_candidates=None, input_context=None, candidate_limit=100, signal_anchors=None):
     records = list(records)
     symbols = [str(row["symbol"]) for row in records]
     history = list(history_candidates) if history_candidates is not None else get_symbol_candidate_history(
         db, symbols=symbols, before_date=run_date, lookback_days=None, market=market, summary_only=True)
-    avwap = read_phase1_avwap_contexts_for_daily_radar(db, symbols=symbols, data_date=run_date)
-    payload = deepcopy({"records": list(records), "market_context": dict(market_context or {}),
+    payload = deepcopy({"records": records, "market_context": dict(market_context or {}),
         "background_contexts": dict(background_contexts or {}), "history_candidates": history,
-        "phase1_contexts": avwap, "context": dict(input_context or {}),
+        "context": dict(input_context or {}),
         "execution_options": {"candidate_limit": candidate_limit},
         "versions": {"scoring": SCORING_VERSION, "rules": RULE_VERSION,
                      "config": SCORING_CONFIG_VERSION, "selection": SELECTION_VERSION}})
+    payload["records"], payload["phase1_contexts"] = collect_selection_inputs(
+        db, run_date=run_date, market=market, records=payload["records"],
+        background_contexts=payload["background_contexts"] if background_contexts is not None else None,
+    )
     if signal_anchors is not None:
         # A changed candle or source is a new input. Re-reading the same
         # official bar preserves the original publication and capture time.

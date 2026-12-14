@@ -3,10 +3,11 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any, Protocol
 
+from sqlalchemy import func, inspect, select, tuple_
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar.margin_applicability import margin_inapplicability_description, margin_is_not_applicable
@@ -14,10 +15,13 @@ from ai_stock_sentinel.daily_radar.twse_margin_roster import twse_exemption_is_c
 from ai_stock_sentinel.daily_radar.repository import (
     BACKGROUND_CONTEXT_CONSUMER_DAILY_RADAR,
     BACKGROUND_CONTEXT_TYPES,
+    _background_context_replay_key,
     get_shared_background_context_rows,
     get_latest_daily_radar_run,
-    upsert_shared_background_context,
 )
+from ai_stock_sentinel.daily_radar.universe import is_daily_radar_supported_symbol
+from ai_stock_sentinel.db.models import SharedBackgroundContext, TaiwanDailyBar
+from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
 
 
 BACKGROUND_CONTEXT_LABELS: dict[str, str] = {
@@ -159,6 +163,7 @@ def prepare_background_context_refresh(
     source_errors: list[dict[str, Any]] = []
     selected_symbols_by_context_type = _selected_symbols_by_context_type(
         session,
+        run_date=run_date,
         market=market,
         context_types=active_context_types,
         symbols=symbols,
@@ -225,6 +230,31 @@ def collect_background_context_refresh(preparation: PreparedBackgroundContextRef
     return CollectedBackgroundContextRefresh(preparation, tuple(payloads), tuple(errors))
 
 
+def _write_background_context_batch(
+    session: Session, pending: dict[tuple[str, str, str], BackgroundContextPayload],
+) -> None:
+    if not pending:
+        return
+    context = SharedBackgroundContext
+    keys = tuple_(context.symbol, context.context_type, context.replay_key)
+    existing = {
+        (row.symbol, row.context_type, row.replay_key): row
+        for row in session.scalars(select(context).where(keys.in_(list(pending))))
+    }
+    for key, payload in pending.items():
+        row = existing.get(key)
+        if row is None:
+            row = SharedBackgroundContext(symbol=payload.symbol, context_type=payload.context_type, replay_key=key[2])
+            session.add(row)
+        row.applicable_consumers = _ordered_unique(payload.applicable_consumers)
+        row.source = dict(payload.source)
+        row.as_of_date = payload.as_of_date
+        row.freshness = str(payload.freshness)
+        row.payload = dict(payload.payload or {})
+        row.missing_reason = payload.missing_reason
+    session.flush()
+
+
 def persist_background_context_refresh(session: Session, collected: CollectedBackgroundContextRefresh) -> dict[str, Any]:
     """Write collected payloads only; a persistence failure belongs to the transaction owner."""
     preparation = collected.preparation
@@ -250,6 +280,7 @@ def persist_background_context_refresh(session: Session, collected: CollectedBac
         }
 
     records_written = 0
+    pending: dict[tuple[str, str, str], BackgroundContextPayload] = {}
     errors = list(source_errors)
     returned_pairs: set[tuple[str, str]] = set()
     incomplete_reasons: dict[tuple[str, str], str] = {}
@@ -288,26 +319,15 @@ def persist_background_context_refresh(session: Session, collected: CollectedBac
                     else "context_payload_incomplete"
                 )
             )
-        persisted_freshness = payload.freshness
-        persisted_payload = payload.payload
-        persisted_missing_reason = payload.missing_reason
         if incomplete_reasons.get(pair) == "context_payload_incomplete":
-            persisted_freshness = "missing"
-            persisted_payload = {}
-            persisted_missing_reason = "context_payload_incomplete"
-        upsert_shared_background_context(
-            session,
-            symbol=payload.symbol,
-            context_type=payload.context_type,
-            applicable_consumers=payload.applicable_consumers,
-            source=payload.source,
-            as_of_date=payload.as_of_date,
-            freshness=persisted_freshness,
-            payload=persisted_payload,
-            missing_reason=persisted_missing_reason,
-            replay_key=payload.replay_key,
+            payload = replace(payload, freshness="missing", payload={}, missing_reason="context_payload_incomplete")
+        replay_key = payload.replay_key or _background_context_replay_key(
+            *pair, as_of_date=payload.as_of_date, freshness=payload.freshness,
         )
+        # Preserve sequential upsert semantics: count every accepted payload, last value wins.
+        pending[(*pair, replay_key)] = payload
         records_written += 1
+    _write_background_context_batch(session, pending)
     errors.extend(collected.errors)
 
     if require_same_day_fresh:
@@ -353,6 +373,7 @@ def update_background_chip_context_cache(
 def _selected_symbols_by_context_type(
     session: Session,
     *,
+    run_date: date,
     market: str,
     context_types: list[str],
     symbols: Iterable[str] | None,
@@ -364,6 +385,7 @@ def _selected_symbols_by_context_type(
 
     return _default_refresh_symbols_by_context_type(
         session,
+        run_date=run_date,
         market=market,
         context_types=context_types,
         errors=errors,
@@ -388,6 +410,7 @@ def _context_fetch_batches(
 def _default_refresh_symbols_by_context_type(
     session: Session,
     *,
+    run_date: date,
     market: str,
     context_types: list[str],
     errors: list[dict[str, Any]],
@@ -401,7 +424,35 @@ def _default_refresh_symbols_by_context_type(
         context_type: _ordered_unique(latest_symbols)
         for context_type in context_types
     }
+    if market == "TW" and "weekly_major_holders" in symbols_by_context_type:
+        liquid_symbols = _collect_symbols(
+            errors,
+            source="taiwan_daily_bars",
+            getter=lambda: _liquid_weekly_symbols(session, run_date=run_date),
+        )
+        symbols_by_context_type["weekly_major_holders"] = _ordered_unique([*latest_symbols, *liquid_symbols])
     return symbols_by_context_type
+
+
+def _liquid_weekly_symbols(session: Session, *, run_date: date) -> list[str]:
+    from ai_stock_sentinel.daily_radar.local_selection_signals import recent_final_bars
+
+    bar = TaiwanDailyBar
+    if not inspect(session.connection()).has_table(bar.__tablename__):
+        return []
+    # Sunday refreshes use the last twenty archived trading dates. Missing
+    # amounts, duplicate dates and short histories cannot qualify via AVG.
+    statement = (
+        recent_final_bars(bar.symbol, run_date=run_date, days=20)
+        .group_by(bar.symbol)
+        .having(func.count() == 20, func.count(bar.trade_date.distinct()) == 20,
+                func.count(bar.amount) == 20, func.avg(bar.amount) >= 30_000_000)
+        .order_by(bar.symbol)
+    )
+    return [
+        symbol for symbol in session.scalars(statement)
+        if is_supported_taiwan_symbol(symbol) and is_daily_radar_supported_symbol(symbol)
+    ]
 
 
 def build_background_context_labels(

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from ai_stock_sentinel.daily_radar.pool import pool_summary
 
 
@@ -33,6 +35,15 @@ def test_summary_separates_missing_data_eligibility_signals_and_limit():
     assert summary["unclassified_record_count"] == 0
     assert summary["reason_counts"]["low_liquidity"] == 2
     assert summary["population_scope"] == "scored_raw_records"
+
+
+def test_fundamental_loss_counts_as_signal_filtered_and_comparable():
+    summary = pool_summary(SimpleNamespace(
+        universe_count=1, candidates=[candidate("2330.TW", reasons=["fundamental_loss"])], errors=[],
+    ))
+    assert summary["state_counts"]["signal_filtered"] == 1
+    assert summary["comparable_shadow_count"] == 1
+    assert summary["unclassified_record_count"] == 0
 
 
 def test_historical_unknowns_and_duplicates_do_not_become_qualified_candidates():
@@ -111,12 +122,49 @@ def test_discovery_summary_is_frozen_allowlisted_and_bound_to_run_date():
     audit["scanned_symbol_count"] = 9999
     summary = pool_summary(run)["discovery_summary"]
     assert summary["scanned_symbol_count"] == 1800
+    assert summary["track_counts"] == {"market_trend": 30}
     assert summary["excluded_reason_counts"] == {"history_gap": 1}
     assert "DO_NOT_EXPOSE" not in str(summary) and "PRIVATE.TW" not in str(summary)
     old = candidate("2317.TW", selected=True)
     run.candidates = [old]
     freeze_discovery_summary(run, audit | {"run_date": "2026-06-02"})
     assert pool_summary(run)["discovery_summary"] is None
+
+
+def test_discovery_summary_freezes_all_four_price_tracks_without_institutional_details():
+    from datetime import date
+    from ai_stock_sentinel.daily_radar.pool import freeze_discovery_summary
+
+    run = SimpleNamespace(run_date=date(2026, 6, 1), candidates=[candidate("2330.TW", selected=True)],
+                          universe_count=1, errors=[])
+    counts = {"market_trend": 40, "market_price_volume": 37,
+              "market_bottoming_squeeze": 35, "market_support_retest": 0}
+    audit = {"run_date": str(run.run_date), "scanned_symbol_count": 1800, "eligible_symbol_count": 120,
+             "discovered_symbol_count": 90, "track_counts": counts | {"trust_scaled_accumulation": 27, "other": 1}}
+    freeze_discovery_summary(run, audit)
+    audit["track_counts"]["market_support_retest"] = 30
+    summary = pool_summary(run)["discovery_summary"]
+    assert summary["version"] == "candidate-pool-discovery-v1"
+    assert summary["track_counts"] == counts
+
+
+@pytest.mark.parametrize("price_hits", [0, 1], ids=["trust-only", "same-symbol-on-both-tracks"])
+def test_discovery_summary_counts_early_trust_without_double_counting_symbols(price_hits):
+    from datetime import date
+    from ai_stock_sentinel.daily_radar.pool import freeze_discovery_summary
+
+    run = SimpleNamespace(run_date=date(2026, 6, 1), candidates=[candidate("2330.TW", selected=True)],
+                          universe_count=1, errors=[])
+    counts = {"market_support_retest": price_hits, "trust_early_accumulation": 1}
+    audit = {"run_date": str(run.run_date), "scanned_symbol_count": 1, "eligible_symbol_count": 1,
+             "discovered_symbol_count": 1, "track_counts": counts | {"other": 1},
+             "trust_early_accumulation": {"status": "completed", "track_counts": {"trust_early_accumulation": 1}}}
+    freeze_discovery_summary(run, audit)
+    summary = pool_summary(run)["discovery_summary"]
+    assert summary["version"] == "candidate-pool-discovery-v1"
+    assert summary["discovered_symbol_count"] == 1
+    assert summary["track_counts"] == counts
+    assert "trust_early_accumulation" not in summary
 
 
 def test_score_change_requires_complete_matching_strategy_versions():

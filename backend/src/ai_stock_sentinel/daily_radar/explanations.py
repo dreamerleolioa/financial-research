@@ -92,8 +92,14 @@ def _evidence_points(
     score_breakdown: Mapping[str, Any],
     input_snapshot: Mapping[str, Any],
 ) -> list[str]:
-    evidence: list[str] = []
-    for rule in matched_rules[:2]:
+    selection_codes = score_breakdown.get("selection_rule_codes")
+    codes = set(selection_codes) if isinstance(selection_codes, list) else set()
+    evidence = _selection_evidence(codes, input_snapshot)
+    for rule in matched_rules:
+        if len(evidence) >= 2:
+            break
+        if rule.get("rule_id") in codes and evidence:
+            continue
         label = str(rule.get("label") or rule.get("rule_id") or "規則命中")
         details = _mapping(rule.get("details"))
         score_detail = _detail_number(details, "score")
@@ -138,6 +144,49 @@ def _evidence_points(
         evidence.append(item)
 
     return _dedupe(evidence)[:5]
+
+
+def _selection_evidence(codes: set[str], input_snapshot: Mapping[str, Any]) -> list[str]:
+    """Use scored evidence only, so a stale or ablated input cannot explain the score."""
+    if not codes or not _mapping(input_snapshot.get("selection_signals")):
+        return []
+    business = []
+    if "risk_valuation_overheated" in codes:
+        business.append("估值偏高且短線乖離擴大")
+    if "cross_confirmation_fundamental_growth" in codes:
+        business.append("近期獲利呈現成長")
+
+    flow = []
+    if codes & {"risk_active_etf_exit", "institutional_active_etf_exit"}:
+        flow.append("多檔主動式 ETF 同步減持")
+    elif "institutional_active_etf_consensus" in codes:
+        flow.append("多檔主動式 ETF 同步增持")
+    elif "institutional_active_etf_new_entry" in codes:
+        flow.append("主動式 ETF 新增持股")
+    elif "cross_confirmation_active_etf" in codes:
+        flow.append("主動式 ETF 持股增加")
+    if "institutional_major_holders_distributing" in codes:
+        flow.append("大戶持股比重下降")
+    elif "institutional_major_holders_rising" in codes:
+        flow.append("大戶持股集中度偏強")
+    if "risk_lending_pressure" in codes:
+        flow.append("借券壓力偏高且收盤仍低於壓力區")
+
+    structure = []
+    if codes & {"support_retest_avwap_support", "price_volume_avwap_reclaim"}:
+        structure.append("收盤守在錨定均價（AVWAP）附近")
+    if "cross_confirmation_peer_strength" in codes:
+        structure.append("近 20 日相對同市場或同產業的表現偏強")
+    if codes & {"price_volume_volatility_squeeze_breakout", "bottoming_volatility_squeeze"}:
+        structure.append("波動收斂後收盤回升")
+    if "price_volume_slope_aligned" in codes:
+        structure.append("MA20 與 MACD 柱狀體斜率同步為正")
+    elif "bottoming_momentum_slope_turning" in codes:
+        structure.append("MACD 柱狀體斜率為正")
+
+    return [f"{label}：{'，'.join(items)}。" for label, items in (
+        ("基本面", business), ("籌碼觀察", flow), ("價格與動能", structure),
+    ) if items]
 
 
 def _input_evidence(input_snapshot: Mapping[str, Any]) -> list[str]:

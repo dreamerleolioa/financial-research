@@ -19,12 +19,48 @@ from ai_stock_sentinel.daily_radar.institutional_universe_provider import (
     _request_payload_with_deadline,
 )
 from ai_stock_sentinel.daily_radar.universe import (
+    DailyRadarUniverseEntry,
     InstitutionalLeaderRow,
+    TRACK_PRIORITY,
     _reversal_metrics,
+    allocate_universe,
     is_daily_radar_supported_symbol,
     select_daily_radar_universe,
     select_dual_track_universe,
 )
+
+
+def test_discovery_tracks_share_the_250_seats_with_existing_tracks() -> None:
+    new_tracks = {"market_bottoming_squeeze", "market_support_retest", "trust_early_accumulation"}
+    assert new_tracks <= set(TRACK_PRIORITY)
+    entries = [
+        DailyRadarUniverseEntry(
+            symbol=f"{1000 + i * 30 + rank}.TW", rank=rank, primary_track=track, tracks=(track,),
+        )
+        for i, track in enumerate(TRACK_PRIORITY)
+        for rank in range(1, 31)
+    ]
+    assert len(entries) > 300
+    selected = allocate_universe(entries, max_symbols=250)
+    assert len(selected) == len({row.symbol for row in selected}) == 250
+    assert [row.primary_track for row in selected[:len(TRACK_PRIORITY)]] == list(TRACK_PRIORITY)
+    assert [row.rank for row in selected] == list(range(1, 251))
+
+
+def test_early_setup_tracks_and_discovery_only_scoring_fields() -> None:
+    from ai_stock_sentinel.daily_radar.data_quality import missing_scoring_fields
+    from ai_stock_sentinel.daily_radar.universe import EARLY_SETUP_UNIVERSE_TRACKS
+
+    assert EARLY_SETUP_UNIVERSE_TRACKS == frozenset({
+        "market_bottoming_squeeze", "market_support_retest", "reversal", "support_retake",
+        "trust_early_accumulation", "trust_same_day", "trust_recent_accumulation", "trust_scaled_accumulation",
+    })
+    for track in ("market_bottoming_squeeze", "market_support_retest", "trust_early_accumulation"):
+        missing = missing_scoring_fields(
+            ohlcv={}, indicators={}, margin={},
+            institutional_flow={"universe_primary_track": track, "flow_state": "buying"},
+        )
+        assert not any(field.startswith("institutional_flow.") for field in missing)
 
 
 @dataclass

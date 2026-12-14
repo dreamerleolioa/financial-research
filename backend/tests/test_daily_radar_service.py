@@ -128,8 +128,16 @@ def test_run_daily_radar_orchestrates_fixture_prefilter_scoring_explanations_and
     assert first.data_dates["market_index"] == "2026-05-29"
 
 
-def test_run_daily_radar_marks_stale_data_when_no_fresh_candidate_can_be_persisted(db_session: Session) -> None:
-    stale_record = load_daily_radar_fixture_records(FIXTURE_DIR)[4]
+@pytest.mark.parametrize(("turnover", "reasons"), [
+    (None, ["stale_core_data"]),  # Fixture estimate is 298.41 million, above the general threshold.
+    (149.99, ["low_liquidity", "stale_core_data"]),
+])
+def test_run_daily_radar_marks_stale_data_when_no_fresh_candidate_can_be_persisted(
+    db_session: Session, turnover: float | None, reasons: list[str],
+) -> None:
+    stale_record = _joined_record("1101.TW")
+    if turnover is not None:
+        stale_record["ohlcv"]["avg_turnover_value_million"] = turnover
 
     run = run_daily_radar(
         date(2026, 5, 29),
@@ -147,7 +155,7 @@ def test_run_daily_radar_marks_stale_data_when_no_fresh_candidate_can_be_persist
         {
             "code": "prefilter_stale_data",
             "symbol": "1101.TW",
-            "reasons": ["low_liquidity", "stale_core_data"],
+            "reasons": reasons,
         }
     ]
 
@@ -350,8 +358,8 @@ def test_run_daily_radar_persists_relative_strength_version_and_replayable_evide
     relative_strength = candidate.score_breakdown["relative_strength"]
     evidence = candidate.input_snapshot["evidence"][0]
 
-    assert candidate.score_breakdown["scoring_version"] == "daily-radar-scoring-v2.7"
-    assert candidate.score_breakdown["rule_version"] == "daily-radar-rules-v2.6"
+    assert candidate.score_breakdown["scoring_version"] == "daily-radar-scoring-v3.0"
+    assert candidate.score_breakdown["rule_version"] == "daily-radar-rules-v3.0"
     assert relative_strength["benchmark_symbol"] == "TAIEX"
     assert relative_strength["lookback_days"] == 20
     assert relative_strength["relative_value"] > 0

@@ -138,6 +138,13 @@ def _run_daily_radar_with_session(
         else:
             active_market_context = {}
         canonical_records, duplicate_symbols = _deduplicate_records(loaded_records)
+        if not allow_fixture_fallback and phase1_contexts is None:
+            from ai_stock_sentinel.daily_radar.input_manifests import collect_selection_inputs
+
+            canonical_records, phase1_contexts = collect_selection_inputs(
+                session, run_date=run_date, market=market, records=canonical_records,
+                background_contexts=background_contexts_by_symbol,
+            )
         canonical_records = [record | {"medium_term_context": build_medium_term_context(record, active_market_context)}
                              for record in canonical_records]
         prefilter_batch = run_stage1_prefilter_with_shadow(

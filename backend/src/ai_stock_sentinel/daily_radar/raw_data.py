@@ -1009,6 +1009,8 @@ def _daily_radar_indicators_from_profile(
         "kd_k": technical_indicators.get("kd_k"),
         "kd_d": technical_indicators.get("kd_d"),
         "atr14": technical_indicators.get("atr"),
+        "atr_pct_percentile_60d": technical_indicators.get("atr_pct_percentile_60d"),
+        "bollinger_bandwidth_percentile_60d": technical_indicators.get("bollinger_bandwidth_percentile_60d"),
         "support": support,
         "resistance": resistance,
         "support_level": support,

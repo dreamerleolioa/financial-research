@@ -88,6 +88,15 @@ def _entry(
     )
 
 
+def _selection_entry(
+    code: str, description: str, group: str, tier: RuleTier = "confirming_evidence",
+) -> RuleRegistryEntry:
+    return _entry(
+        code, description, tier, "daily_radar.scoring",
+        ablation_group=group, first_version="daily-radar-rules-v3.0",
+    )
+
+
 RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
     entry.rule_code: entry
     for entry in [
@@ -156,6 +165,23 @@ RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
         _entry("freshness_bonus", "核心資料新鮮度加分。", "risk_modifier", "daily_radar.scoring", ablation_group="market_regime_penalty"),
         _entry("freshness_data_gap_penalty", "資料缺口扣分。", "risk_modifier", "daily_radar.scoring", ablation_group="market_regime_penalty"),
         _entry("relative_strength", "相對大盤強弱分數。", "confirming_evidence", "daily_radar.scoring", ablation_group="relative_strength"),
+        _selection_entry("price_volume_volatility_squeeze_breakout", "波動收斂後放量站上 MA20。", "volatility_and_slope", "driver"),
+        _selection_entry("price_volume_slope_aligned", "MA20 與 MACD 柱狀體斜率同步為正。", "volatility_and_slope"),
+        _selection_entry("bottoming_volatility_squeeze", "低波動區間收盤回升。", "volatility_and_slope", "driver"),
+        _selection_entry("bottoming_momentum_slope_turning", "MACD 柱狀體斜率轉強。", "volatility_and_slope"),
+        _selection_entry("support_retest_avwap_support", "回測時收盤守在錨定均價附近。", "avwap_structure"),
+        _selection_entry("price_volume_avwap_reclaim", "量價結構獲錨定均價支持。", "avwap_structure"),
+        _selection_entry("institutional_active_etf_consensus", "多檔主動式 ETF 同步增持。", "active_etf_consensus"),
+        _selection_entry("institutional_active_etf_new_entry", "主動式 ETF 新增持股。", "active_etf_consensus"),
+        _selection_entry("institutional_active_etf_exit", "多檔主動式 ETF 同步減持。", "active_etf_consensus", "risk_modifier"),
+        _selection_entry("institutional_major_holders_rising", "大戶持股集中度偏強。", "major_holders_and_lending"),
+        _selection_entry("institutional_major_holders_distributing", "大戶持股比重下降。", "major_holders_and_lending", "risk_modifier"),
+        _selection_entry("cross_confirmation_fundamental_growth", "獲利成長提供交叉確認。", "fundamental_signals"),
+        _selection_entry("cross_confirmation_active_etf", "主動式 ETF 持股增加提供交叉確認。", "active_etf_consensus"),
+        _selection_entry("cross_confirmation_peer_strength", "同市場或同產業相對表現偏強。", "peer_strength"),
+        _selection_entry("risk_valuation_overheated", "估值偏高且短線乖離擴大。", "fundamental_signals", "risk_modifier"),
+        _selection_entry("risk_lending_pressure", "借券壓力偏高且收盤仍低於壓力區。", "major_holders_and_lending", "risk_modifier"),
+        _selection_entry("risk_active_etf_exit", "主動式 ETF 同步減持風險。", "active_etf_consensus", "risk_modifier"),
         _entry("news_sentiment_context", "新聞情緒目前僅作背景脈絡。", "context_only", "daily_radar.explanations", "insufficient_sample", ablation_group="news_sentiment"),
         _entry("fundamental_valuation_context", "基本面估值目前僅作背景脈絡。", "context_only", "daily_radar.explanations", "insufficient_sample", ablation_group="fundamental_valuation"),
     ]
