@@ -252,6 +252,7 @@ FUNDAMENTAL_PROVIDER_MODE="finmind_only"             # finmind_only | official_c
 | Secret   | `DAILY_RADAR_API_BASE_URL`   | 一般分析 forward validation 與月度 calibration workflow 呼叫的後端 URL |
 | Secret   | `DAILY_RADAR_INTERNAL_TOKEN` | Daily Radar workflow 呼叫內部 API 的 Bearer token |
 | Secret   | `CALIBRATION_REPORT_PASSPHRASE` | 月度 production calibration artifact 的 AES-256 對稱加密密碼 |
+| Secret   | `DISCORD_WEBHOOK_URL`        | 可選。月度 calibration workflow 成功或失敗時發送 Discord 純文字提醒，未設定時略過推播 |
 | Variable | `VITE_API_URL`               | 前端 build 時注入後端 URL                         |
 | Variable | `VITE_GOOGLE_CLIENT_ID`      | 前端 Google OAuth client ID                       |
 

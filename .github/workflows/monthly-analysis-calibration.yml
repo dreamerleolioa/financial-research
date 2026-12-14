@@ -180,3 +180,85 @@ jobs:
           path: artifacts/*.tar.gz.gpg
           if-no-files-found: error
           retention-days: 30
+
+      - name: Notify Discord on calibration outcome
+        if: ${{ always() && !cancelled() }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          JOB_STATUS: ${{ job.status }}
+          REPORT_MONTH: ${{ steps.context.outputs.report_month }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timedelta
+          from urllib.error import HTTPError
+          from zoneinfo import ZoneInfo
+
+          webhook = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook:
+              print("DISCORD_WEBHOOK_URL is not configured; skipping Discord notification.")
+              raise SystemExit(0)
+
+          try:
+              parsed = urllib.parse.urlparse(webhook)
+              valid = (
+                  parsed.scheme == "https"
+                  and parsed.username is None and parsed.password is None
+                  and parsed.port in (None, 443)
+                  and (parsed.hostname or "").lower() in {
+                      "discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"
+                  }
+                  and re.fullmatch(r"/api/(?:v\d+/)?webhooks/[0-9]+/[A-Za-z0-9._-]+/?", parsed.path)
+              )
+          except ValueError:
+              valid = False
+          if not valid:
+              print("Invalid DISCORD_WEBHOOK_URL; expected an official Discord HTTPS webhook URL.")
+              raise SystemExit(1)
+
+          report_month = os.environ["REPORT_MONTH"].strip()
+          run_url = os.environ["RUN_URL"]
+          if os.environ["JOB_STATUS"].strip().lower() == "success" and report_month:
+              expires_on = (datetime.now(ZoneInfo("Asia/Taipei")).date() + timedelta(days=30)).isoformat()
+              artifact_name = f"analysis-calibration-{report_month}"
+              content = (
+                  f"📊 [Daily Radar] {report_month} 月度校準報表已產出（{artifact_name}），"
+                  f"請於 {expires_on} 前至 GitHub Actions 下載保存：{run_url}"
+              )
+          else:
+              month_label = report_month or "（未解析月份）"
+              content = (
+                  f"⚠️ [Daily Radar] {month_label} 月度校準報表執行失敗，"
+                  f"請至 GitHub Actions 檢視並補跑：{run_url}"
+              )
+
+          try:
+              request = urllib.request.Request(
+                  webhook,
+                  data=json.dumps({"content": content}, ensure_ascii=False).encode("utf-8"),
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "ai-stock-sentinel-calibration-notifier/1.0",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  if not 200 <= response.status < 300:
+                      print(f"Discord notification failed: HTTP {response.status}")
+                      raise SystemExit(1)
+          except HTTPError as exc:
+              print(f"Discord notification failed: HTTP {exc.code}")
+              raise SystemExit(1)
+          except Exception as exc:
+              # URLError and other transport errors may include the webhook URL.
+              print(f"Discord notification failed: {type(exc).__name__}")
+              raise SystemExit(1)
+          print("Discord notification sent.")
+          PY
