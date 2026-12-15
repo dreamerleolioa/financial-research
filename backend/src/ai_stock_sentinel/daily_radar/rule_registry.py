@@ -90,10 +90,11 @@ def _entry(
 
 def _selection_entry(
     code: str, description: str, group: str, tier: RuleTier = "confirming_evidence",
+    *, first_version: str = "daily-radar-rules-v3.0",
 ) -> RuleRegistryEntry:
     return _entry(
         code, description, tier, "daily_radar.scoring",
-        ablation_group=group, first_version="daily-radar-rules-v3.0",
+        ablation_group=group, first_version=first_version,
     )
 
 
@@ -122,6 +123,8 @@ RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
         _entry("institutional_not_overextended", "法人累積時價格未過度延伸。", "risk_modifier", "daily_radar.scoring", ablation_group="market_regime_penalty"),
         _entry("institutional_margin_contained", "法人累積時融資變化溫和。", "risk_modifier", "daily_radar.scoring", ablation_group="margin_related_risk_labels"),
         _entry("institutional_close_below_open", "法人累積但收盤轉弱。", "risk_modifier", "daily_radar.scoring", ablation_group="institutional_flow"),
+        _selection_entry("institutional_single_day_upper_wick_risk", "法人僅單日買超且留明顯上影線，留意短線隔日沖壓力。",
+                         "institutional_flow", "risk_modifier", first_version="daily-radar-rules-v3.1"),
         _entry("price_volume_expanded_participation", "成交量明顯高於二十日均量。", "driver", "daily_radar.scoring", ablation_group="obv"),
         _entry("price_volume_constructive_participation", "成交量溫和放大。", "confirming_evidence", "daily_radar.scoring", ablation_group="obv"),
         _entry("price_volume_near_range_high", "收盤接近整理區上緣。", "driver", "daily_radar.scoring", ablation_group="donchian"),
@@ -156,6 +159,8 @@ RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
         _entry("risk_label_flow_conflict", "法人方向分歧風險。", "risk_modifier", "daily_radar.scoring", ablation_group="institutional_flow"),
         _entry("risk_label_margin_crowding", "融資籌碼擁擠風險。", "risk_modifier", "daily_radar.scoring", ablation_group="margin_related_risk_labels"),
         _entry("risk_label_market_weakness", "大盤背景轉弱風險。", "risk_modifier", "daily_radar.scoring", ablation_group="market_regime_penalty"),
+        _selection_entry("risk_market_breadth_divergence", "指數與市場廣度背離，中小型股承壓。",
+                         "market_regime_penalty", "risk_modifier", first_version="daily-radar-rules-v3.1"),
         _entry("risk_label_data_gap", "資料完整度或時效不足風險。", "risk_modifier", "daily_radar.scoring", ablation_group="market_regime_penalty"),
         _entry("cross_confirmation_institutional_flow", "籌碼交叉確認。", "confirming_evidence", "daily_radar.scoring", ablation_group="institutional_flow"),
         _entry("cross_confirmation_price_volume", "量價交叉確認。", "confirming_evidence", "daily_radar.scoring", ablation_group="obv"),
@@ -177,9 +182,13 @@ RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
         _selection_entry("institutional_major_holders_rising", "大戶持股集中度偏強。", "major_holders_and_lending"),
         _selection_entry("institutional_major_holders_distributing", "大戶持股比重下降。", "major_holders_and_lending", "risk_modifier"),
         _selection_entry("cross_confirmation_fundamental_growth", "獲利成長提供交叉確認。", "fundamental_signals"),
+        _selection_entry("cross_confirmation_monthly_revenue_momentum", "月營收成長加速或年增強勁。",
+                         "fundamental_signals", first_version="daily-radar-rules-v3.1"),
         _selection_entry("cross_confirmation_active_etf", "主動式 ETF 持股增加提供交叉確認。", "active_etf_consensus"),
         _selection_entry("cross_confirmation_peer_strength", "同市場或同產業相對表現偏強。", "peer_strength"),
         _selection_entry("risk_valuation_overheated", "估值偏高且短線乖離擴大。", "fundamental_signals", "risk_modifier"),
+        _selection_entry("risk_core_operating_loss_or_revenue_slump", "本業未獲利但稅後有盈餘，或月營收年減達 20%。",
+                         "fundamental_signals", "risk_modifier", first_version="daily-radar-rules-v3.1"),
         _selection_entry("risk_lending_pressure", "借券壓力偏高且收盤仍低於壓力區。", "major_holders_and_lending", "risk_modifier"),
         _selection_entry("risk_active_etf_exit", "主動式 ETF 同步減持風險。", "active_etf_consensus", "risk_modifier"),
         _entry("news_sentiment_context", "新聞情緒目前僅作背景脈絡。", "context_only", "daily_radar.explanations", "insufficient_sample", ablation_group="news_sentiment"),

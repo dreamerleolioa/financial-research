@@ -126,7 +126,12 @@ def test_local_selection_reaches_prefilter_scoring_and_projection(db, prepared, 
     assert score_daily_radar_record(replay["record"], market_context=replay["market_context"],
         prefilter_result=replay["prefilter_result"])["score_breakdown"] == breakdown
     if snapshots:
-        frozen = _manifest(db, run_id).payload["inputs"]["records"]
+        inputs = _manifest(db, run_id).payload["inputs"]
+        assert inputs["versions"] == {
+            "scoring": "daily-radar-scoring-v3.1", "rules": "daily-radar-rules-v3.1",
+            "config": "daily-radar-scoring-config-v3", "selection": "quality-selection-v2",
+        }
+        frozen = inputs["records"]
         assert {r["symbol"]: r["selection_signals"] for r in frozen} == {
             s: c.input_snapshot["replay_input"]["record"]["selection_signals"] for s, c in candidates.items()}
 
@@ -134,8 +139,8 @@ def test_local_selection_reaches_prefilter_scoring_and_projection(db, prepared, 
     assert snapshot["ohlcv"]["close"] == 106
     assert [snapshot["indicators"][k] for k in ("support_level", "resistance_level", "ma20", "ma60")] == [
         95, 110, 101, 96]
-    assert snapshot["versions"] == {"scoring_version": "daily-radar-scoring-v3.0",
-        "rule_version": "daily-radar-rules-v3.0", "config_version": "daily-radar-scoring-config-v3"}
+    assert snapshot["versions"] == {"scoring_version": "daily-radar-scoring-v3.1",
+        "rule_version": "daily-radar-rules-v3.1", "config_version": "daily-radar-scoring-config-v3"}
     assert snapshot["selection_version"] == "quality-selection-v2"
     assert snapshot["market_context"]["regime"] == breakdown["market_context"]["details"]["regime"] == "constructive"
     assert replay["market_context"]["benchmark"]["symbol"] == "TAIEX"

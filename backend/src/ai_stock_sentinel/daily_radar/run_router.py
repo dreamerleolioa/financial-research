@@ -30,7 +30,8 @@ from ai_stock_sentinel.daily_radar.dependencies import (
     get_daily_radar_universe_provider,
     get_phase1_avwap_daily_price_provider,
 )
-from ai_stock_sentinel.daily_radar.market_context import MarketIndexContextProvider
+from ai_stock_sentinel.daily_radar.discord_digest import notify_discord
+from ai_stock_sentinel.daily_radar.market_context import MarketIndexContextProvider, with_taiwan_market_breadth
 from ai_stock_sentinel.daily_radar.price_acceptance import current_signal_bars
 from ai_stock_sentinel.daily_radar.pipeline_support import (
     _capped_daily_radar_universe,
@@ -59,6 +60,7 @@ from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarRefreshStepRequest,
     DailyRadarRunRequest,
     DailyRadarRunTriggerResponse,
+    DiscordDigestRequest,
 )
 from ai_stock_sentinel.daily_radar.service import run_daily_radar
 from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
@@ -74,6 +76,17 @@ router = APIRouter()
 
 
 logger = logging.getLogger(__name__)
+
+
+@router.post(
+    "/internal/daily-radar/notify-discord",
+    dependencies=[Depends(require_daily_radar_internal_auth)],
+)
+def notify_discord_endpoint(payload: DiscordDigestRequest, db: Session = Depends(get_db)) -> dict:
+    return notify_discord(
+        db, market=payload.market, run_date=payload.run_date, force=payload.force,
+        webhook_url=payload.webhook_url.get_secret_value() if payload.webhook_url else None,
+    )
 
 
 @router.post(
@@ -271,6 +284,7 @@ def run_daily_radar_endpoint(
         signal_anchors = _require_official_signal_prices(db, cache_rows, market=market, run_date=run_date)
         if market == "TW":
             attach_official_turnover(db, cache_rows, run_date=run_date)
+        market_context = with_taiwan_market_breadth(db, market_context, run_date=run_date, market=market)
         failure_stage = "daily_radar_service"
         run = run_daily_radar(
             run_date,

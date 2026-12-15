@@ -1225,6 +1225,31 @@ def test_daily_radar_refresh_market_context_fails_closed_and_blocks_scoring(
     assert scoring.json()["detail"]["incomplete_steps"] == ["refresh-market-context"]
 
 
+def test_refresh_market_context_freezes_exchange_breadth(monkeypatch, daily_radar_db_session):
+    day = date(2026, 5, 29)
+    prepared = DailyRadarPreparedRun(
+        run_date=day, market="TW", selected_symbols=["2330.TW"], universe=[], symbol_count=1,
+    )
+    daily_radar_db_session.add(prepared)
+    for lag in range(20):
+        _persist_exploration_bar(daily_radar_db_session, "6488.TWO", day - timedelta(days=lag), lag)
+    daily_radar_db_session.commit()
+    client = _api_client(monkeypatch, daily_radar_db_session,
+                         market_context_provider=FakeMarketIndexContextProvider(_market_context()))
+    try:
+        response = client.post("/internal/daily-radar/refresh-market-context",
+                               json={"run_date": str(day), "market": "TW"},
+                               headers={"Authorization": "Bearer test-token"})
+    finally:
+        _clear_daily_radar_api_overrides()
+    assert response.json()["status"] == "completed"
+    daily_radar_db_session.refresh(prepared)
+    market = prepared.market_context["market"]
+    assert market["breadth"]["TWO"]["pct_above_ma20"] == 0
+    assert market["index_breadth_divergence"] is True
+    assert "index_breadth_divergence" in market["market_risk_flags"]
+
+
 def test_daily_radar_refresh_market_context_preserves_valid_existing_context_on_outage(
     monkeypatch,
     daily_radar_db_session: Session,
@@ -1318,6 +1343,7 @@ def test_daily_radar_one_shot_run_persists_discovery_audit(monkeypatch, daily_ra
     run = daily_radar_db_session.get(DailyRadarRun, response.json()["run_id"])
     assert all("peer_strength" in c.input_snapshot["replay_input"]["record"]["selection_signals"]
                for c in run.candidates)
+    assert public_run_response(run, bucket=None, limit=1).market_context["breadth"]["all"]["ma60_sample_count"] == 3
     summary = public_run_response(run, bucket=None, limit=1).pool_summary.discovery_summary
     assert summary is not None
     assert summary.run_date == day
@@ -2686,14 +2712,21 @@ def test_daily_radar_repair_workflow_refreshes_ohlcv_before_avwap_scoring_and_ma
     )
 
 
-@pytest.mark.parametrize('failed_step,failure_kind', [
-    ('', ''), ('refresh-full-margin', 'payload'), ('refresh-ohlcv', 'payload'),
-    ('refresh-avwap', 'http'), ('run-scoring', 'http'),
-    ('refresh-ohlcv', 'transport'), ('refresh-managed-raw-data', 'payload'),
-    ('validation', 'payload'),
+@pytest.mark.parametrize('failed_step,failure_kind,exit_code,completed,notifiable', [
+    ('', '', 0, True, True),
+    ('refresh-full-margin', 'payload', 1, False, False),
+    ('refresh-ohlcv', 'payload', 1, False, False),
+    ('refresh-avwap', 'http', 1, True, True),
+    ('run-scoring', 'http', 1, False, False),
+    ('run-scoring', 'stale', 0, True, False),
+    ('run-scoring', 'wrong_date', 0, True, False),
+    ('run-scoring', 'wrong_market', 0, True, False),
+    ('refresh-ohlcv', 'transport', 1, False, False),
+    ('refresh-managed-raw-data', 'payload', 1, True, True),
+    ('validation', 'payload', 0, True, True),
 ])
 def test_repair_shell_recovers_independent_steps_and_preserves_failure(
-    tmp_path, failed_step, failure_kind,
+    tmp_path, failed_step, failure_kind, exit_code, completed, notifiable,
 ):
     import os
     import json
@@ -2702,11 +2735,14 @@ def test_repair_shell_recovers_independent_steps_and_preserves_failure(
     from types import SimpleNamespace
     import yaml
     workflow = yaml.safe_load((Path(__file__).parents[2] / '.github/workflows/daily-radar.yml').read_text())
-    script = next(step['run'] for step in workflow['jobs']['repair-avwap-and-rescore']['steps'] if 'run' in step)
+    steps = workflow['jobs']['repair-avwap-and-rescore']['steps']
+    repair = next(step for step in steps if 'run' in step)
+    script = repair['run']
     # 執行真正的 workflow shell；所有 HTTP 都在本機替換，無憑證與網路存取。
     mock_curl = r'''
 curl() {
     local endpoint="" output="" step="" status=completed http=200
+    local day=2026-09-15 market_field=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -o) output="$2"; shift 2 ;;
@@ -2721,13 +2757,18 @@ curl() {
             payload) status=failed ;;
             http) http=503 ;;
             transport) return 7 ;;
+            stale) status=stale_data ;;
+            wrong_date) day=2026-09-14 ;;
+            wrong_market) market_field=',"market":"US"' ;;
         esac
     fi
-    printf '{"status":"%s","run_date":"2026-09-15","missing_record_count":0}' "$status" > "$output"
+    printf '{"status":"%s","run_date":"%s","missing_record_count":0%s}' "$status" "$day" "$market_field" > "$output"
     printf '%s' "$http"
 }
 '''
-    env = {**os.environ, 'ZEABUR_BACKEND_URL': 'https://backend.invalid',
+    output = tmp_path / 'outputs'
+    output.touch()
+    env = {**os.environ, 'ZEABUR_BACKEND_URL': 'https://backend.invalid', 'GITHUB_OUTPUT': str(output),
            'DAILY_RADAR_INTERNAL_TOKEN': 'test-only', 'DAILY_RADAR_RUN_DATE': '2026-09-15',
            'CALL_LOG': str(tmp_path / 'calls'), 'FAILED_STEP': failed_step,
            'FAILURE_KIND': failure_kind, 'TMPDIR': str(tmp_path), 'RUNNER_TEMP': str(tmp_path)}
@@ -2739,7 +2780,13 @@ curl() {
         expected.append('run-scoring')
     expected.append('refresh-managed-raw-data')
     assert calls == expected, result.stdout + result.stderr
-    assert result.returncode == int(bool(failed_step) and failed_step != 'validation'), result.stdout + result.stderr
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    outputs = output.read_text().splitlines()
+    assert ('scoring_repair_completed=true' in outputs) == completed
+    assert ('scoring_repair_notifiable=true' in outputs) == notifiable
+    assert repair['id'] == 'repair'
+    notify = next(step for step in steps if step.get('name') == 'Notify Discord after repair scoring')
+    assert notify['if'] == "always() && steps.repair.outputs.scoring_repair_notifiable == 'true'"
 
 
 def test_daily_radar_refresh_managed_raw_data_covers_recent_analysis_without_exposing_symbols(

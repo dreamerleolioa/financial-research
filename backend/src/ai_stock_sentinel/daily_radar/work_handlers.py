@@ -234,9 +234,10 @@ class WorkHandlers:
         from ai_stock_sentinel.daily_radar.refresh_router import persist_market_context
         self.db.rollback()
         from ai_stock_sentinel.daily_radar.market_context import YFinanceMarketIndexContextProvider
-        provider = YFinanceMarketIndexContextProvider(official_request_getter=self.getter)
+        provider = YFinanceMarketIndexContextProvider(
+            official_request_getter=self.getter, otc_request_getter=self.getter)
         context, _ = self.store.capture_operation(operation='market-index-context',
-            params={'run_date': str(claim.run_date), 'market': 'TW'},
+            params={'run_date': str(claim.run_date), 'market': 'TW', 'otc_dataset': 'TPEX/inx'},
             fetch=lambda: dict(provider.build(run_date=claim.run_date, market='TW')))
         def apply(db):
             result = persist_market_context(db, request=DailyRadarRefreshStepRequest(run_date=claim.run_date),

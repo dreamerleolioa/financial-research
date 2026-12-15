@@ -888,6 +888,35 @@ def test_observation_origin_uses_history_before_requested_range_and_separates_po
         assert snapshots[1]["observation_origin"]["first_seen_date"] == "2026-06-03"
 
 
+def test_v31_starts_a_new_first_observation_for_the_same_stock():
+    from ai_stock_sentinel.daily_radar.observation_validation import observation_report
+    from ai_stock_sentinel.daily_radar.pool_quality import strategy_cohort
+    from ai_stock_sentinel.daily_radar.scoring import RULE_VERSION, SCORING_CONFIG_VERSION, SCORING_VERSION
+
+    engine = _forward_validation_sqlite_engine()
+    Base.metadata.create_all(engine, tables=[DailyRadarRun.__table__, DailyRadarCandidate.__table__])
+    old = {"scoring_version": "daily-radar-scoring-v3.0", "rule_version": "daily-radar-rules-v3.0"}
+    live = {"scoring_version": SCORING_VERSION, "rule_version": RULE_VERSION}
+    with Session(engine) as session:
+        for day, versions in enumerate((old, live, live), start=1):
+            row = _add_candidate(session, _add_run(session, run_date=date(2026, 6, day)))
+            row.input_snapshot = row.input_snapshot | {
+                "versions": versions | {"config_version": SCORING_CONFIG_VERSION},
+                "selection_version": "quality-selection-v2",
+            }
+        session.commit()
+        snapshots = forward_validation_candidates_from_runs(session, market="TW")
+
+    first, changed, repeated = snapshots
+    assert strategy_cohort(first) != strategy_cohort(changed) == strategy_cohort(repeated)
+    assert [s["observation_origin"]["first_seen_date"] for s in snapshots] == [
+        "2026-06-01", "2026-06-02", "2026-06-02",
+    ]
+    report = observation_report(snapshots, [], [5], as_of_date=date(2026, 6, 30))
+    stats = [cohort["windows"]["5"]["all_selected"] for cohort in report["cohorts"]]
+    assert [(s["selected_count"], s["excluded_repeat_count"]) for s in stats] == [(1, 0), (2, 1)]
+
+
 def test_forward_validation_does_not_resurrect_old_candidates_when_latest_public_run_is_empty():
     engine = _forward_validation_sqlite_engine()
     Base.metadata.create_all(engine, tables=[DailyRadarRun.__table__, DailyRadarCandidate.__table__])

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from calendar import monthrange
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from itertools import pairwise
 from math import isfinite
 from statistics import mean, median, stdev
 from typing import Any
@@ -16,6 +20,7 @@ from ai_stock_sentinel.active_etf_holdings.service import _changes_for_snapshots
 from ai_stock_sentinel.clock import TAIPEI_TZ
 from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
 from ai_stock_sentinel.daily_radar.universe import is_daily_radar_supported_tw_stock_id
+from ai_stock_sentinel.data_sources.fundamental.normalizers import official_financial_number
 from ai_stock_sentinel.data_sources.fundamental.official_provider import _periods_are_contiguous
 from ai_stock_sentinel.data_sources.fundamental.repository import (
     LoadedFundamentalPeriod,
@@ -38,6 +43,7 @@ def build_local_selection_signals(
     symbols: Sequence[str],
     run_date: date,
     market: str = "TW",
+    consumer: str = "daily_radar",
     close_by_symbol: Mapping[str, float | None] | None = None,
     background_contexts_by_symbol: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     avwap_contexts_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
@@ -48,15 +54,19 @@ def build_local_selection_signals(
         return {}
     closes = {normalize_taiwan_symbol(k): v for k, v in (close_by_symbol or {}).items()}
     periods = load_latest_fundamental_periods_for_symbols(session, symbols=normalized, as_of_date=run_date)
-    fundamentals = _fundamentals(session, periods, closes, run_date)
+    returns = _returns_20d(session, run_date)
+    peer_symbols = sorted(set(normalized).union(returns))
+    revenues = _latest_monthly_revenue(session, peer_symbols, run_date, consumer=consumer)
+    fundamentals = _fundamentals(session, periods, closes, run_date, revenues)
     etfs = _active_etfs(session, normalized, run_date)
-    chips = _chips(session, normalized, run_date, background_contexts_by_symbol)
+    chips = _chips(session, normalized, run_date, background_contexts_by_symbol, consumer=consumer)
     if avwap_contexts_by_symbol is None:
         avwap_contexts_by_symbol = read_phase1_avwap_contexts_for_daily_radar(
             session, symbols=normalized, data_date=run_date,
         )
     avwaps = {normalize_taiwan_symbol(k): v for k, v in avwap_contexts_by_symbol.items()}
-    peers = _peer_strength(session, normalized, run_date, market)
+    industries = _industries(session, peer_symbols, run_date, consumer=consumer, revenues=revenues)
+    peers = _peer_strength(normalized, market, returns, industries)
     return {
         symbol: {
             "fundamental": fundamentals[symbol],
@@ -95,8 +105,8 @@ def _percentile(ordered: Sequence[float], value: float) -> float:
     return 100 * bisect_right(ordered, value) / len(ordered)
 
 
-def _final_bar_filters(run_date: date):
-    return (
+def final_bars(*columns, run_date: date):
+    return select(*columns).where(
         TaiwanDailyBar.dataset == DEFAULT_MARKET_BAR_DATASET,
         TaiwanDailyBar.trade_date <= run_date,
         TaiwanDailyBar.adjustment_mode == "unadjusted",
@@ -104,12 +114,21 @@ def _final_bar_filters(run_date: date):
     )
 
 
-def recent_final_bars(*columns, run_date: date, days: int):
+def recent_final_bar_dates(*, run_date: date, days: int):
     """Fix the market calendar before checking individual stocks for missing days."""
-    filters = _final_bar_filters(run_date)
-    dates = (select(TaiwanDailyBar.trade_date).where(*filters).distinct()
-             .order_by(TaiwanDailyBar.trade_date.desc()).limit(days))
-    return select(*columns).where(*filters, TaiwanDailyBar.trade_date.in_(dates))
+    return (final_bars(TaiwanDailyBar.trade_date, run_date=run_date).distinct()
+            .order_by(TaiwanDailyBar.trade_date.desc()).limit(days))
+
+
+def recent_final_bars(*columns, run_date: date, days: int):
+    dates = recent_final_bar_dates(run_date=run_date, days=days)
+    return final_bars(*columns, run_date=run_date).where(TaiwanDailyBar.trade_date.in_(dates))
+
+
+def valid_unadjusted_closes(prices: Sequence[Decimal]) -> bool:
+    """Large unadjusted gaps can reflect corporate actions rather than market moves."""
+    return (all(price.is_finite() and price > 0 for price in prices)
+            and all(abs(curr - prev) * 4 < prev for prev, curr in pairwise(prices)))
 
 
 def _ttm(window: list[LoadedFundamentalPeriod]) -> float | None:
@@ -121,11 +140,100 @@ def _ttm(window: list[LoadedFundamentalPeriod]) -> float | None:
     return _number(sum(values))
 
 
+@dataclass(frozen=True)
+class _MonthlyRevenue:
+    as_of_date: date
+    period_end: date
+    payload: Mapping[str, Any]
+
+
+def _applies_to_consumer(consumers: Any, consumer: str) -> bool:
+    return isinstance(consumers, list) and bool({consumer, "*"}.intersection(consumers))
+
+
+def _latest_monthly_revenue(
+    session: Session, symbols: Sequence[str], run_date: date, *, consumer: str,
+) -> dict[str, _MonthlyRevenue]:
+    row = SharedBackgroundContext
+    statement = (
+        select(row.symbol, row.as_of_date, row.payload, row.applicable_consumers)
+        .where(row.symbol.in_(symbols), row.context_type == "monthly_revenue",
+               row.freshness == "fresh", row.as_of_date <= run_date)
+        .order_by(row.symbol, row.as_of_date.desc(), row.id.desc())
+        .execution_options(yield_per=500)
+    )
+    latest: dict[str, _MonthlyRevenue] = {}
+    for symbol, day, payload, consumers in session.execute(statement):
+        if not _applies_to_consumer(consumers, consumer):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        ym = payload.get("revenue_ym")
+        start = _date(f"{ym}-01")
+        if start is None or start.isoformat()[:7] != ym:
+            continue
+        end = start.replace(day=monthrange(start.year, start.month)[1])
+        # Newest revision wins within each month, even after a late older filing.
+        if end > run_date or (symbol in latest and end <= latest[symbol].period_end):
+            continue
+        dates = payload.get("data_dates")
+        if not isinstance(dates, list) or not dates or any((_date(d) or date.max) > run_date for d in dates):
+            continue
+        latest[symbol] = _MonthlyRevenue(day, end, payload)
+    return latest
+
+
+def _revenue_signals(snapshot: _MonthlyRevenue | None, run_date: date) -> dict[str, Any]:
+    payload = snapshot.payload if snapshot else {}
+    available = snapshot is not None and (run_date - snapshot.period_end).days <= 75
+    mom = _number(payload.get("mom_pct"))
+    yoy = _number(payload.get("yoy_pct"))
+    cumulative = _number(payload.get("cumulative_yoy_pct"))
+    return {
+        "revenue_status": "available" if available else "stale" if snapshot else "unavailable",
+        "revenue_as_of_date": snapshot.as_of_date.isoformat() if snapshot else None,
+        "revenue_ym": payload.get("revenue_ym"),
+        "revenue_mom_pct": mom, "revenue_yoy_pct": yoy, "revenue_cumulative_yoy_pct": cumulative,
+        "revenue_accelerating": (
+            available and yoy is not None and yoy > 0 and mom is not None and mom > 0
+            and (cumulative is None or yoy > cumulative)
+        ),
+        "revenue_contracting": available and yoy is not None and yoy <= -20,
+    }
+
+
+def _operating_profit_signals(
+    latest: LoadedFundamentalPeriod | None, *, positive_eps: bool,
+) -> dict[str, Any]:
+    applicability = "unavailable"
+    income = margin = None
+    if latest and latest.industry_schema in {"fh", "basi", "ins", "bd"}:
+        applicability = "not_applicable"
+    elif (
+        latest and latest.availability_quality == "observed"
+        and latest.source_provider not in {"mops_historical", "finmind_bootstrap"}
+        and latest.industry_schema not in {"mops_historical", "mops_historical_eps", "finmind_bootstrap"}
+        and isinstance(latest.raw_payload, Mapping)
+    ):
+        income = official_financial_number(latest.raw_payload.get("營業利益（損失）"))
+        if income is not None:
+            applicability = "applicable"
+            revenue = official_financial_number(latest.raw_payload.get("營業收入"))
+            if revenue is not None and revenue > 0:
+                margin = _number(income / revenue * 100)
+    return {
+        "operating_profit_applicability": applicability,
+        "operating_income": income, "operating_margin_pct": margin,
+        "non_operating_earnings_reliance": positive_eps and income is not None and income <= 0,
+    }
+
+
 def _fundamentals(
     session: Session,
     periods_by_symbol: Mapping[str, list[LoadedFundamentalPeriod]],
     closes: Mapping[str, float | None],
     run_date: date,
+    revenues: Mapping[str, _MonthlyRevenue],
 ) -> dict[str, dict[str, Any]]:
     result = {}
     windows: dict[str, dict[date, float]] = {}
@@ -167,6 +275,10 @@ def _fundamentals(
             "latest_cumulative_eps": cumulative, "latest_quarter_eps": quarter,
             "ttm_eps": ttm, "eps_4q_high": high, "eps_growth_signal": growth,
             "pe_current": pe, "pe_band": "unknown", "pe_percentile": None,
+            **_revenue_signals(revenues.get(symbol), run_date),
+            **_operating_profit_signals(
+                latest, positive_eps=any(value is not None and value > 0 for value in (quarter, cumulative, ttm)),
+            ),
         }
     _attach_pe_bands(session, result, windows, run_date)
     return result
@@ -186,9 +298,8 @@ def _attach_pe_bands(
     prices = {}
     bar = TaiwanDailyBar
     for symbol, day, close in session.execute(
-        select(bar.symbol, bar.trade_date, bar.close).where(
-            *_final_bar_filters(run_date), bar.symbol.in_(windows), bar.trade_date.in_(days),
-        )
+        final_bars(bar.symbol, bar.trade_date, bar.close, run_date=run_date)
+        .where(bar.symbol.in_(windows), bar.trade_date.in_(days))
     ):
         prices[symbol, day] = _number(close) if (symbol, day) not in prices else None
     for symbol, periods in windows.items():
@@ -282,7 +393,9 @@ _HOLDER_DELTAS = {
 }
 
 
-def _stored_chip_contexts(session: Session, symbols: list[str], run_date: date, *, include_lending: bool):
+def _stored_chip_contexts(
+    session: Session, symbols: list[str], run_date: date, *, consumer: str, include_lending: bool,
+):
     row = SharedBackgroundContext
     include = row.context_type == "weekly_major_holders"
     fields = list(_HOLDER_DELTAS)
@@ -300,7 +413,7 @@ def _stored_chip_contexts(session: Session, symbols: list[str], run_date: date, 
         .execution_options(yield_per=500)
     )
     for record in session.execute(statement).mappings():
-        if {"daily_radar", "*"}.intersection(record["applicable_consumers"]):
+        if _applies_to_consumer(record["applicable_consumers"], consumer):
             yield record
 
 
@@ -309,6 +422,8 @@ def _chips(
     symbols: list[str],
     run_date: date,
     supplied: Mapping[str, Sequence[Mapping[str, Any]]] | None,
+    *,
+    consumer: str,
 ) -> dict[str, dict[str, Any]]:
     weekly = defaultdict(dict)
     lending = defaultdict(dict)
@@ -336,7 +451,9 @@ def _chips(
             if context.get("freshness") == "fresh":
                 collect(normalize_taiwan_symbol(key), context.get("context_type"),
                         _date(context.get("as_of_date")), context.get("payload"))
-    for record in _stored_chip_contexts(session, symbols, run_date, include_lending=supplied is None):
+    for record in _stored_chip_contexts(
+        session, symbols, run_date, consumer=consumer, include_lending=supplied is None,
+    ):
         symbol, kind, day = record["symbol"], record["context_type"], record["as_of_date"]
         if kind == "weekly_major_holders" and len(weekly[symbol]) >= 2 and day <= min(weekly[symbol]):
             continue
@@ -416,38 +533,52 @@ def _returns_20d(session: Session, run_date: date) -> dict[str, float]:
         if len(rows) != 21 or len({day for day, _ in rows}) != 21:
             continue
         closes = [close for _, close in rows]
-        if any(not price.is_finite() or price <= 0 for price in closes):
-            continue
-        if any(abs(curr - prev) * 4 >= prev for prev, curr in zip(closes, closes[1:])):
+        if not valid_unadjusted_closes(closes):
             continue
         returns[symbol] = float(closes[-1] / closes[0] - 1)
     return returns
 
 
-def _industries(session: Session, symbols: Sequence[str], run_date: date) -> dict[str, str]:
-    if not symbols:
-        return {}
+def _industries(
+    session: Session, symbols: Sequence[str], run_date: date, *,
+    consumer: str,
+    revenues: Mapping[str, _MonthlyRevenue] | None = None,
+) -> dict[str, str]:
+    if revenues is None:
+        revenues = _latest_monthly_revenue(session, symbols, run_date, consumer=consumer)
+    industries = {}
+    fallback = []
+    for symbol in symbols:
+        revenue = revenues.get(symbol)
+        name = revenue.payload.get("industry_name") if revenue else None
+        if isinstance(name, str) and name.strip() not in {"", "-", "--"}:
+            industries[symbol] = name.strip()
+        else:
+            fallback.append(symbol)
+    if not fallback:
+        return industries
     raw = StockRawData
     industry = func.trim(raw.fundamental["industry"].as_string())
     ranked = (
         select(raw.symbol, industry.label("industry"),
                func.row_number().over(partition_by=raw.symbol, order_by=raw.record_date.desc()).label("n"))
-        .where(raw.symbol.in_(symbols), raw.record_date <= run_date, industry != "")
+        .where(raw.symbol.in_(fallback), raw.record_date <= run_date, industry != "")
         .subquery()
     )
-    return dict(session.execute(select(ranked.c.symbol, ranked.c.industry).where(ranked.c.n == 1)).all())
+    industries.update(session.execute(select(ranked.c.symbol, ranked.c.industry).where(ranked.c.n == 1)).all())
+    return industries
 
 
-def _peer_strength(session: Session, symbols: list[str], run_date: date, market: str) -> dict[str, dict[str, Any]]:
+def _peer_strength(
+    symbols: list[str], market: str, returns: Mapping[str, float], industries: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
     """Returns and excess returns are fractions. Percentiles range from 0 to 100."""
-    returns = _returns_20d(session, run_date)
-    industries = _industries(session, list(returns), run_date)
     markets, groups = defaultdict(list), defaultdict(list)
     for symbol, value in returns.items():
         markets[symbol.split(".")[1]].append(value)
         if symbol in industries:
             groups[industries[symbol]].append(value)
-    for values in markets.values():
+    for values in (*markets.values(), *groups.values()):
         values.sort()
     market_medians = {key: median(values) for key, values in markets.items()}
     industry_medians = {key: median(values) for key, values in groups.items() if len(values) >= 3}
@@ -459,16 +590,20 @@ def _peer_strength(session: Session, symbols: list[str], run_date: date, market:
         value = returns.get(symbol)
         baseline = market_medians.get(exchange)
         industry = industries.get(symbol)
-        group_median = industry_medians.get(industry)
+        group_median = industry_medians.get(industry) if value is not None else None
         result[symbol] = {
             "return_20d": value,
             "market_median_return_20d": baseline, "market_peer_count": len(markets[exchange]),
             "market_excess_return_20d": value - baseline if value is not None else None,
             "market_return_percentile": _percentile(markets[exchange], value) if value is not None else None,
-            "industry_name": industry if group_median is not None else None,
+            "industry_name": industry,
             "industry_median_return_20d": group_median,
             "industry_peer_count": len(groups[industry]) if group_median is not None else None,
             "industry_excess_return_20d": value - group_median if group_median is not None else None,
+            # Stock within its industry, distinct from the industry's rank across industries.
+            "industry_return_percentile": (
+                _percentile(groups[industry], value) if group_median is not None else None
+            ),
             "industry_rank_percentile": (
                 _percentile(ordered_medians, group_median) if group_median is not None else None
             ),

@@ -33,6 +33,7 @@ from ai_stock_sentinel.daily_radar.raw_data import (
     LocalFirstBatchTechnicalFetcher,
 )
 from ai_stock_sentinel.daily_radar.universe import DailyRadarUniverseProvider
+from ai_stock_sentinel.data_sources.official_http import official_request_get
 from ai_stock_sentinel.db.session import get_db
 from ai_stock_sentinel.phase1_avwap.provider import (
     ArchiveFirstDailyPriceProvider,
@@ -77,7 +78,7 @@ def get_taiwan_institutional_report_provider() -> InstitutionalReportProvider:
 
 
 def get_daily_radar_market_context_provider() -> MarketIndexContextProvider:
-    return YFinanceMarketIndexContextProvider()
+    return YFinanceMarketIndexContextProvider(otc_request_getter=official_request_get)
 
 
 def get_daily_radar_market_session_provider() -> MarketSessionProvider:

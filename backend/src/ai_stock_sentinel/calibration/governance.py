@@ -5,6 +5,7 @@ import random
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, timedelta
+from statistics import median
 from typing import Any
 
 
@@ -62,13 +63,15 @@ def outcome_metrics(
     excess = [_number(_outcome(row).get("excess_return_vs_benchmark_pct")) for row in selected]
     downside = [_number(_outcome(row).get("max_adverse_excursion_pct")) for row in selected]
     valid_forward = [value for value in forward if value is not None]
-    valid_excess = [value for value in excess if value is not None]
-    valid_downside = [value for value in downside if value is not None]
+    valid_excess = [value for value in excess if value is not None and math.isfinite(value)]
+    valid_downside = [value for value in downside if value is not None and math.isfinite(value)]
     metrics = {
         "sample_count": len(rows),
         "selected_sample_count": len(selected),
         "average_forward_return_pct": _average(valid_forward),
         "average_excess_return_vs_benchmark_pct": _average(valid_excess),
+        "median_excess_return_vs_benchmark_pct": round(median(valid_excess), 4) if valid_excess else None,
+        "median_max_adverse_excursion_pct": round(median(valid_downside), 4) if valid_downside else None,
         "hit_rate": _ratio(
             sum(1 for row in selected if _outcome(row).get("hit_above_threshold") is True),
             len(selected),

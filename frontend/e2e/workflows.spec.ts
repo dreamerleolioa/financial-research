@@ -519,6 +519,70 @@ test("Packet boundary accepts legacy responses and rejects malformed new numeric
   ]) expect(() => parseAnalyzeResponse({ ...legacy, ...invalid })).toThrow();
 });
 
+const localSignals = {
+  as_of_date: "2026-07-16",
+  fundamental: {
+    revenue_ym: "2026-06", revenue_status: "available", revenue_yoy_pct: 18.25,
+    revenue_mom_pct: 2.5, revenue_accelerating: true, operating_margin_pct: -1.2,
+    non_operating_earnings_reliance: true, pe_current: 22, pe_band: "fair", ttm_eps: 12,
+  },
+  active_etf: { freshness: "fresh", direction: "increase", active_buy_fund_count: 3, active_sell_fund_count: 0 },
+  chip: {
+    major_holders_freshness: "fresh", thousand_lot_delta_pct_pts: 0.23, large_holder_400_delta_pct_pts: 0,
+    retail_delta_pct_pts: -0.25, lending_pressure: "elevated",
+  },
+  peer_strength: {
+    industry_name: "半導體業", industry_return_percentile: 82, industry_rank_percentile: 60,
+    industry_excess_return_20d: 0.023, market_excess_return_20d: -0.008, market_return_percentile: 44,
+  },
+  avwap: { freshness: "missing", missing_reason: "raw_internal_reason" },
+};
+
+test("Packet boundary includes local evidence even without technical history and hides stale or unknown codes", () => {
+  const local_signals = {
+    ...localSignals,
+    avwap: { freshness: "fresh", anchors: {
+      high_volume_60d: { available: true, avwap: 3089, distance_to_avwap_pct: 1.25 },
+      breakout_20d: { available: false, avwap: 7777 },
+    } },
+    chip: { major_holders_freshness: "stale", thousand_lot_delta_pct_pts: 99, lending_pressure: "raw_unknown" },
+    active_etf: { freshness: "missing", active_buy_fund_count: 0, active_sell_fund_count: 0 },
+    fundamental: { pe_band: "raw_unknown", operating_profit_applicability: "not_applicable" },
+  };
+  const result = parseAnalyzeResponse({ ...quickAnalyzeResult, local_signals, technical_indicators: null });
+  const packet = buildTechnicalIndicatorsCopyText(result, result.snapshot);
+  expect(packet).toContain("60日大量 3089.00");
+  expect(packet).toContain("+1.25%");
+  expect(packet).toContain("不適用");
+  expect(packet).not.toMatch(/7777|99\.00 百分點|增持 0 家|raw_unknown|not_applicable/);
+  const absent = parseAnalyzeResponse({ ...quickAnalyzeResult, local_signals: null });
+  expect(buildTechnicalIndicatorsCopyText(absent, absent.snapshot)).not.toContain("多維本地研究證據");
+});
+
+test("Analyze shares local evidence and missing snapshots with the objective packet", async ({ page, context }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await authenticate(page);
+  await installApiMocks(page, { analyzeResult: { ...quickAnalyzeResult, local_signals: localSignals } });
+  await page.goto("/analyze");
+  await page.getByRole("textbox", { name: "股票代碼" }).fill("3661.TW");
+  await page.getByRole("button", { name: "開始分析" }).click();
+  const evidence = page.getByRole("region", { name: "多維本地研究證據" });
+  await expect(evidence).toBeVisible();
+  await page.getByRole("button", { name: "複製客觀資料包" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已複製客觀資料包" })).toBeVisible();
+  const packet = await page.evaluate(() => navigator.clipboard.readText());
+  for (const text of [await evidence.innerText(), packet]) {
+    for (const fact of [
+      "2026-06", "年增 +18.25%", "月增 +2.50%", "年增加速", "業外依賴", "合理區間",
+      "增持 3 家", "減持 0 家", "+0.23 百分點", "借券壓力偏高", "半導體業",
+      "82.0 百分位", "+2.30%", "-0.80%", "尚無快照",
+    ]) expect(text).toContain(fact);
+    expect(text).not.toMatch(/raw_internal_reason|missing|elevated|increase|fair/);
+  }
+  expect(await evidence.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
 async function expectAuditRow(page: Page, label: string, value: string) {
   const detail = page.locator("details[open]").filter({ has: page.getByText("進階技術明細與資料核對", { exact: true }) });
   const row = detail.getByText(label, { exact: true }).locator("..");

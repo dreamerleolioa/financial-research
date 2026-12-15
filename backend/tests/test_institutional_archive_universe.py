@@ -218,6 +218,44 @@ def test_recent_track_does_not_bridge_missing_weekday_archive() -> None:
         engine.dispose()
 
 
+@pytest.mark.parametrize("previous_day, previous_foreign, previous_trust, expected_days", [
+    (date(2026, 6, 5), -10, 0, 1),  # Friday to Monday, both actors first positive.
+    (date(2026, 6, 5), 10, 0, 2),
+    (date(2026, 6, 5), -10, 10, 2),
+    (date(2026, 6, 4), -10, 0, None),  # Missing Friday.
+    (date(2026, 6, 5), None, 0, None),  # No prior row for the stock.
+])
+def test_archived_single_day_evidence_reaches_wick_scoring_only_with_prior_report(
+    previous_day, previous_foreign, previous_trust, expected_days,
+):
+    from ai_stock_sentinel.daily_radar.institutional_payloads import _institutional_payload
+    from ai_stock_sentinel.daily_radar.scoring import score_daily_radar_record
+
+    session, engine = _db_session()
+    today = date(2026, 6, 8)
+    try:
+        _archive_day(session, previous_day, tw_rows=(
+            _row("2330.TW" if previous_foreign is not None else "2454.TW", trade_date=previous_day,
+                 foreign=previous_foreign or 0, trust=previous_trust),
+        ), two_rows=(_row("6488.TWO", trade_date=previous_day),))
+        _archive_day(session, today, tw_rows=(_row("2330.TW", trade_date=today, foreign=300, trust=100),),
+                     two_rows=(_row("6488.TWO", trade_date=today),))
+        universe = select_daily_radar_universe(ArchivedInstitutionalUniverseProvider(session), today, market="TW")
+        entry = next(item for item in universe if item.symbol == "2330.TW")
+        flow = _institutional_payload(entry, run_date=today)["institutional_flow"]
+        assert flow["same_day_net_buy"] == 400
+        assert flow.get("consecutive_positive_days") == expected_days
+        result = score_daily_radar_record({
+            "symbol": entry.symbol, "record_date": str(today), "institutional_flow": flow,
+            "ohlcv": {"open": 100, "high": 103, "low": 98, "close": 100},
+        })
+        rules = result["score_breakdown"]["selection_rule_codes"]
+        assert ("institutional_single_day_upper_wick_risk" in rules) == (expected_days == 1)
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def test_recent_track_allows_weekend_between_complete_archive_days() -> None:
     session, engine = _db_session()
     dates = (date(2026, 6, 5), date(2026, 6, 8))

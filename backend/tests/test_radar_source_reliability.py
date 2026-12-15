@@ -184,15 +184,29 @@ class FinMindStub:
                 )
 
 
-def test_production_lending_uses_official_zero_activity_without_changing_margin(monkeypatch):
+def test_production_uses_official_lending_and_full_margin_first(monkeypatch):
+    from tests.test_official_background_context import _complete_twse_margin_payload
+
     env = json.loads((Path(__file__).parents[2] / "scripts/gcp/production-env.yaml").read_text())
+    assert env["DAILY_RADAR_BACKGROUND_PROVIDER_MODE"] == "official_first"
+    assert env["FUNDAMENTAL_PROVIDER_MODE"] == "official_cache_first"
+    assert env["DAILY_RADAR_TW_OHLCV_PROVIDER_MODE"] == "yfinance_only"
+    assert env["DATABASE_MIGRATION_MODE"] == "verify"
     monkeypatch.delenv("DAILY_RADAR_LENDING_PROVIDER_MODE", raising=False)
     for key in ("DAILY_RADAR_BACKGROUND_PROVIDER_MODE", "DAILY_RADAR_LENDING_PROVIDER_MODE"):
         if key in env:
             monkeypatch.setenv(key, env[key])
     finmind = FinMindStub()
+
+    def get(url, *, params, **kwargs):
+        if url.endswith("/MI_MARGN"):
+            return Response(_complete_twse_margin_payload(params["date"], [
+                ["1216", "統一", "0", "0", "0", "900", "1000", "0", "0", "0", "0", "40", "50", "0", "0", ""],
+            ]))
+        return Response(lending([["115年10月19日", "2330 台積電", "100"]]))
+
     official = OfficialBackgroundChipContextProvider(
-        request_get=lambda *_args, **_kwargs: Response(lending([["115年10月19日", "2330 台積電", "100"]])),
+        request_get=get,
         lookback_trading_days=1,
         max_lookback_calendar_days=1,
     )
@@ -204,6 +218,24 @@ def test_production_lending_uses_official_zero_activity_without_changing_margin(
     assert by_type["lending"].freshness == "fresh"
     assert by_type["lending"].payload["latest_daily_lending_volume"] == 0
     assert by_type["lending"].payload["zero_filled_day_count"] == 1
+    assert by_type["full_margin"].payload["latest_margin_balance"] == 1000
+    assert by_type["full_margin"].as_of_date == date(2026, 10, 19)
+    assert {item.source["provider"] for item in result} == {official.provider_name}
+    assert finmind.calls == []
+
+
+def test_explicit_finmind_only_preserves_independent_lending_override(monkeypatch):
+    monkeypatch.setenv("DAILY_RADAR_LENDING_PROVIDER_MODE", "official_first")
+    finmind = FinMindStub()
+    official = OfficialBackgroundChipContextProvider(
+        request_get=lambda *_args, **_kwargs: Response(lending([["115年10月19日", "2330 台積電", "100"]])),
+        lookback_trading_days=1, max_lookback_calendar_days=1,
+    )
+    result = list(DefaultBackgroundChipContextProvider(
+        provider_mode="finmind_only", finmind_provider=finmind, official_provider=official,
+    ).fetch(symbols=["1216.TW"], context_types=["lending", "full_margin"], run_date=date(2026, 10, 19), market="TW"))
+    by_type = {item.context_type: item for item in result}
+    assert by_type["lending"].source["provider"] == official.provider_name
     assert by_type["full_margin"].source["provider"] == "finmind"
     assert finmind.calls == ["full_margin"]
 

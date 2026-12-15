@@ -32,6 +32,7 @@ from ai_stock_sentinel.analysis.application.analysis_cache import (
     upsert_analysis_cache as _upsert_analysis_cache,
 )
 from ai_stock_sentinel.analysis.application.analyze_stock import build_analyze_initial_state, raw_cache_inputs
+from ai_stock_sentinel.analysis.application.local_signals import attach_local_signals
 from ai_stock_sentinel.analysis.application.response_builder import (
     build_analyze_risk_language as _response_build_analyze_risk_language,
     build_response as _response_build_response,
@@ -436,7 +437,9 @@ def _with_analyze_response_contexts(
         user_id=user_id,
         symbol=symbol,
     )
-    return _with_market_context(response, db, symbol=symbol)
+    response = _with_market_context(response, db, symbol=symbol)
+    attach_local_signals(response, db, symbol=symbol, today=_today_taipei())
+    return response
 
 
 def _with_price_limit_context(response: AnalyzeResponse, *, symbol: str) -> AnalyzeResponse:

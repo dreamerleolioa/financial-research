@@ -7,7 +7,13 @@ const regimes: Record<string, string> = { constructive: "趨勢偏強", neutral:
 const volatility: Record<string, string> = { normal: "波動正常", stable: "波動平穩", elevated: "波動升高", high: "高波動" };
 const marketRisks: Record<string, string> = {
   market_weakness: "大盤偏弱", market_context_stale: "大盤資料落後", market_context_missing: "大盤資料缺口",
+  index_breadth_divergence: "指數與市場廣度背離",
 };
+
+function breadthPercent(group: unknown) {
+  const ratio = toFiniteNumber(traceRecord(group).pct_above_ma20);
+  return ratio !== null && ratio >= 0 && ratio <= 1 ? `${Math.round(ratio * 100)}%` : "—";
+}
 
 function position(above: unknown) {
   if (above === true) return "上方";
@@ -21,6 +27,8 @@ export function MarketContextCard({ context }: { context: DailyRadarTracePayload
   const close = toFiniteNumber(market.close);
   const change = relativeChangePct(close, toFiniteNumber(market.previous_close));
   const regime = regimes[String(market.regime)];
+  const otc = traceRecord(market.otc_market);
+  const breadth = traceRecord(market.breadth);
   const riskFlags = Array.isArray(market.market_risk_flags) ? market.market_risk_flags : [];
   const risks = [...new Set(riskFlags.map(flag => marketRisks[String(flag)] ?? "其他大盤風險"))];
   const hasIndicators = close !== null || regime || volatility[String(market.volatility_state)] ||
@@ -43,6 +51,14 @@ export function MarketContextCard({ context }: { context: DailyRadarTracePayload
         <span>{volatility[String(market.volatility_state)] ?? "波動待確認"}</span>
         {risks.map(risk => <strong key={risk} className="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-300">{risk}</strong>)}
       </div>}
+      {(otc.freshness === "fresh" || breadth.freshness === "fresh") && (
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums text-text-secondary">
+          {otc.freshness === "fresh" && <span>櫃買 TPEX · {regimes[String(otc.regime)] ?? "趨勢待確認"}</span>}
+          {breadth.freshness === "fresh" && (
+            <span>站上 MA20 廣度：全市場 {breadthPercent(breadth.all)}（上市 {breadthPercent(breadth.TW)} / 上櫃 {breadthPercent(breadth.TWO)}）</span>
+          )}
+        </div>
+      )}
     </section>
   );
 }

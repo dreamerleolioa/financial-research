@@ -64,7 +64,7 @@ on:
     - cron: "0 11 * * 1-5"
     # 台灣時間週一至週五 20:00，刷新 lending。
     - cron: "0 12 * * 1-5"
-    # 台灣時間週一至週五 21:30，等待 FinMind margin 21:00 更新後刷新 full margin。
+    # 台灣時間週一至週五 21:30，刷新 full margin 並接續完成當日結算與推播。
     - cron: "30 13 * * 1-5"
     # 台灣時間週一至週五 22:30，依序更新 OHLCV 與近期分析標的的 managed raw data。
     - cron: "30 14 * * 1-5"
@@ -460,7 +460,8 @@ jobs:
             "detail: \(.detail // "n/a")",
             (.errors[]? | "error: \(. | @json)")
           ' "$response_file"
-          if ! jq -e '.status == "completed"' "$response_file" >/dev/null; then
+          if ! jq -e --arg day "$run_date" '.status == "completed" and .step == "refresh-full-margin"
+            and .market == "TW" and .run_date == $day and .missing_symbols == [] and .errors == []' "$response_file" >/dev/null; then
             exit 1
           fi
 
@@ -669,6 +670,7 @@ jobs:
             "errors_count: \(if (.errors | type) == "array" then (.errors | length) else "n/a" end)",
             "detail: \(.detail // "n/a")"
           ' "$response_file"
+          jq -e --arg day "$run_date" '.status == "completed" and .market == "TW" and .run_date == $day' "$response_file" >/dev/null
 
       - name: Read publication readiness
         if: always()
@@ -677,6 +679,15 @@ jobs:
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
         run: python .github/scripts/check_daily_radar_readiness.py --run-date "$DAILY_RADAR_RUN_DATE" --scope publication --output-dir "$RUNNER_TEMP/radar-readiness"
+      - &notify-discord
+        name: Notify Discord from the published Radar run
+        continue-on-error: true
+        env: &discord-env
+          ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
+          DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
+          RADAR_CLOSE_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python .github/scripts/daily_radar_close.py notify-discord
       - name: Preserve scoring readiness
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -706,6 +717,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Repair margin/OHLCV/AVWAP/managed raw data and rescore
+        id: repair
         env:
           ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
@@ -823,6 +835,10 @@ jobs:
               ' "$scoring_response_file" || true
               if jq -e '.status == "completed" or .status == "stale_data"' "$scoring_response_file" >/dev/null; then
                 scoring_repair_completed=true
+                echo "scoring_repair_completed=true" >> "$GITHUB_OUTPUT"
+              fi
+              if jq -e --arg day "$run_date" '.status == "completed" and .run_date == $day and ((.market // "TW") == "TW")' "$scoring_response_file" >/dev/null; then
+                echo "scoring_repair_notifiable=true" >> "$GITHUB_OUTPUT"
               fi
             fi
           else
@@ -881,6 +897,11 @@ jobs:
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
         run: python .github/scripts/check_daily_radar_readiness.py --run-date "$DAILY_RADAR_RUN_DATE" --scope publication --output-dir "$RUNNER_TEMP/radar-repair"
+      - name: Notify Discord after repair scoring
+        if: always() && steps.repair.outputs.scoring_repair_notifiable == 'true'
+        continue-on-error: true
+        env: *discord-env
+        run: python .github/scripts/daily_radar_close.py notify-discord
       - name: Preserve repair diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -916,7 +937,7 @@ jobs:
             args+=(--resume)
           else
             args+=(--run-date "$DAILY_RADAR_RUN_DATE")
-            if [[ "$DAILY_RADAR_SCHEDULE" == '30 16 * * 1-5' || "$DAILY_RADAR_SCHEDULE" == '0 23 * * 1-5' || "$DAILY_RADAR_STEP" == 'run-scoring' || "$DAILY_RADAR_STEP" == 'repair-avwap-and-rescore' ]]; then
+            if [[ "$DAILY_RADAR_SCHEDULE" == '30 13 * * 1-5' || "$DAILY_RADAR_SCHEDULE" == '30 16 * * 1-5' || "$DAILY_RADAR_SCHEDULE" == '0 23 * * 1-5' || "$DAILY_RADAR_STEP" == 'run-scoring' || "$DAILY_RADAR_STEP" == 'repair-avwap-and-rescore' ]]; then
               args+=(--require-lanes publication --max-work 2000)
             fi
             if [[ "$DAILY_RADAR_STEP" == 'run-scoring' || "$DAILY_RADAR_STEP" == 'repair-avwap-and-rescore' ]]; then
@@ -924,6 +945,14 @@ jobs:
             fi
           fi
           python .github/scripts/run_daily_radar_jobs.py "${args[@]}"
+      - name: Notify Discord after durable publication
+        if: >-
+          success() && (github.event.schedule == '30 13 * * 1-5' ||
+          github.event.schedule == '30 16 * * 1-5' || github.event.schedule == '0 23 * * 1-5' ||
+          inputs.step == 'run-scoring' || inputs.step == 'repair-avwap-and-rescore')
+        continue-on-error: true
+        env: *discord-env
+        run: python .github/scripts/daily_radar_close.py notify-discord
       - name: Upload durable work evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -931,3 +960,44 @@ jobs:
           name: radar-durable-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/radar-durable
           if-no-files-found: warn
+
+  evening-close-and-publish:
+    name: Close and publish the evening Radar
+    needs: [resolve-run-context, refresh-full-margin]
+    if: github.event.schedule == '30 13 * * 1-5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    concurrency:
+      group: daily-radar-raw-data
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refresh Radar OHLCV
+        env: &evening-env
+          ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
+          DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
+          RADAR_CLOSE_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
+        run: python .github/scripts/daily_radar_close.py refresh-ohlcv
+      - name: Refresh recent analysis data without blocking publication
+        continue-on-error: true
+        env: *evening-env
+        run: python .github/scripts/daily_radar_close.py refresh-managed-raw-data
+      - name: Refresh market context
+        env: *evening-env
+        run: python .github/scripts/daily_radar_close.py refresh-market-context
+      - name: Score the same trading date
+        env: *evening-env
+        run: python .github/scripts/daily_radar_close.py run-scoring
+      - name: Check evening publication readiness
+        if: always()
+        env: *evening-env
+        run: python .github/scripts/check_daily_radar_readiness.py --run-date "$RADAR_CLOSE_DATE" --scope publication --output-dir "$RUNNER_TEMP/radar-evening"
+      - *notify-discord
+      - name: Preserve evening readiness
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: radar-evening-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/radar-evening/
+          retention-days: 30

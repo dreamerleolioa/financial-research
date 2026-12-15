@@ -47,22 +47,15 @@ pnpm test:e2e
 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" pnpm test:e2e
 ```
 
-主要保護範圍：
+測試涵蓋登入與受保護路由、桌面與行動版導覽、單股分析與複製、雷達候選池和前瞻驗證，以及主動式 ETF 區間觀察。案例在 [e2e](e2e/)。
 
-- Login、OAuth callback 與 protected route
-- Desktop sidebar、mobile bottom navigation、portfolio 子檢視與 theme persistence
-- Analyze、Watchlist、Portfolio、Closed Portfolio、Daily Radar 的核心流程
-- Copy-to-AI、刪除確認、dialog/drawer keyboard focus
-- 1280px、375px、320px 的核心 route 水平溢出
+## 目前頁面
 
-## 目前頁面內容
+| 路由 | 可以查到什麼 |
+| --- | --- |
+| `/analyze` | 查詢上市或上櫃個股。若回應有 `local_signals`，顯示「多維本地研究證據」及截至日期，包含月營收與本業獲利、主動式 ETF、籌碼、AVWAP 和同業強弱。複製給 AI 的客觀資料包也會帶入這些證據，可選擇附上中立提問。 |
+| `/daily-radar` | 查看加權與櫃買指數狀態、全市場及上市／上櫃站上 MA20 的比例。從候選清單開啟明細，查看入選原因、風險與前瞻驗證結果。 |
+| `/active-etf` | 切換單日與區間，查看主動式 ETF 持股變化與跨基金共識。 |
+| `/login` | 使用 Google 登入，`/login/callback` 處理授權回傳。 |
 
-目前頁面包含：
-
-- `/analyze`：新倉分析與加入持股
-- `/portfolio`：未結案持股列表、診斷歷史、編輯與出場結案
-- `/portfolio/closed`：已結案持股紀錄與已實現損益篩選
-- `/daily-radar`：每日觀察候選清單
-- `/login`：Google OAuth 登入
-
-安裝、開發、build、preview 與 lint 仍使用上方 pnpm 指令。
+登入後的預設頁為 `/analyze`。路由定義見 [src/main.tsx](src/main.tsx)。

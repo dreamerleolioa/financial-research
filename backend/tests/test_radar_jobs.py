@@ -89,10 +89,30 @@ def test_publication_reconcile_repairs_missing_and_changed_memberships(db):
     assert db.scalar(select(func.count()).select_from(RadarWorkItem)) == len(items)
 
 
-def test_stage_times_preserve_next_day_scoring_gate():
+def test_evening_stages_are_due_by_2130_taipei_without_moving_validation():
     day = date(2026, 11, 6)
-    assert stage_time(day, 'scoring') == datetime(2026, 11, 6, 16, 30, tzinfo=timezone.utc)
+    for stage, minute in [('full-margin', 15), ('ohlcv', 20), ('managed-raw', 25),
+                          ('market-context', 25), ('scoring', 30)]:
+        assert stage_time(day, stage) == datetime(2026, 11, 6, 13, minute, tzinfo=timezone.utc)
     assert stage_time(day, 'ohlcv') < stage_time(day, 'scoring')
+    assert stage_time(day, 'calendar') == stage_time(day, 'window') == datetime(
+        2026, 11, 6, 15, 50, tzinfo=timezone.utc)
+
+
+def test_ready_publication_can_claim_scoring_at_2130_on_the_trading_day(db):
+    day = date(2026, 11, 6)
+    gate = datetime(2026, 11, 6, 13, 30, tzinfo=timezone.utc)
+    db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=['2330.TW'],
+                                  universe=[], symbol_count=1))
+    db.commit()
+    job = create_job(db, run_date=day, lanes=['publication'], owner='radar', now=gate - timedelta(hours=3))
+    for item in db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage != 'scoring')):
+        item.state = 'ready'
+    db.commit()
+    reconcile_job(db, job.id, now=gate - timedelta(seconds=1))
+    assert claim_work(db, job_id=job.id, owner='radar', now=gate - timedelta(seconds=1)) is None
+    claim = claim_work(db, job_id=job.id, owner='radar', now=gate)
+    assert claim.stage == 'scoring' and claim.run_date == day
 
 
 def test_closed_proof_ends_publication_without_signals_but_keeps_validation_lanes(db):

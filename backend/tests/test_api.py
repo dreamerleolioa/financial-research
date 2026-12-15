@@ -188,7 +188,8 @@ def test_legacy_fetch_raw_data_endpoint_is_not_registered() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_analyze_returns_snapshot_and_analysis() -> None:
+def test_analyze_returns_snapshot_and_analysis(monkeypatch) -> None:
+    monkeypatch.setattr(analysis_router, "resolve_symbol_name", lambda symbol: None)
     graph = _make_graph(
         {
             "snapshot": asdict(_SNAPSHOT),
@@ -207,6 +208,7 @@ def test_analyze_returns_snapshot_and_analysis() -> None:
     assert body["analysis"] == "分析結果：看漲"
     assert body["cleaned_news"] is None
     assert body["errors"] == []
+    assert body["local_signals"] is None
 
 
 def test_analyze_returns_cleaned_news_when_present() -> None:

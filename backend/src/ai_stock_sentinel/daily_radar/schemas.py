@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from fastapi import HTTPException
+from pydantic import (
+    BaseModel, ConfigDict, Field, SecretStr, StrictBool, StringConstraints, ValidationError, model_validator,
+)
 
 from ai_stock_sentinel.calibration.governance import DEFAULT_MIN_REPLAY_COVERAGE
 from ai_stock_sentinel.daily_radar.constants import (
@@ -23,6 +26,22 @@ from ai_stock_sentinel.daily_radar.types import (
     DailyRadarRepeatStatus,
     DailyRadarRiskLabel,
 )
+
+
+class DiscordDigestRequest(BaseModel):
+    market: str = Field(default="TW", pattern=r"^[A-Z0-9]{1,9}$")
+    run_date: date
+    force: StrictBool = False
+    webhook_url: SecretStr | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_without_echoing_secrets(cls, value, handler):
+        # Missing fields otherwise cause FastAPI to echo the entire original body.
+        try:
+            return handler(value)
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="Invalid Discord digest request") from None
 
 
 class DailyRadarRunRequest(BaseModel):

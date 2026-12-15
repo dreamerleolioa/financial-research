@@ -515,16 +515,20 @@ def render_rule_review_markdown(report: Mapping[str, Any]) -> str:
         "",
         "## Counterfactual Ablation Recommendations",
         "",
-        "| Group | Window | Validated sample | Delta excess pct | Recommendation |",
-        "| --- | ---: | ---: | ---: | --- |",
+        "| Group | Window | Validated sample | Delta excess pct | Median excess pct (base / ablated) | Median MAE pct (base / ablated) | Recommendation |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for row in _as_list(report.get("ablation_summary")):
         lines.append(
-            "| {group} | {window} | {sample} | {delta} | {recommendation} |".format(
+            "| {group} | {window} | {sample} | {delta} | {excess} / {other_excess} | {mae} / {other_mae} | {recommendation} |".format(
                 group=row.get("group"),
                 window=row.get("window_days"),
                 sample=row.get("validated_selected_sample_count"),
                 delta=_markdown_value(row.get("delta_average_excess_return_vs_benchmark_pct")),
+                excess=_markdown_value(row.get("median_excess_return_vs_benchmark_pct_baseline")),
+                other_excess=_markdown_value(row.get("median_excess_return_vs_benchmark_pct_ablated")),
+                mae=_markdown_value(row.get("median_max_adverse_excursion_pct_baseline")),
+                other_mae=_markdown_value(row.get("median_max_adverse_excursion_pct_ablated")),
                 recommendation=row.get("recommendation"),
             )
         )
@@ -569,6 +573,23 @@ def render_rule_review_markdown(report: Mapping[str, Any]) -> str:
         )
     lines.extend([
         "",
+        "## Rule Outcomes by Window",
+        "",
+        "| Rule | Window | Sample | Mean excess pct | Median excess pct | Median MAE pct | Hit rate |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for row in _as_list(report.get("rule_recommendations")):
+        for window, metrics in _mapping(row.get("metrics_by_window")).items():
+            if not metrics.get("sample_count"):
+                continue
+            cells = [
+                row["rule_code"], window, metrics["sample_count"], metrics.get("average_excess_return_vs_benchmark_pct"),
+                metrics.get("median_excess_return_vs_benchmark_pct"), metrics.get("median_max_adverse_excursion_pct"),
+                metrics.get("hit_rate_above_threshold"),
+            ]
+            lines.append("| " + " | ".join(_markdown_value(value) for value in cells) + " |")
+    lines.extend([
+        "",
         "## Weight Candidate Actions",
         "",
         "| Parameter | Before | After | Training delta | Holdout delta | Eligible | Reason |",
@@ -605,6 +626,13 @@ def write_rule_review_artifacts(report: Mapping[str, Any], markdown: str, *, jso
     Path(markdown_path).write_text(markdown, encoding="utf-8")
 
 
+def _window_medians(metrics: Mapping[str, Any], suffix: str) -> dict[str, float | None]:
+    return {
+        f"{key}_{suffix}": metrics.get(key)
+        for key in ("median_excess_return_vs_benchmark_pct", "median_max_adverse_excursion_pct")
+    }
+
+
 def _ablation_group_row(
     group: str,
     window_days: int,
@@ -634,6 +662,8 @@ def _ablation_group_row(
         "sample_count_without_group": metrics_without["sample_count"],
         "average_excess_return_vs_benchmark_pct_with_group": metrics_with["average_excess_return_vs_benchmark_pct"],
         "average_excess_return_vs_benchmark_pct_without_group": metrics_without["average_excess_return_vs_benchmark_pct"],
+        **_window_medians(metrics_with, "with_group"),
+        **_window_medians(metrics_without, "without_group"),
         "delta_average_excess_return_vs_benchmark_pct": delta_excess,
         "hit_rate_above_threshold_with_group": metrics_with["hit_rate_above_threshold"],
         "profit_factor_like_ratio_with_group": metrics_with["profit_factor_like_ratio"],
@@ -691,6 +721,8 @@ def _counterfactual_ablation_report(
                         )
                     ),
                     "average_excess_return_vs_benchmark_pct_ablated": None,
+                    **_window_medians(before_metrics, "baseline"),
+                    **_window_medians({}, "ablated"),
                     "delta_average_excess_return_vs_benchmark_pct": None,
                     "recommendation": "not_in_live_score",
                     "eligible_for_live_change": False,
@@ -710,6 +742,8 @@ def _counterfactual_ablation_report(
                     "validated_selected_sample_count": 0,
                     "average_excess_return_vs_benchmark_pct_baseline": None,
                     "average_excess_return_vs_benchmark_pct_ablated": None,
+                    **_window_medians({}, "baseline"),
+                    **_window_medians({}, "ablated"),
                     "delta_average_excess_return_vs_benchmark_pct": None,
                     "recommendation": "not_applicable_no_cohort",
                     "eligible_for_live_change": False,
@@ -747,6 +781,8 @@ def _counterfactual_ablation_report(
                     "validated_selected_sample_count": 0,
                     "average_excess_return_vs_benchmark_pct_baseline": None,
                     "average_excess_return_vs_benchmark_pct_ablated": None,
+                    **_window_medians({}, "baseline"),
+                    **_window_medians({}, "ablated"),
                     "delta_average_excess_return_vs_benchmark_pct": None,
                     "recommendation": blocked_recommendation,
                     "eligible_for_live_change": False,
@@ -808,6 +844,8 @@ def _counterfactual_ablation_report(
                 "validated_selected_sample_count": validated_count,
                 "average_excess_return_vs_benchmark_pct_baseline": before_excess,
                 "average_excess_return_vs_benchmark_pct_ablated": after_excess,
+                **_window_medians(before_metrics, "baseline"),
+                **_window_medians(after_metrics, "ablated"),
                 "delta_average_excess_return_vs_benchmark_pct": delta_excess,
                 "recommendation": recommendation,
                 "eligible_for_live_change": False,
@@ -924,6 +962,8 @@ def _bucket_counterfactual_impacts(
             "validated_selected_sample_count": validated_count,
             "average_excess_return_vs_benchmark_pct_baseline": before_excess,
             "average_excess_return_vs_benchmark_pct_ablated": after_excess,
+            **_window_medians(before_metrics, "baseline"),
+            **_window_medians(after_metrics, "ablated"),
             "delta_average_excess_return_vs_benchmark_pct": delta_excess,
             "recommendation": recommendation,
             "eligible_for_live_change": False,
@@ -969,13 +1009,18 @@ def _rule_recommendation(
         return "keep_out_of_live_score"
     if max_sample < min_sample_count:
         return "insufficient_sample_keep_current_tier"
-    negative_windows = [
-        metrics
-        for metrics in metrics_by_window.values()
-        if metrics.get("sample_count") and _float_or_none(metrics.get("average_excess_return_vs_benchmark_pct")) is not None
-        and float(metrics["average_excess_return_vs_benchmark_pct"]) < 0
-    ]
-    if len(negative_windows) >= 2:
+    negative_means = weak_medians = 0
+    for metrics in metrics_by_window.values():
+        if int(metrics.get("sample_count") or 0) < min_sample_count:
+            continue
+        mean = _float_or_none(metrics.get("average_excess_return_vs_benchmark_pct"))
+        median = _float_or_none(metrics.get("median_excess_return_vs_benchmark_pct"))
+        hit_rate = _float_or_none(metrics.get("hit_rate_above_threshold", metrics.get("hit_rate")))
+        if mean is not None and mean < 0:
+            negative_means += 1
+        if median is not None and median < 0 and hit_rate is not None and hit_rate < 0.45:
+            weak_medians += 1
+    if negative_means >= 2 or weak_medians >= 2:
         return "review_for_demotion_or_context_only"
     return "retain_pending_human_review"
 
@@ -2540,18 +2585,13 @@ def _matched_rule_codes(value: Any) -> list[str]:
 
 
 def _metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    metrics = outcome_metrics(rows)
     forward_returns = [_float_or_none(_mapping(row.get("outcome")).get("forward_return_pct")) for row in rows]
-    excess_returns = [_float_or_none(_mapping(row.get("outcome")).get("excess_return_vs_benchmark_pct")) for row in rows]
     positives = [value for value in forward_returns if value is not None and value > 0]
     negatives = [value for value in forward_returns if value is not None and value < 0]
     return {
-        "sample_count": len(rows),
-        "average_forward_return_pct": _average(forward_returns),
-        "average_excess_return_vs_benchmark_pct": _average(excess_returns),
-        "hit_rate_above_threshold": _ratio(
-            sum(1 for row in rows if _mapping(row.get("outcome")).get("hit_above_threshold") is True),
-            len(rows),
-        ),
+        **metrics,
+        "hit_rate_above_threshold": metrics["hit_rate"],
         "profit_factor_like_ratio": _profit_factor_like_ratio(positives, negatives),
     }
 
@@ -2637,23 +2677,10 @@ def _score_decile(score: int) -> str:
     return f"{lower:02d}-{lower + 9:02d}"
 
 
-def _average(values: Iterable[float | None]) -> float | None:
-    valid = [value for value in values if value is not None]
-    if not valid:
-        return None
-    return round(sum(valid) / len(valid), 4)
-
-
 def _delta(left: float | None, right: float | None) -> float | None:
     if left is None or right is None:
         return None
     return round(left - right, 4)
-
-
-def _ratio(numerator: int, denominator: int) -> float | None:
-    if denominator <= 0:
-        return None
-    return round(numerator / denominator, 4)
 
 
 def _profit_factor_like_ratio(positives: Sequence[float], negatives: Sequence[float]) -> float | None:

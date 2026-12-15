@@ -4,7 +4,7 @@ import { formatPrice, formatVolume } from "./formatters";
 
 export type TechnicalIndicatorsCopyPayload = Pick<
   AnalyzeResponse,
-  "symbol_name" | "technical_indicators" | "is_final" | "institutional_flow" | "market_context" | "fundamental_data" | "phase1_observation" | "chip_stability_context"
+  "symbol_name" | "technical_indicators" | "is_final" | "institutional_flow" | "market_context" | "fundamental_data" | "phase1_observation" | "chip_stability_context" | "local_signals"
 >;
 
 export const COPY_STATUS_RESET_MS = 1800;
@@ -395,7 +395,12 @@ function companionFacts(result: TechnicalIndicatorsCopyPayload) {
     ["TTM EPS", `${formatIndicatorNumber(fundamentals?.ttm_eps)}｜PE ${formatIndicatorNumber(fundamentals?.pe_current)}（歷史分位 ${percent(fundamentals?.pe_percentile)}）｜殖利率 ${percent(fundamentals?.dividend_yield)}`],
     ["資料邊界", DATA_BOUNDARY],
   ];
-  return { chipRows, valuation };
+  const local = result.local_signals;
+  const localEvidence = local ? [
+    `## 多維本地研究證據${evidenceDate(local.as_of_date)}`,
+    ...buildLocalSignalFacts(local).flatMap(({ title, rows }) => [`### ${title}`, ...formatFactLines(rows)]),
+  ] : [];
+  return { chipRows, valuation, localEvidence };
 }
 
 function snapshotChangePercent(snapshot: Record<string, unknown>): number | null {
@@ -439,6 +444,84 @@ export function buildMarketFacts(result: TechnicalIndicatorsCopyPayload, snapsho
   return { priceRows, momentum, volumeRows, ...companionFacts(result) };
 }
 
+type LocalSignals = NonNullable<AnalyzeResponse["local_signals"]>;
+
+function evidenceDate(value: string | null | undefined) {
+  return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? `（${value}）` : "";
+}
+
+function localAvwapFacts(avwap: LocalSignals["avwap"]) {
+  if (avwap?.freshness === "missing") return "尚無快照，可能未納入當日雷達池";
+  if (avwap?.freshness === "stale") return "快照已過期";
+  if (avwap?.freshness !== "fresh") return "資料不足";
+  const lines = AVWAP_ANCHORS.flatMap(([key, label]) => {
+    const point = avwap.anchors?.[key];
+    if (!point?.available || point.avwap == null || point.avwap <= 0) return [];
+    return [`${label} ${formatIndicatorNumber(point.avwap)}（距離 ${percent(point.distance_to_avwap_pct, true)}）`];
+  });
+  return lines.length ? lines.join("｜") + evidenceDate(avwap.data_date) : "尚無有效錨點";
+}
+
+function localFundamentalFacts(f: LocalSignals["fundamental"]): FactRow[] {
+  const period = f?.revenue_ym && /^\d{4}-\d{2}$/.test(f.revenue_ym) ? f.revenue_ym : "月份未提供";
+  const acceleration = f?.revenue_accelerating == null || f.revenue_yoy_pct == null || f.revenue_mom_pct == null
+    ? "加速狀態不明" : f.revenue_accelerating ? "年增加速" : "未見加速";
+  const revenue = f?.revenue_status === "stale" ? `${period}（資料已過期）`
+    : f?.revenue_status === "unavailable" || !f?.revenue_ym ? "資料不足"
+    : `${period}｜年增 ${percent(f.revenue_yoy_pct, true)}｜月增 ${percent(f.revenue_mom_pct, true)}｜${acceleration}`;
+  const quality = f?.operating_profit_applicability === "not_applicable" ? "此產業不適用"
+    : `${percent(f?.operating_margin_pct)}${f?.non_operating_earnings_reliance ? "｜本業未獲利，留意業外依賴" : ""}`;
+  const band = f?.pe_band === "cheap" ? "偏低" : f?.pe_band === "fair" ? "合理區間"
+    : f?.pe_band === "expensive" ? "偏高" : "位階資料不足";
+  const rank = f?.pe_percentile == null ? "" : `，歷史 ${formatPercentile(f.pe_percentile)}`;
+  return [
+    ["月營收", revenue],
+    ["營業利益率", quality],
+    ["近四季 EPS", formatIndicatorNumber(f?.ttm_eps)],
+    ["本益比 PE", `${formatIndicatorNumber(f?.pe_current)}（${band}${rank}）`],
+  ];
+}
+
+function localChipFacts(etf: LocalSignals["active_etf"], chip: LocalSignals["chip"]): FactRow[] {
+  const direction = etf?.direction === "mixed" ? "｜方向分歧" : etf?.direction === "none" ? "｜未見異動" : "";
+  const funds = etf?.freshness === "fresh"
+    ? `增持 ${etf.active_buy_fund_count ?? "—"} 家｜減持 ${etf.active_sell_fund_count ?? "—"} 家${direction}${evidenceDate(etf.as_of_date)}`
+    : "近 10 日資料不足";
+  const delta = (value: OptionalNumber) => {
+    if (chip?.major_holders_freshness === "stale") return "資料已過期";
+    if (chip?.major_holders_freshness !== "fresh" || value == null) return "資料不足";
+    return `${value > 0 ? "+" : ""}${value.toFixed(2)} 百分點`;
+  };
+  const lending = chip?.lending_pressure === "elevated" ? "借券壓力偏高"
+    : chip?.lending_pressure === "normal" ? "借券壓力正常" : "資料不足";
+  return [
+    ["主動式 ETF", funds],
+    ["千張大戶週變化", delta(chip?.thousand_lot_delta_pct_pts) + evidenceDate(chip?.major_holders_as_of_date)],
+    ["四百張以上週變化", delta(chip?.large_holder_400_delta_pct_pts)],
+    ["百張以下週變化", delta(chip?.retail_delta_pct_pts)],
+    ["借券", lending + evidenceDate(chip?.lending_as_of_date)],
+  ];
+}
+
+export function buildLocalSignalFacts(signals: LocalSignals) {
+  const peer = signals.peer_strength;
+  const industry = peer?.industry_name?.trim();
+  const relative = (excess: OptionalNumber, rank: OptionalNumber) =>
+    `超額 ${percent(excess == null ? null : excess * 100, true)}｜${formatPercentile(rank)}`;
+  const peers: FactRow[] = [
+    ["所屬產業", industry && /[\u3400-\u9fff]/.test(industry) ? industry : "資料不足"],
+    ["同業 20 日", relative(peer?.industry_excess_return_20d, peer?.industry_return_percentile)],
+    ["同市場 20 日", relative(peer?.market_excess_return_20d, peer?.market_return_percentile)],
+    ["產業間 20 日排名", formatPercentile(peer?.industry_rank_percentile)],
+    ["雷達 AVWAP", localAvwapFacts(signals.avwap)],
+  ];
+  return [
+    { title: "營收與本業品質", rows: localFundamentalFacts(signals.fundamental) },
+    { title: "主動式 ETF 與大戶籌碼", rows: localChipFacts(signals.active_etf, signals.chip) },
+    { title: "同業強弱與 AVWAP 觀察線", rows: peers },
+  ];
+}
+
 function formatFactLines(rows: FactRow[]): string[] {
   return rows.map(([label, value]) => `- ${label}：${value}`);
 }
@@ -456,11 +539,12 @@ export function buildTechnicalIndicatorsCopyText(
   ];
   const indicators = result.technical_indicators;
   if (!indicators) {
-    const { chipRows, valuation } = companionFacts(result);
+    const { chipRows, valuation, localEvidence } = companionFacts(result);
     return [
       ...lines, "- 技術指標：資料不足",
       `- AVWAP：${formatAvwap(result.phase1_observation, symbol, getMarketCurrentPrice(snapshot))}`,
       ...formatFactLines(chipRows), ...formatFactLines(valuation),
+      ...localEvidence,
     ].join("\n");
   }
   const facts = buildMarketFacts(result, snapshot, indicators);
@@ -476,6 +560,7 @@ export function buildTechnicalIndicatorsCopyText(
       `| ${BAR_COLUMNS.join(" | ")} |`, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
       ...bars.map(cells => `| ${cells.join(" | ")} |`),
     ] : ["- 近 10 交易日價量序列：資料不足"]),
+    ...facts.localEvidence,
   ].join("\n");
 }
 

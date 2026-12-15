@@ -22,8 +22,8 @@ from ai_stock_sentinel.daily_radar.types import DailyRadarBucket, DailyRadarRisk
 from ai_stock_sentinel.technical.metrics import normalize_price_value_pct
 
 
-SCORING_VERSION = "daily-radar-scoring-v3.0"
-RULE_VERSION = "daily-radar-rules-v3.0"
+SCORING_VERSION = "daily-radar-scoring-v3.1"
+RULE_VERSION = "daily-radar-rules-v3.1"
 SCORING_CONFIG_VERSION = "daily-radar-scoring-config-v3"
 
 RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
@@ -42,6 +42,7 @@ RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
     "institutional_not_overextended": 12,
     "institutional_margin_contained": 6,
     "institutional_close_below_open": -8,
+    "institutional_single_day_upper_wick_risk": -10,
     "institutional_active_etf_consensus": 8,
     "institutional_active_etf_new_entry": 4,
     "institutional_active_etf_exit": -8,
@@ -124,6 +125,7 @@ RULE_SIGNAL_FAMILIES: dict[str, str] = {
     "institutional_not_overextended": "momentum",
     "institutional_margin_contained": "margin",
     "institutional_close_below_open": "price_structure",
+    "institutional_single_day_upper_wick_risk": "institutional_flow",
     "institutional_active_etf_consensus": "institutional_flow",
     "institutional_active_etf_new_entry": "institutional_flow",
     "institutional_active_etf_exit": "institutional_flow",
@@ -194,7 +196,9 @@ BUCKET_SIGNAL_FAMILY_CAPS: dict[str, dict[str, int]] = {
 }
 
 
-SELECTION_CONFIRMATION_POINTS = {"fundamental_growth": 4, "active_etf": 2, "peer_strength": 4}
+SELECTION_CONFIRMATION_POINTS = {
+    "fundamental_growth": 4, "monthly_revenue_momentum": 3, "active_etf": 2, "peer_strength": 4,
+}
 
 
 @dataclass(frozen=True)
@@ -275,7 +279,7 @@ def score_daily_radar_record(
     # Keep evidence from low-scoring buckets available to diagnostics without
     # changing the threshold for the public matched_rules list.
     selection_rule_codes = []
-    for rule in _selection_bucket_rules(ohlcv, indicators, technical_profile, selection_signals):
+    for rule in _selection_bucket_rules(ohlcv, indicators, technical_profile, selection_signals, flow):
         code = rule["rule_id"]
         if code in excluded:
             continue
@@ -311,12 +315,23 @@ def score_daily_radar_record(
         if bucket != primary_bucket and bucket_scores[bucket] >= active_config.secondary_bucket_threshold
     ]
 
+    market = _mapping(_mapping(market_context).get("market"))
+    is_otc = normalized["symbol"].endswith(".TWO")
+    resilient_otc = is_otc and market.get("small_cap_resilient") is True
     risk_penalties = _risk_penalties(
         normalized,
         market_context=market_context,
+        resilient_otc=resilient_otc,
         prefilter_result=prefilter_result,
         config=active_config,
     )
+    if market.get("index_breadth_divergence") is True and (
+        is_otc or not _same_market_strength(_mapping(selection_signals.get("peer_strength")))
+    ):
+        risk_penalties.append(_penalty(
+            None, -4, "指數與市場廣度背離，中小型股承壓。",
+            rule_code="risk_market_breadth_divergence", symbol=normalized["symbol"],
+        ))
     risk_penalties = [
         penalty
         for penalty in risk_penalties
@@ -345,6 +360,7 @@ def score_daily_radar_record(
     market_component = _market_context_component(
         market_context,
         risk_labels,
+        suppress_support=resilient_otc or "risk_market_breadth_divergence" in selection_rule_codes,
         config=active_config,
         excluded_rule_codes=excluded,
     )
@@ -500,7 +516,7 @@ def _score_institutional_accumulation(
 ) -> tuple[int, list[dict[str, Any]]]:
     score = 0
     rules: list[dict[str, Any]] = []
-    positive_days = _int(flow.get("consecutive_positive_days"))
+    positive_days = _int(_finite_float_or_none(flow.get("consecutive_positive_days")))
     if positive_days >= 5:
         score += 28
         rules.append(_rule("institutional_consecutive_flow", "法人連續累積觀察", days=positive_days))
@@ -754,12 +770,39 @@ def _score_support_retest(
     return score, rules
 
 
+def _single_day_upper_wick_risk(ohlcv: Mapping[str, Any], flow: Mapping[str, Any]) -> dict[str, Any] | None:
+    days = _finite_float_or_none(flow.get("consecutive_positive_days"))
+    # Recent-accumulation payloads can copy a multi-day total into three_party_net_shares.
+    net = flow.get("same_day_net_buy")
+    if "same_day_net_buy" not in flow and "cumulative_net_buy" not in flow and "net_buy_cumulative" not in flow:
+        net = flow.get("three_party_net_shares")
+    net = _finite_float_or_none(net)
+    if days not in (0, 1) or net is None or net <= 0:
+        return None
+    opening, high, low, close = (_finite_float_or_none(ohlcv.get(key)) for key in ("open", "high", "low", "close"))
+    if opening is None or high is None or low is None or close is None:
+        return None
+    if low <= 0 or high <= low or low > min(opening, close) or high < max(opening, close):
+        return None
+    amplitude = (high - low) / close
+    wick_ratio = (high - max(opening, close)) / (high - low)
+    # Decimal quote subtraction can put an exact threshold a few ulps below it.
+    if round(amplitude, 12) < 0.035 or round(wick_ratio, 12) < 0.55:
+        return None
+    return _rule("institutional_single_day_upper_wick_risk", "法人僅單日買超且留明顯上影線，留意短線隔日沖壓力。",
+                 days=days, net_buy=net, amplitude=amplitude, upper_wick_ratio=wick_ratio)
+
+
 def _selection_bucket_rules(
     ohlcv: Mapping[str, Any],
     indicators: Mapping[str, Any],
     technical_profile: Mapping[str, Any],
     signals: Mapping[str, Any],
+    flow: Mapping[str, Any],
 ) -> Iterable[dict[str, Any]]:
+    wick_risk = _single_day_upper_wick_risk(ohlcv, flow)
+    if wick_risk is not None:
+        yield wick_risk
     temporal = _mapping(technical_profile.get("temporal_evidence"))
     yield from _temporal_rules(ohlcv, indicators, temporal)
 
@@ -846,10 +889,30 @@ def _active_etf_exit(etf: Mapping[str, Any]) -> bool:
     )
 
 
+def _fundamental_risk_reasons(fundamental: Mapping[str, Any]) -> list[str]:
+    reasons = []
+    if fundamental.get("non_operating_earnings_reliance") is True:
+        reasons.append("稅後有盈餘，但本業營業利益未達正值")
+    if fundamental.get("revenue_status") == "available" and fundamental.get("revenue_contracting") is True:
+        reasons.append("單月營收年減達 20% 以上")
+    return reasons
+
+
+def _monthly_revenue_confirmed(fundamental: Mapping[str, Any]) -> bool:
+    if fundamental.get("revenue_status") != "available":
+        return False
+    if fundamental.get("revenue_accelerating") is True:
+        return True
+    yoy = _finite_float_or_none(fundamental.get("revenue_yoy_pct"))
+    mom = _finite_float_or_none(fundamental.get("revenue_mom_pct"))
+    return bool(yoy is not None and yoy >= 20.0 and mom is not None and mom >= 0.0)
+
+
 def _risk_penalties(
     record: Mapping[str, Any],
     *,
     market_context: Mapping[str, Any] | None,
+    resilient_otc: bool,
     prefilter_result: Mapping[str, Any] | None,
     config: ScoringConfig,
 ) -> list[dict[str, Any]]:
@@ -899,7 +962,7 @@ def _risk_penalties(
             )
         )
 
-    if _has_market_weakness(market_context):
+    if not resilient_otc and _has_market_weakness(market_context):
         penalties.append(_penalty("market_weakness", config.market_weakness_penalty, "大盤背景轉弱", market=_mapping(_mapping(market_context).get("market"))))
 
     if (
@@ -924,6 +987,13 @@ def _risk_penalties(
 
     signals = _mapping(record.get("selection_signals"))
     fundamental = _mapping(signals.get("fundamental"))
+    if reasons := _fundamental_risk_reasons(fundamental):
+        penalties.append(_penalty(
+            None, -6, "、".join(reasons), rule_code="risk_core_operating_loss_or_revenue_slump",
+            operating_income=_finite_float_or_none(fundamental.get("operating_income")),
+            revenue_ym=fundamental.get("revenue_ym"),
+            revenue_yoy_pct=_finite_float_or_none(fundamental.get("revenue_yoy_pct")),
+        ))
     pe_percentile = _finite_float_or_none(fundamental.get("pe_percentile"))
     bias = _finite_float_or_none(indicators.get("bias20"))
     if bias is not None and bias >= 10 and (
@@ -963,7 +1033,7 @@ def _cross_confirmation(
     if (
         "cross_confirmation_institutional_flow" not in excluded_rule_codes
         and _float(flow.get("three_party_net_shares")) > 0
-        and _int(flow.get("consecutive_positive_days")) >= 2
+        and _int(_finite_float_or_none(flow.get("consecutive_positive_days"))) >= 2
     ):
         score += 3
         components.append("institutional_flow")
@@ -992,6 +1062,9 @@ def _cross_confirmation(
         components.append("technical")
     if selection_signals:
         fundamental = _mapping(selection_signals.get("fundamental"))
+        can_confirm_growth = (
+            fundamental.get("is_loss_making") is False and not _fundamental_risk_reasons(fundamental)
+        )
         pe_band = fundamental.get("pe_band")
         etf = _mapping(selection_signals.get("active_etf"))
         increasing = _finite_float_or_none(etf.get("active_buy_fund_count"))
@@ -999,9 +1072,10 @@ def _cross_confirmation(
         confirmations = {
             "fundamental_growth": (
                 fundamental.get("eps_growth_signal") is True
-                and fundamental.get("is_loss_making") is False
+                and can_confirm_growth
                 and isinstance(pe_band, str) and bool(pe_band) and pe_band != "expensive"
             ),
+            "monthly_revenue_momentum": can_confirm_growth and _monthly_revenue_confirmed(fundamental),
             "active_etf": (
                 etf.get("freshness") == "fresh" and etf.get("direction") == "increase"
                 and ((increasing is not None and increasing >= 2) or (added is not None and added >= 1))
@@ -1015,14 +1089,17 @@ def _cross_confirmation(
     return {"score": min(14, score), "components": components}
 
 
-def _peer_strength_confirmed(peer: Mapping[str, Any]) -> bool:
+def _same_market_strength(peer: Mapping[str, Any]) -> bool:
     market_excess = _finite_float_or_none(peer.get("market_excess_return_20d"))
     market_rank = _finite_float_or_none(peer.get("market_return_percentile"))
+    return market_excess is not None and market_excess > 0 and market_rank is not None and 70 <= market_rank <= 100
+
+
+def _peer_strength_confirmed(peer: Mapping[str, Any]) -> bool:
     industry_rank = _finite_float_or_none(peer.get("industry_rank_percentile"))
     industry_excess = _finite_float_or_none(peer.get("industry_excess_return_20d"))
     return (
-        market_excess is not None and market_excess > 0
-        and market_rank is not None and 70 <= market_rank <= 100
+        _same_market_strength(peer)
         and (peer.get("industry_rank_percentile") is None or (industry_rank is not None and 60 <= industry_rank <= 100))
     ) or (
         industry_rank is not None and 65 <= industry_rank <= 100
@@ -1034,6 +1111,7 @@ def _market_context_component(
     market_context: Mapping[str, Any] | None,
     risk_labels: list[DailyRadarRiskLabel],
     *,
+    suppress_support: bool,
     config: ScoringConfig,
     excluded_rule_codes: set[str] | frozenset[str],
 ) -> dict[str, Any]:
@@ -1042,6 +1120,8 @@ def _market_context_component(
         if "market_context_weakness_penalty" in excluded_rule_codes:
             return {"score": 0, "label": "weak_excluded", "details": dict(market)}
         return {"score": config.weak_market_component, "label": "weak", "details": dict(market)}
+    if suppress_support:
+        return {"score": 0, "label": "neutral", "details": dict(market)}
     if market.get("above_ma20") is True and market.get("above_ma60") is True and str(market.get("volatility_state") or "") in {"normal", "stable"}:
         if "market_context_supportive" in excluded_rule_codes:
             return {"score": 0, "label": "supportive_excluded", "details": dict(market)}

@@ -1,21 +1,24 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from itertools import batched
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.clock import TAIPEI_TZ
 from ai_stock_sentinel.data_sources.fundamental.normalizers import (
     NormalizedDividendEvent,
     NormalizedFundamentalPeriod,
+    NormalizedMonthlyRevenue,
 )
-from ai_stock_sentinel.db.models import CompanyDividendEvent, CompanyFundamentalPeriod
+from ai_stock_sentinel.db.models import CompanyDividendEvent, CompanyFundamentalPeriod, SharedBackgroundContext
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,42 @@ class LoadedFundamentalPeriod:
     source_dataset: str
     first_observed_at: datetime
     last_observed_at: datetime
+    raw_payload: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+
+def store_monthly_revenue(
+    session: Session, rows: Iterable[NormalizedMonthlyRevenue], *, observed_date: date,
+) -> int:
+    insert = postgresql_insert if _is_postgresql(session) else sqlite_insert
+    # PostgreSQL cannot update one conflict target twice in the same INSERT.
+    revisions = {
+        f"monthly_revenue:{row.symbol}:{row.revenue_ym}:{row.payload_hash[:12]}": row
+        for row in rows
+    }
+    for batch in batched(revisions.items(), 500):
+        values = []
+        for replay_key, row in batch:
+            report_date = row.source_report_date
+            as_of_date = max(report_date, observed_date) if report_date else observed_date
+            report = report_date.isoformat() if report_date else None
+            values.append({
+                "symbol": row.symbol, "context_type": "monthly_revenue",
+                "applicable_consumers": ["*"], "freshness": "fresh", "as_of_date": as_of_date,
+                "source": {
+                    "provider": "official_openapi", "dataset": row.source_dataset,
+                    "report_date": report, "observed_date": observed_date.isoformat(),
+                    "payload_hash": row.payload_hash,
+                },
+                "payload": {**asdict(row), "source_report_date": report, "data_dates": [as_of_date.isoformat()]},
+                "replay_key": replay_key,
+            })
+        # Re-fetching an identical revision updates only its last observation.
+        # Moving as_of_date would remove evidence from an earlier replay.
+        session.execute(insert(SharedBackgroundContext).values(values).on_conflict_do_update(
+            index_elements=["symbol", "context_type", "replay_key"],
+            set_={"updated_at": func.now()},
+        ))
+    return len(revisions)
 
 
 def store_fundamental_periods(
@@ -386,6 +425,7 @@ def _materialize_loaded_periods(
                 source_dataset=row.source_dataset,
                 first_observed_at=row.first_observed_at,
                 last_observed_at=row.last_observed_at,
+                raw_payload=row.raw_payload,
             )
         )
     return materialized
@@ -542,4 +582,5 @@ __all__ = [
     "load_latest_fundamental_periods",
     "store_dividend_events",
     "store_fundamental_periods",
+    "store_monthly_revenue",
 ]
