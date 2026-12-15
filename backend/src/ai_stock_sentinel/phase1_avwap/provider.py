@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date
@@ -222,18 +222,29 @@ class ArchiveFirstDailyPriceProvider:
         fallback_provider: Any | None = None,
         provider_mode: str | None = None,
         min_trading_bars: int = 60,
+        archive_only_symbols: Iterable[str] = (),
     ) -> None:
         self._session = session
-        self._fallback_provider = fallback_provider or TwseDailyPriceProvider()
         self._provider_mode = provider_mode or os.getenv(
             "DAILY_RADAR_AVWAP_PROVIDER_MODE",
             "archive_first",
         )
         if self._provider_mode not in self._MODES:
             raise ValueError("invalid DAILY_RADAR_AVWAP_PROVIDER_MODE")
+        self._fallback_provider = fallback_provider
+        if fallback_provider is None and self._provider_mode != "official_only":
+            self._fallback_provider = TwseDailyPriceProvider()
+        self._archive_only_symbols = frozenset(s.strip().upper() for s in archive_only_symbols)
         self._min_trading_bars = max(1, min_trading_bars)
         self._archive_dates: dict[tuple[str, date, date], list[date]] = {}
         self._prepared_results: dict[tuple[str, date, date], DailyPriceHistoryResult | Exception | None] | None = None
+
+    def for_archive_only_symbols(self, symbols: Iterable[str]) -> ArchiveFirstDailyPriceProvider:
+        """Scope this batch without sharing prepared results with the next refresh."""
+        return ArchiveFirstDailyPriceProvider(
+            self._session, fallback_provider=self._fallback_provider, provider_mode=self._provider_mode,
+            min_trading_bars=self._min_trading_bars, archive_only_symbols=(*self._archive_only_symbols, *symbols),
+        )
 
     def begin_refresh(self) -> None:
         self._prepared_results = None
@@ -243,6 +254,8 @@ class ArchiveFirstDailyPriceProvider:
             reset()
 
     def source_provider(self, symbol: str) -> str:
+        if symbol.strip().upper() in self._archive_only_symbols:
+            return "taiwan_daily_bars"
         if self._provider_mode in {"yfinance_only", "remote_only"}:
             return _provider_metadata(
                 self._fallback_provider,
@@ -253,6 +266,8 @@ class ArchiveFirstDailyPriceProvider:
         return "taiwan_daily_bars_local_first"
 
     def source_dataset(self, symbol: str) -> str:
+        if symbol.strip().upper() in self._archive_only_symbols:
+            return "taiwan_market_daily_ohlcv"
         if self._provider_mode in {"yfinance_only", "remote_only"}:
             return _provider_metadata(
                 self._fallback_provider,
@@ -300,7 +315,8 @@ class ArchiveFirstDailyPriceProvider:
     def _archive_history_result(
         self, symbol: str, *, start_date: date, end_date: date,
     ) -> DailyPriceHistoryResult | None:
-        if self._provider_mode in {"yfinance_only", "remote_only"}:
+        archive_only = symbol.strip().upper() in self._archive_only_symbols
+        if not archive_only and self._provider_mode in {"yfinance_only", "remote_only"}:
             return None
         rows = get_taiwan_daily_bars(
             self._session,
@@ -346,9 +362,10 @@ class ArchiveFirstDailyPriceProvider:
                                   "actual_start_date": bars[0].trade_date.isoformat(),
                                   "actual_end_date": bars[-1].trade_date.isoformat()},
                 )
-        self._check_short_listed_history(symbol, rows=rows, start_date=start_date, end_date=end_date)
-        if self._provider_mode in {"official_first", "archive_first"}:
-            return None
+        if not archive_only:
+            self._check_short_listed_history(symbol, rows=rows, start_date=start_date, end_date=end_date)
+            if self._provider_mode in {"official_first", "archive_first"}:
+                return None
         return DailyPriceHistoryResult(
             bars=[],
             source_provider="taiwan_daily_bars",

@@ -722,6 +722,33 @@ test("Analyze deterministic research supports copy without retired feature reque
 
 });
 
+test("Analyze combines chart titles at the same displayed price but keeps both legend items", async ({ page }) => {
+  await authenticate(page);
+  await installApiMocks(page, { analyzeResult: {
+    ...quickAnalyzeResult,
+    position_risk_plan: { ...quickAnalyzeResult.position_risk_plan, chase_limit_price: 3080.004 },
+  } });
+  // The chart draws its titles on canvas, outside the DOM legend.
+  await page.addInitScript(() => {
+    const titles = new Set<string>();
+    Object.assign(window, { priceLineTitles: titles });
+    const fillText = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+      if (/觀察買區|跳空勿追/.test(text)) titles.add(text);
+      fillText.call(this, text, ...args);
+    };
+  });
+  await page.goto("/analyze");
+  await page.getByRole("button", { name: "開始分析" }).click();
+  const legend = page.getByTestId("stock-structure-chart").getByRole("listitem");
+  await expect(legend.filter({ hasText: /觀察買區上緣|跳空勿追上限/ })).toHaveCount(2);
+  await expect(legend.filter({ hasText: "觀察買區上緣" })).toContainText("3080");
+  await expect(legend.filter({ hasText: "跳空勿追上限" })).toContainText("3080.004");
+  await expect.poll(() => page.evaluate(() =>
+    [...(window as typeof window & { priceLineTitles: Set<string> }).priceLineTitles].sort()
+  )).toEqual(["觀察買區上緣 · 跳空勿追上限", "觀察買區下緣"]);
+});
+
 test("Analyze veto overrides a positive position and keeps only readable warnings and sparse price levels", async ({ page }) => {
   await authenticate(page);
   await installApiMocks(page, { analyzeResult: {

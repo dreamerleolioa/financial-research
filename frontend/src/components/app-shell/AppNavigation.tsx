@@ -44,6 +44,22 @@ function RadarIcon(props: IconProps) {
   );
 }
 
+function SentinelIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M12 2 4 5v6c0 5 3.5 8.5 8 11 4.5-2.5 8-6 8-11V5Z" strokeLinejoin="round" />
+      <path d="M8 12h2l1.5-4 2 7 1.5-3h1" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function EtfIcon(props: IconProps) {
   return (
     <svg
@@ -75,6 +91,13 @@ const navigationItems: NavigationItem[] = [
     to: "/daily-radar",
     icon: RadarIcon,
     matches: (pathname) => pathname.startsWith("/daily-radar"),
+  },
+  {
+    label: "釘選哨兵",
+    mobileLabel: "哨兵",
+    to: "/sentinel",
+    icon: SentinelIcon,
+    matches: (pathname) => pathname.startsWith("/sentinel"),
   },
   {
     label: "主動式 ETF",
@@ -137,7 +160,7 @@ export function MobileBottomNavigation() {
       aria-label="行動版主要功能"
       className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-shell/95 px-2 pt-1.5 pb-[calc(env(safe-area-inset-bottom)+0.375rem)] shadow-[0_-12px_30px_oklch(0.12_0.01_165/0.12)] backdrop-blur-sm lg:hidden"
     >
-      <ul className="mx-auto grid max-w-md grid-cols-3 gap-1">
+      <ul className="mx-auto grid max-w-md grid-cols-4 gap-1">
         {navigationItems.map((item) => {
           const isCurrent = item.matches(pathname);
           const Icon = item.icon;

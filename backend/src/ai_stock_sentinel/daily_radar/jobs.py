@@ -628,10 +628,14 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
                 unit(db, job, 'scoring', generation=gen, deps=required, now=now)
             if 'auxiliary' in job.lanes:
                 from ai_stock_sentinel.daily_radar.managed_raw_data import select_managed_raw_data_symbols
+                from ai_stock_sentinel.phase1_avwap.universe import resolve_phase1_refresh_symbol_set
                 if 'managed_symbols' not in scope:
                     selection = select_managed_raw_data_symbols(db, run_date=job.run_date)
                     scope['managed_symbols'], scope['managed_deferred'] = list(selection.symbols), selection.deferred_recent_symbol_count
-                stages = [('avwap', {'symbol': symbol}) for symbol in prepared.selected_symbols]
+                avwap = resolve_phase1_refresh_symbol_set(db, seed_symbols=list(prepared.selected_symbols))
+                stages = [('avwap', {'symbol': symbol, 'archive_only': True}
+                           if symbol in avwap.sentinel_only_symbols else {'symbol': symbol})
+                          for symbol in avwap.symbols]
                 stages.extend(('managed-raw', {'symbol': symbol, 'managed_symbols': scope['managed_symbols'],
                     'deferred': scope['managed_deferred']}) for symbol in scope['managed_symbols'])
                 _units(db, job, stages, generation=gen, deps=[prep], lane='auxiliary', required=False, now=now)

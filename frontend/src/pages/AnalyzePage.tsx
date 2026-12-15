@@ -5,6 +5,7 @@ import type { AnalysisRedFlag, AnalyzeResponse, PositionRiskPlan } from "../lib/
 import { StockStructureChart } from "../components/charts/StockStructureChart";
 import { TechnicalIndicatorsPanel } from "../components/TechnicalIndicatorsPanel";
 import { WorkspaceEmptyState } from "../components/app-shell/WorkspaceEmptyState";
+import { PinSentinelButton } from "../components/sentinel/PinSentinelButton";
 import { formatAnalysisError } from "../lib/presentationLabels";
 import { buildRedTeamPromptCopyText } from "../lib/redTeamPrompt";
 import {
@@ -427,6 +428,7 @@ export default function AnalyzePage() {
               <p className="truncate text-sm font-medium text-text-primary">{analyzedDisplayName}</p>
               <p className="mt-0.5 text-xs text-text-faint">確定性分析已更新，可複製資料進行外部研究。</p>
             </div>
+            <PinSentinelButton symbol={analyzedSymbol} />
           </div>
         )}
       </section>

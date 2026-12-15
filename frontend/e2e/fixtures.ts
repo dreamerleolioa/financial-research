@@ -1,4 +1,5 @@
 import type { Page, Route } from "@playwright/test";
+import type { SentinelItem } from "../src/lib/sentinelTypes";
 
 const API_ORIGIN = "http://127.0.0.1:8001";
 
@@ -614,10 +615,47 @@ export const activeEtfDaily = {
   ],
 };
 
+const sentinelDate = "2026-07-16";
+
+export function sentinelItem(symbol: string, sort_order: number): SentinelItem {
+  const item: SentinelItem = {
+    symbol, sort_order, created_at: "2026-07-16T10:00:00Z", as_of_date: sentinelDate,
+    name: null, close: null, previous_close: null, change_pct: null, ma20: null, volume: null,
+    avwap_freshness: "missing", avwap_anchors: [], institutional_net_shares: null,
+    institutional_sell_volume_pct: null, alerts: [], red_flags: [], status: "data_gap",
+  };
+  if (symbol === "3661.TW") {
+    return { ...item, name: "世芯-KY", close: 3100, previous_close: 3100, change_pct: 0,
+      avwap_freshness: "fresh", avwap_anchors: [
+        { anchor_key: "swing_low_60d", label: "60 日低點 AVWAP", avwap: 2950, anchor_date: "2026-06-09", broken: false },
+        { anchor_key: "high_volume_60d", label: "60 日大量 AVWAP", avwap: 3020, anchor_date: "2026-06-18", broken: false },
+      ],
+      ma20: 3000, institutional_net_shares: 0, volume: 500000, status: "watch" };
+  }
+  if (symbol !== "2330.TW") return item;
+  return {
+    ...item, name: "台積電", close: 980, previous_close: 1000, change_pct: -2, ma20: 1020,
+    volume: 1000000, institutional_net_shares: -62000, institutional_sell_volume_pct: 6.2,
+    avwap_freshness: "fresh", avwap_anchors: [
+      { anchor_key: "swing_low_60d", label: "60 日低點 AVWAP", avwap: 990, anchor_date: "2026-06-09", broken: true },
+      { anchor_key: "high_volume_60d", label: "60 日大量 AVWAP", avwap: 960, anchor_date: "2026-06-18", broken: false },
+    ],
+    status: "alert",
+    alerts: [
+      { code: "below_ma20", severity: "critical", label: "跌破 MA20 1020", detail: "收盤 980 低於 20 日均線 1020" },
+      { code: "below_avwap_swing_low_60d", severity: "critical", label: "跌破 60 日低點 AVWAP 990", detail: "收盤 980 低於60 日低點 AVWAP 990" },
+      { code: "institutional_net_selling", severity: "critical", label: "法人賣超達成交量 6.2%", detail: "當日三大法人淨賣超 62,000 股，佔成交量 6.2%" },
+      { code: "red_flag_revenue_severe_contraction", severity: "critical", label: "月營收重摔", detail: "月營收較去年同期下滑至少 20%" },
+      { code: "red_flag_active_etf_sync_sell", severity: "warning", label: "主動式 ETF 同步減持", detail: "多檔主動式 ETF 減持且沒有增持" },
+    ],
+  };
+}
+
 interface ApiMockOptions {
   usersByToken?: Record<string, unknown>;
   googleCodeDelayMs?: number;
   dailyRadar?: unknown | null;
+  sentinelItems?: SentinelItem[];
   activeEtfDaily?: unknown | null;
   analyzeResult?: unknown;
   analyzeResponsesBySymbol?: Record<string, MockResponse>;
@@ -644,6 +682,7 @@ export async function installApiMocks(page: Page, options: ApiMockOptions = {}) 
   const dailyRadar = options.dailyRadar === undefined ? null : options.dailyRadar;
   const activeEtfResponse = options.activeEtfDaily === undefined ? null : options.activeEtfDaily;
   const analyzeResult = options.analyzeResult ?? quickAnalyzeResult;
+  const pins = [...(options.sentinelItems ?? [])];
 
   await page.route("https://accounts.google.com/**", (route) => route.abort());
   await page.route(`${API_ORIGIN}/**`, async (route) => {
@@ -676,6 +715,30 @@ export async function installApiMocks(page: Page, options: ApiMockOptions = {}) 
       return dailyRadar
         ? json(route, dailyRadar)
         : json(route, { detail: "No public Daily Radar run is available." }, 404);
+    }
+    if (method === "GET" && pathname === "/sentinel") {
+      return json(route, { max_symbols: 20, count: pins.length, as_of_date: sentinelDate, items: pins });
+    }
+    if (method === "POST" && pathname === "/sentinel") {
+      const symbol = request.postDataJSON().symbol.trim().toUpperCase();
+      if (!/^[1-9][0-9]{3}\.(?:TW|TWO)$/.test(symbol)) {
+        return json(route, { detail: "目前僅支援台灣上市（.TW）與上櫃（.TWO）個股，不支援 ETF、權證或特別股分析" }, 422);
+      }
+      const existing = pins.find(item => item.symbol === symbol);
+      if (existing) return json(route, existing);
+      if (pins.length >= 20) {
+        return json(route, { code: "SENTINEL_LIMIT_REACHED", message: "最多只能釘選 20 檔標的，請先移除既有釘選再新增。" }, 409);
+      }
+      const item = sentinelItem(symbol, Math.max(0, ...pins.map(pin => pin.sort_order)) + 1);
+      pins.push(item);
+      return json(route, item, 201);
+    }
+    if (method === "DELETE" && pathname.startsWith("/sentinel/")) {
+      const symbol = decodeURIComponent(pathname.slice("/sentinel/".length)).trim().toUpperCase();
+      const index = pins.findIndex(item => item.symbol === symbol);
+      if (index === -1) return json(route, { detail: "找不到此釘選標的。" }, 404);
+      pins.splice(index, 1);
+      return json(route, { deleted: true, symbol });
     }
     if (method === "GET" && pathname === "/active-etf-holdings/daily") {
       return activeEtfResponse

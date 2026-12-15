@@ -86,6 +86,7 @@ def notify_discord_endpoint(payload: DiscordDigestRequest, db: Session = Depends
     return notify_discord(
         db, market=payload.market, run_date=payload.run_date, force=payload.force,
         webhook_url=payload.webhook_url.get_secret_value() if payload.webhook_url else None,
+        sentinel_webhook_url=payload.sentinel_webhook_url.get_secret_value() if payload.sentinel_webhook_url else None,
     )
 
 

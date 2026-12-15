@@ -270,6 +270,31 @@ test("Tiers and ranks follow the API order through combined filters", async ({ p
   await expect(remaining).toBeVisible();
 });
 
+test("Radar rows align across different numbers of risk badges without overflow", async ({ page }) => {
+  await authenticate(page);
+  const base = radarRun.candidates[0];
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [
+    base,
+    { ...base, symbol: "2317.TW", name: "鴻海", risk_labels: ["overextended", "flow_conflict", "margin_crowding"] },
+  ] } });
+  await page.goto("/daily-radar");
+  const rows = page.locator("[data-daily-radar-candidate]");
+  await expect(rows).toHaveCount(2);
+  for (const width of [320, 375, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(await rows.evaluateAll(nodes => nodes.every(row => row.scrollWidth <= row.clientWidth))).toBe(true);
+    if (width < 1024) continue;
+    const scores = await rows.getByText(/^綜合評分 /).evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().left));
+    expect(scores).toHaveLength(2);
+    expect(scores[0]).toBe(scores[1]);
+    const details = rows.last().getByRole("button", { name: "查看細節" });
+    const right = await details.evaluate(node => node.getBoundingClientRect().right);
+    const badge = rows.last().getByText("融資偏擁擠", { exact: true });
+    expect(await badge.evaluate(node => node.getBoundingClientRect().right)).toBeCloseTo(right, 0);
+  }
+});
+
 for (const width of [320, 375, 1024, 1280]) {
   test(`Radar and price map fit ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });

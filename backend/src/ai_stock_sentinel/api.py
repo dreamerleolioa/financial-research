@@ -19,6 +19,7 @@ from ai_stock_sentinel.config import configure_logging
 from ai_stock_sentinel.daily_radar.router import router as daily_radar_router
 from ai_stock_sentinel.data_sources.fundamental.router import router as fundamental_router
 from ai_stock_sentinel.maintenance import MaintenanceMiddleware
+from ai_stock_sentinel.sentinel.router import router as sentinel_router
 
 configure_logging()
 
@@ -96,6 +97,7 @@ app.include_router(daily_radar_router)
 app.include_router(calibration_router)
 app.include_router(fundamental_router)
 app.include_router(active_etf_holdings_router)
+app.include_router(sentinel_router)
 
 
 @app.get("/health")

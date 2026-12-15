@@ -1,8 +1,8 @@
-> 2026-10-02 功能範圍：產品保留個股分析、Daily Radar 與主動式 ETF。關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP／籌碼背景採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
+> 2026-12-15 Wave 2 提供個股分析、Daily Radar、釘選哨兵與主動式 ETF。舊關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP 刷新涵蓋雷達標的及活躍帳號的台股釘選，籌碼背景仍採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
 
 # 前端架構規格
 
-> 最近同步：2026-10-02。本文記錄目前已落地的前端架構事實；短期執行討論不放在這裡。
+> 最近同步：2026-12-15。本文記錄目前已落地的前端架構事實；短期執行討論不放在這裡。
 > 現行 Analyze 只呈現 deterministic 技術、籌碼、基本面與策略結果，不再提供站內 LLM 分析。本文後段若仍出現 `skip_ai` 或 AI 報告，視為退役歷史設計；對外延伸研究由使用者複製客觀資料包，可選擇附上中立提問或反方挑刺 Prompt。
 
 ## 技術棧
@@ -23,7 +23,7 @@
 2. `QueryClientProvider`：提供 TanStack Query cache、request state 與 invalidation 能力。
 3. `BrowserRouter`：以 `APP_BASE_URL` 作為 basename。
 4. `AuthProvider`：管理登入狀態與 token。
-5. `ProtectedRoute`：保護 `/analyze`、`/daily-radar`、`/active-etf`。
+5. `ProtectedRoute`：保護 `/analyze`、`/daily-radar`、`/sentinel`、`/active-etf`。
 
 這個順序的重點是：API page 和 feature hooks 都能讀到 auth context 與 query client，route 保護邏輯仍集中在入口，不分散到各 page。
 
@@ -31,9 +31,9 @@
 
 `frontend/src/App.tsx` 是登入後共用的 App Shell，只負責產品框架、導覽、使用者控制、主題切換與 route outlet，不承接任何 domain data flow。
 
-- `1024px` 以上使用 224px 左側欄，主要流程為個股分析、盤後觀察雷達與主動式 ETF 持股追蹤。
+- `1024px` 以上使用 224px 左側欄，主要流程為個股分析、盤後觀察雷達、釘選哨兵與主動式 ETF 持股追蹤。
 - 桌面 App Shell 使用完整 viewport 寬度，側欄固定貼齊左側；主要內容從側欄後方開始，左對齊並限制最大寬度為 1440px，超寬螢幕的剩餘空間保留在右側。
-- `1024px` 以下使用 56px 頂部列與固定三項底部導覽，標籤為分析、雷達、ETF。
+- 小於 `1024px` 時使用 56px 頂部列與固定四欄底部導覽，標籤為分析、雷達、哨兵、ETF，每項至少高 48px。
 - 共用導覽與 icon 定義集中在 `frontend/src/components/app-shell/AppNavigation.tsx`。Route page 不自行建立另一套全域導覽。
 - App Shell 提供 `跳至主要內容` 連結。每個登入後 route 由 App Shell 產生唯一的 page-level `h1`；頁面內可見區塊從 `h2` 開始，避免產品名稱與 route 標題互相競爭。
 - App Shell 不設定 320px 固定最小寬度。320px viewport 在有傳統垂直捲軸時，可用內容寬度可能小於 320px，外框必須跟隨 `documentElement.clientWidth` 收縮，不能產生水平頁面捲動。
@@ -149,6 +149,12 @@ TanStack Query 管理 server state：
 - 候選抽屜在價位座標條下方以 `StockStructureChart` 繪製歷史收盤序列。目前 `input_snapshot.replay_input.record.price_history` 只存日期與收盤價。依既有快照呈現收盤折線，資料足夠時疊加 MA20／60、可用的最新 AVWAP 與支撐壓力線。只有具備完整開高低收時才畫日 K，缺少成交量時不補量柱。抽屜亦顯示觀察理由、隔日觀察點、失效條件、背景脈絡、`input_snapshot.phase1_avwap_context` 的試驗版 AVWAP 脈絡、可讀規則細節與資料日期。技術細節不得顯示分類分數、規則代碼或完整 raw input snapshot。
 - 試驗版 AVWAP trace：只在 detail drawer 顯示 anchors、距離、資料日期、dataset、adjustment mode 與 missing snapshot 狀態；不得改 Daily Radar scoring/ranking/bucket/matched rules。
 
+## Wave 2 釘選哨兵
+
+- `/sentinel` 延遲載入 `SentinelPage`。使用者可輸入完整台股代碼，或從分析結果、候選清單與抽屜透過 `PinSentinelButton` 切換釘選。滿 20 檔後仍可移除。
+- `hooks/useSentinel.ts` 共用 TanStack Query 的 `["sentinel"]` 及各代碼的進行中狀態。`lib/sentinelApi.ts` 透過 `requestJson` 呼叫 `GET /sentinel`、`POST /sentinel`、`DELETE /sentinel/{symbol}`。更新後同步快取並重讀清單，帳號切換後不接受舊帳號的寫入回應。
+- 依警報嚴重度和 `sort_order` 排列，顯示每筆 `label` 與 `detail`，不顯示內部代碼。只呈現當日新鮮的 `phase1_avwap` 支撐快照，缺值不補零。Discord 擁有者與頻道設定只留在後端及工作流。
+
 ## Active ETF Surface
 
 `ActiveEtfPage` 是各家主動式 ETF 每日公開持股差異的獨立觀察面，不是 Daily Radar 的候選來源，也不改動任何 deterministic scoring、ranking 或風險標籤。
@@ -217,7 +223,7 @@ Page 不應做：
 
 ## 功能退役邊界
 
-關注列表、個人持股與未接入頁面的歷史趨勢元件已刪除。個股分析、Daily Radar 與主動式 ETF 是現行入口；歷史資料表與後端分析所需的昨日 context 保留。API 客戶端不再保留 `historyApi.ts`，前端也不再保留 `ConfidenceChart` 或持股專用 async-map helpers。
+關注列表、個人持股與未接入頁面的歷史趨勢元件已刪除。舊路徑 `/watchlist`、`/portfolio`、`/portfolio/closed` 一律導回 `/analyze`，不呼叫舊 API。歷史資料表與後端分析所需的昨日 context 保留。API 客戶端不再保留 `historyApi.ts`，前端也不再保留 `ConfidenceChart` 或持股專用 async-map helpers。
 
 ## 驗證命令
 

@@ -313,20 +313,19 @@ jobs:
             --data "${daily_radar_payload}")"
           echo "HTTP status: ${http_status}"
           if [[ ! "$http_status" =~ ^2[0-9][0-9]$ ]]; then
-            cat "$response_file"
             exit 1
           fi
           jq -r '
+            def reason_counts: (. // {}) | to_entries | group_by(.value) | map({key: .[0].value, value: length}) | from_entries;
             "status: \(.status // "n/a")",
             "step: \(.step // "n/a")",
             "run_date: \(.run_date // "n/a")",
             "symbol_count: \(.symbol_count // "n/a")",
             "records_written: \(.records_written // "n/a")",
             "missing_symbols_count: \(if (.missing_symbols | type) == "array" then (.missing_symbols | length) else "n/a" end)",
-            "missing_symbol_reasons: \(.missing_symbol_reasons // {})",
+            "missing_reason_counts: \(.missing_symbol_reasons | reason_counts)",
             "skipped_symbols_count: \(if (.skipped_symbols | type) == "array" then (.skipped_symbols | length) else "n/a" end)",
-            "skipped_symbol_reasons: \(.skipped_symbol_reasons // {})",
-            "detail: \(.detail // "n/a")"
+            "skipped_reason_counts: \(.skipped_symbol_reasons | reason_counts)"
           ' "$response_file"
           if ! jq -e '.status == "completed"' "$response_file" >/dev/null; then
             echo "AVWAP refresh is optional evidence for scoring; leaving job successful for non-completed business status."
@@ -687,6 +686,7 @@ jobs:
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           RADAR_CLOSE_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_SENTINEL_WEBHOOK_URL: ${{ secrets.DISCORD_SENTINEL_WEBHOOK_URL }}
         run: python .github/scripts/daily_radar_close.py notify-discord
       - name: Preserve scoring readiness
         if: always()
@@ -788,20 +788,19 @@ jobs:
             --data "${daily_radar_payload}")" || refresh_http_status=000
           echo "Refresh HTTP status: ${refresh_http_status}"
           if [[ ! "$refresh_http_status" =~ ^2[0-9][0-9]$ ]]; then
-            cat "$refresh_response_file"
             avwap_repair_completed=false
           else
             jq -r '
+              def reason_counts: (. // {}) | to_entries | group_by(.value) | map({key: .[0].value, value: length}) | from_entries;
               "status: \(.status // "n/a")",
               "step: \(.step // "n/a")",
               "run_date: \(.run_date // "n/a")",
               "symbol_count: \(.symbol_count // "n/a")",
               "records_written: \(.records_written // "n/a")",
               "missing_symbols_count: \(if (.missing_symbols | type) == "array" then (.missing_symbols | length) else "n/a" end)",
-              "missing_symbol_reasons: \(.missing_symbol_reasons // {})",
+              "missing_reason_counts: \(.missing_symbol_reasons | reason_counts)",
               "skipped_symbols_count: \(if (.skipped_symbols | type) == "array" then (.skipped_symbols | length) else "n/a" end)",
-              "skipped_symbol_reasons: \(.skipped_symbol_reasons // {})",
-              "detail: \(.detail // "n/a")"
+              "skipped_reason_counts: \(.skipped_symbol_reasons | reason_counts)"
             ' "$refresh_response_file" || avwap_repair_completed=false
             if ! jq -e '.status == "completed"' "$refresh_response_file" >/dev/null; then
               echo "AVWAP repair did not complete; continue to rescore so optional evidence does not mask scoring readiness."

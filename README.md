@@ -34,7 +34,7 @@ AI Stock Sentinel 是一套個股研究與投資紀律輔助系統。後端以 P
 
 ## 目前架構摘要
 
-> 2026-10-02 功能範圍：產品保留個股分析、Daily Radar 與主動式 ETF。關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP／籌碼背景採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
+> 2026-12-15 Wave 2 提供個股分析、Daily Radar、釘選哨兵與主動式 ETF。舊關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP 刷新涵蓋雷達標的及活躍帳號的台股釘選，籌碼背景仍採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
 
 
 - `/analyze` 將技術、籌碼與基本面分析搭配 `local_signals` 多維本地研究證據。可複製客觀資料包給自選的 AI 工具，服務本身不呼叫外部模型。
@@ -271,6 +271,7 @@ FUNDAMENTAL_PROVIDER_MODE="official_cache_first"             # finmind_only | of
 | Secret   | `DAILY_RADAR_INTERNAL_TOKEN` | Daily Radar workflow 呼叫內部 API 的 Bearer token |
 | Secret   | `CALIBRATION_REPORT_PASSPHRASE` | 月度 production calibration artifact 的 AES-256 對稱加密密碼 |
 | Secret | `DISCORD_WEBHOOK_URL` | 選填。供月度校準成功／失敗通知及每日雷達焦點、突破與失效摘要使用。 |
+| Secret | `DISCORD_SENTINEL_WEBHOOK_URL` | 選填。盤後通知請求可傳入擁有者專用頻道。 |
 | Variable | `VITE_API_URL`               | 前端 build 時注入後端 URL                         |
 | Variable | `VITE_GOOGLE_CLIENT_ID`      | 前端 Google OAuth client ID                       |
 
@@ -297,6 +298,8 @@ FUNDAMENTAL_PROVIDER_MODE="official_cache_first"             # finmind_only | of
 | `DAILY_RADAR_AVWAP_PROVIDER_MODE` | AVWAP 未還原行情來源；預設 `archive_first`，獨立於 scoring 日線；`remote_only` 可跳過本地歸檔 |
 | `FUNDAMENTAL_PROVIDER_MODE` | 正式範本 `official_cache_first`，先讀本地官方版本庫，歷史不足再補查 |
 | `DISCORD_WEBHOOK_URL` | 每日推播選填。後端設定優先，未設定時才使用工作流隨請求傳入的 webhook。 |
+| `DISCORD_SENTINEL_OWNER_USER_ID` 或 `DISCORD_SENTINEL_OWNER_EMAIL` | 選填。指定唯一活躍擁有者，ID 優先。未指定或無法識別時略過哨兵通知。 |
+| `DISCORD_SENTINEL_WEBHOOK_URL` | 擁有者專用 webhook，後端設定優先於工作流。兩者均未設時，擁有者的警報會另發到原雷達頻道。若該頻道有其他成員，請先設定私人頻道再啟用擁有者。 |
 
 借券只有在官方市場報表成功解析且包含資料日證據時，才將未出現的個股記為零成交；
 解析不完整或報表取得失敗會保留缺口／退回 FinMind，不以零代替來源失敗。
@@ -343,6 +346,11 @@ pnpm dev
 - 候選抽屜依既有快照繪製歷史收盤折線，資料足夠時疊加 MA20／60、可用 AVWAP 與支撐壓力線。目前快照只存日期與收盤價。有完整開高低收時才畫日 K，想看日 K 與成交量可從抽屜前往單股完整分析。
 - candidate trace 包含 market regime、relative strength 或缺資料原因、scoring/rule version、score breakdown、data dates、replayable evidence、shared background context cache trace 與 background context labels
 
+**Wave 2 釘選哨兵（`/sentinel`）**
+
+- 從個股分析結果、雷達清單或明細一鍵釘選，也可直接輸入 `2330.TW`、`6488.TWO` 等完整代碼。每人最多 20 檔，只記代碼，不記持股。
+- 依資料基準日合併顯示跌破 MA20、跌破當日 AVWAP 支撐、法人淨賣超達成交量 5% 和個股排雷紅燈。缺值保留為「—」。`phase1_avwap` 每日刷新納入釘選，新增後可能尚無當日快照。
+
 **主動式 ETF（`/active-etf`）**
 
 - 單日與區間持股變化、相鄰快照差異與跨基金共識
@@ -365,7 +373,7 @@ API lifespan 依 `DATABASE_MIGRATION_MODE` 執行 upgrade 或 verify；GCP 正�
 
 - `GET /health`
 - `POST /analyze` — 新倉策略分析
-- `POST /analyze/position` — 持股操作建議
+- `GET /sentinel`、`POST /sentinel`、`DELETE /sentinel/{symbol}` — 登入者本人的釘選清單、新增與移除。舊 `/watchlist`、`/portfolio`、`/analyze/position` 仍回 404。
 - `POST /internal/daily-radar/market-session`：以 TWSE `MI_INDEX` 判斷指定 `run_date` 是開市或休市，供正式 workflow 在 scheduled pipeline 與一般手動 step 前做 fail-closed guard；三個明確歷史日期的 maintenance steps 不依賴當日 `market_open`，需 `DAILY_RADAR_INTERNAL_TOKEN`
 - `POST /internal/daily-radar/refresh-institutional-flows`：歸檔指定交易日 TWSE/TPEX 全市場法人日報；`prepare-universe` 只讀完整 archive，分開建立外資／投信當日與近期累積四條軌道，需 `DAILY_RADAR_INTERNAL_TOKEN`
 - `POST /internal/daily-radar/backfill-institutional-flows`：以最多 11 個含首尾 calendar days 的明確範圍回補法人 archive，重用完整日期並修復損壞 snapshot，拒絕未來日期，需 `DAILY_RADAR_INTERNAL_TOKEN`

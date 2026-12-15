@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import suppress
 from copy import deepcopy
 import logging
@@ -49,6 +50,7 @@ from ai_stock_sentinel.daily_radar.pipeline_support import (
     _capped_daily_radar_universe,
     _full_margin_contexts_by_symbol,
     _institutional_payloads_by_symbol,
+    _prepare_daily_radar_avwap,
     _prepared_run_or_404,
     _refresh_daily_radar_context_step,
     _required_institutional_archive_details,
@@ -90,11 +92,9 @@ from ai_stock_sentinel.db.models import StockRawData
 from ai_stock_sentinel.db.session import get_db
 from ai_stock_sentinel.phase1_avwap.service import (
     DailyPriceProvider,
-    prepare_phase1_avwap_refresh_for_symbols,
     collect_phase1_avwap_refresh,
     persist_phase1_avwap_refresh,
 )
-from ai_stock_sentinel.phase1_avwap.universe import resolve_phase1_refresh_symbol_set
 
 
 router = APIRouter()
@@ -233,14 +233,9 @@ def refresh_daily_radar_avwap_endpoint(
     run_date = request.run_date or dependencies._backend_today()
     prepared = _prepared_run_or_404(db, run_date=run_date, market=request.market)
     generation = prepared_generation(prepared)
-    refresh_symbol_set = resolve_phase1_refresh_symbol_set(db, seed_symbols=list(prepared.selected_symbols))
+    refresh_symbol_set, preparation = _prepare_daily_radar_avwap(
+        db, symbols=list(prepared.selected_symbols), run_date=run_date, provider=provider)
     refresh_symbols = refresh_symbol_set.symbols
-    preparation = prepare_phase1_avwap_refresh_for_symbols(
-        db,
-        symbols=refresh_symbols,
-        data_date=run_date,
-        provider=provider,
-    )
     db.rollback()
     result = persist_phase1_avwap_refresh(db, collect_phase1_avwap_refresh(preparation))
     # A concurrent validation may have committed a calendar during collection.
@@ -251,24 +246,39 @@ def refresh_daily_radar_avwap_endpoint(
     if prepared_generation(prepared) != generation:
         db.rollback()
         raise HTTPException(status_code=409, detail={'code': 'daily_radar_prepared_run_changed'})
-    status = "failed" if result.missing_symbols else "completed"
-    missing_symbol_reasons = dict(result.missing_symbol_reasons)
-    skipped_symbol_reasons = {**refresh_symbol_set.skipped_symbol_reasons, **result.skipped_symbol_reasons}
+    selected_set = set(prepared.selected_symbols)
+    missing_symbols = [s for s in result.missing_symbols if s in selected_set]
+    status = "failed" if missing_symbols else "completed"
+    skipped = {**refresh_symbol_set.skipped_symbol_reasons, **result.skipped_symbol_reasons}
+    skipped_symbol_reasons = {s: reason for s, reason in skipped.items() if s in selected_set}
+    # Both the workflow response and the readiness artifact expose these diagnostics.
+    diagnostics = {
+        "symbol_count": len(refresh_symbols),
+        "records_written": len(result.fetched_symbols),
+        "reused_symbols": [s for s in result.reused_symbols if s in selected_set],
+        "fetched_symbols": [s for s in result.fetched_symbols if s in selected_set],
+        "missing_symbols": missing_symbols,
+        "missing_symbol_reasons": {
+            s: reason for s, reason in result.missing_symbol_reasons.items() if s in selected_set
+        },
+        "skipped_symbols": list(skipped_symbol_reasons),
+        "skipped_symbol_reasons": skipped_symbol_reasons,
+    }
+    sentinel_only = refresh_symbol_set.sentinel_only_symbols
+    sentinel_missing_reasons = Counter(
+        reason for s, reason in result.missing_symbol_reasons.items() if s in sentinel_only
+    )
     update_daily_radar_prepared_step_status(
         db,
         prepared,
         step="refresh-avwap",
         status=status,
         details={
-            "symbol_count": len(refresh_symbols),
+            **diagnostics,
             "selected_symbol_count": len(prepared.selected_symbols),
-            "records_written": len(result.fetched_symbols),
-            "reused_symbols": list(result.reused_symbols),
-            "fetched_symbols": list(result.fetched_symbols),
-            "missing_symbols": list(result.missing_symbols),
-            "missing_symbol_reasons": missing_symbol_reasons,
-            "skipped_symbols": list(skipped_symbol_reasons),
-            "skipped_symbol_reasons": skipped_symbol_reasons,
+            "sentinel_symbol_count": len(sentinel_only),
+            "sentinel_missing_count": sentinel_missing_reasons.total(),
+            "sentinel_missing_reason_counts": dict(sentinel_missing_reasons),
         },
     )
     db.commit()
@@ -277,14 +287,7 @@ def refresh_daily_radar_avwap_endpoint(
         step="refresh-avwap",
         run_date=run_date,
         market=request.market,
-        symbol_count=len(refresh_symbols),
-        records_written=len(result.fetched_symbols),
-        reused_symbols=result.reused_symbols,
-        fetched_symbols=result.fetched_symbols,
-        missing_symbols=result.missing_symbols,
-        missing_symbol_reasons=missing_symbol_reasons,
-        skipped_symbols=list(skipped_symbol_reasons),
-        skipped_symbol_reasons=skipped_symbol_reasons,
+        **diagnostics,
     )
 
 

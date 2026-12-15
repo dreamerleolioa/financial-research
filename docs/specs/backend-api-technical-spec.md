@@ -1,10 +1,10 @@
-> 2026-10-02 功能範圍：產品保留個股分析、Daily Radar 與主動式 ETF。關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP／籌碼背景採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
+> 2026-12-15 Wave 2 提供個股分析、Daily Radar、釘選哨兵與主動式 ETF。舊關注列表、個人持股、持股診斷與復盤已下線；舊路由導向 `/analyze`，舊 API 回傳 404。歷史資料模型、資料與 Alembic migration 保留，未執行資料刪除。AVWAP 刷新涵蓋雷達標的及活躍帳號的台股釘選，籌碼背景仍採雷達標的，基本面保留 prepared universe／final raw pool，managed raw data 僅更新近期 general 分析標的。
 
 # AI Stock Sentinel 後端 API 技術規格（v5）
 
 > 類型：技術文件（Technical Doc）
-> 更新日期：2026-12-14
-> 更新摘要：2026-10-02 起只保留個股分析、Daily Radar 與主動式 ETF；持股、watchlist 與預留歷史趨勢端點已退役。`/analyze` 已移除 LLM 與 RSS 新聞執行路徑，改為 crawl → external data → judge → preprocess → score → strategy 的 deterministic contract。`persist_result` 控制是否讀寫完整分析快取；`skip_ai` 與 `news_text` 只保留 deprecated request 相容。舊 LLM/news response 欄位暫留但固定為空值，舊快取也不得重新送出歷史 AI 內容。本文後段若仍提及 LLM prompt 或 cleaner，視為歷史設計而非現行 runtime contract。
+> 更新日期：2026-12-15
+> 更新摘要：Wave 2 新增獨立的 `/sentinel` 釘選 API。持股、watchlist 與預留歷史趨勢端點已退役。`/analyze` 已移除 LLM 與 RSS 新聞執行路徑，改為 crawl → external data → judge → preprocess → score → strategy 的 deterministic contract。`persist_result` 控制是否讀寫完整分析快取；`skip_ai` 與 `news_text` 只保留 deprecated request 相容。舊 LLM/news response 欄位暫留但固定為空值，舊快取也不得重新送出歷史 AI 內容。本文後段若仍提及 LLM prompt 或 cleaner，視為歷史設計而非現行 runtime contract。
 > Cache 邊界：Wave 1 使用 `STRATEGY_VERSION = "3.0.0"` 與 `CONFIDENCE_CONFIG_VERSION = "general-analysis-confidence-config-v2"`。舊版風控結果不得跨版本重用。`1.0.0` 與更舊的當日快取可能含新聞／LLM 派生的 confidence、strategy 或 action plan，必須視為版本失效並重跑，不得只清空顯示欄位後沿用派生決策。
 > 現行驗證保留 Determinism Gate、Shared Context Gate 與 Copy Guard Gate，以及退役端點回傳 404、歷史持股資料不參與研究刷新等回歸檢查。
 > Technical profile v4 保留純量化的 `ma20_slope_pct_5d`、`ma60_slope_pct_10d`、`macd_hist_slope_pct_3d`、`macd_hist_trend`、`atr_pct_percentile_60d`、`bollinger_bandwidth_percentile_60d` 與 profile 內的 `temporal_evidence`；移除跨指標綜合判斷 `volatility_regime`、`technical_conflicts`、`signal_conflicts`。新增時序欄位目前全為 evidence-only、`impact=0`，不得改變 `score_summary`；盤中若無日期可證明 completed bars，temporal evidence 必須 fail closed。
@@ -55,13 +55,27 @@ make run-api
 - **Redirect URI 邊界**：後端在向 Google token endpoint 送出請求前，先驗證 `redirect_uri`。若設定 `GOOGLE_OAUTH_REDIRECT_URIS`，只接受逗號分隔清單中的精確 URI；未設定時只接受 `CORS_ORIGINS` 的可信 origin，且 path 必須以 `/login/callback` 結尾，不可包含 query、fragment、credentials 或 `..` path segment。
 - **錯誤行為**：無效 code、未允許的 redirect URI 或 Google token exchange 失敗均回傳 `401`，不建立應用程式 JWT。
 
+### Wave 2 釘選哨兵（`/sentinel`）
+
+三個端點都以登入者身分限定 `user_watchlist` 的讀寫範圍。每人最多 20 檔，不新增資料表，不接受持股或成本欄位作為釘選內容。
+
+| 請求 | 回應 |
+| --- | --- |
+| `GET /sentinel` | 200 回傳 `{max_symbols, count, as_of_date, items}`。基準日取最新本地正式未還原日線日期，無日線時取最新公開台股雷達日期，兩者皆無則為 `null`。 |
+| `POST /sentinel`，例如 `{"symbol":"2330.TW"}` | 去前後空白並轉大寫，限首位非零的四位數加 `.TW` 或 `.TWO`。新增回 201，重複回 200，均回單筆標的。新增超額回 409 和 `{code: "SENTINEL_LIMIT_REACHED", message}`，不支援的代碼回 422 和 `{detail}`。 |
+| `DELETE /sentinel/{symbol}` | 200 回傳 `{deleted: true, symbol}`。本人清單沒有該代碼時回 404 和 `{detail}`。 |
+
+單筆含 `symbol`、`name`、`sort_order`、`created_at`、`as_of_date`、收盤與漲跌、MA20、法人淨股數與賣超佔比、`avwap_freshness`、`avwap_anchors`、`red_flags` 及全部 `alerts`。警報含 `code`、`severity`、`label`、`detail`。只讀本地資料，缺值不補零。
+
+`GET /sentinel` 命中任一警報時一律回 `status=alert`，即使其他資料有缺漏。未命中警報時，只有當日收盤價、MA20、當日新鮮且有可用支撐錨點的 AVWAP 快照、當日三大法人淨股數都齊全，且本地排雷查詢成功，才回 `status=watch`。任一核心防守依據缺失或排雷查詢失敗時，未命中警報的標的回 `status=data_gap`。
+
 ### Phase 1 Daily AVWAP backend foundation（internal service，無公開 endpoint）
 
 - **用途**：建立 Phase 1 日頻 AVWAP snapshot cache，供 `/analyze` 與 Daily Radar response projection 讀取。
-- **Managed universe（Analyze 讀取範圍）**：只使用指定 market 的 latest public Daily Radar selected candidates（`selection_status = "selected"`），不依登入使用者的歷史持股或關注資料擴張。任意 Analyze symbol 不會觸發 historical backfill；不在此範圍時回傳 `not_in_phase1_universe`。
+- **Managed universe（Analyze 讀取範圍）**：取指定 market 的 latest public Daily Radar selected candidates（`selection_status = "selected"`）。台股另合併登入者本人的釘選，不讀其他使用者的釘選或歷史持股。任意 Analyze symbol 不會觸發 historical backfill；不在此範圍時回傳 `not_in_phase1_universe`。
 - **資料來源**：Daily Radar 透過 `DAILY_RADAR_AVWAP_PROVIDER_MODE=archive_first` 優先讀官方未還原歸檔；不足時 `.TW` 使用 TWSE `STOCK_DAY`，明確 403 在當次 refresh 停止同來源後續請求並切至 FinMind 完整窗口；`.TWO` 沿用 FinMind。snapshot 的 `source.provider/dataset/trace` 保存實際來源及原始失敗原因。`adjustment_mode = "unadjusted"`；scoring 的 adjusted OHLCV 使用獨立設定。
 - **快取表**：`phase1_avwap_snapshots`，以 `symbol` / `data_date` / logical `dataset = "phase1_daily_ohlcv_amount"` / `adjustment_mode` 唯一 upsert。此表是全域市場 cache，只保存 market bars、generic anchors、data quality 與 source trace，不保存任何使用者持股 `entry_date`、`avg_cost` 或 holding-specific entry anchor。fresh snapshot 會先被重用，缺漏或 stale 才逐檔 fetch。
-- **更新路徑（refresh 範圍）**：Daily Radar `refresh-avwap` step 只以本次 `daily_radar_prepared_runs.selected_symbols` 作為 seed symbols 刷新當日 AVWAP snapshot，不合併歷史持股、關注資料或另一個公開批次的 candidates。底層 refresh service 只使用呼叫端明確提供的 seed symbols；只有 `.TW` / `.TWO` 會進 provider，其他 symbol 以 `skipped_symbol_reasons.unsupported_phase1_avwap_market` 記錄，不算 missing。Analyze、public Daily Radar read path 與 `run-scoring` 只讀 snapshot，不觸發 refresh。
+- **更新路徑（refresh 範圍）**：Daily Radar `refresh-avwap` 和佇列的 AVWAP 工作都以本次 `daily_radar_prepared_runs.selected_symbols` 為基礎。`phase1_avwap` 加入所有活躍且未刪除帳號的台股釘選並去重，不讀歷史持股；只有 `.TW` / `.TWO` 會進 provider，其他 symbol 以 `skipped_symbol_reasons.unsupported_phase1_avwap_market` 記錄，不算 missing。Analyze、public Daily Radar read path 與 `run-scoring` 只讀 snapshot，不觸發 refresh。
 - **計算契約**：日頻 AVWAP 使用 source traded amount / volume。TWSE 對應 `成交金額 / 成交股數`，FinMind fallback 對應 `Trading_money / Trading_Volume`；若 source row 缺 amount 才用 typical price × volume fallback，且對應 anchor / data quality 必須標記 `estimated = true`。最新 source row 的交易日必須等於 requested `data_date` 才能寫成 `fresh` snapshot；若 provider 只回到較早交易日，應寫 `freshness = "missing"` 與 `missing_reason = "daily_price_row_missing_for_data_date"`，不得把前一交易日資料標成當日 final。
 - **資料品質**：provider/quota/row 缺漏不得產生假中性 AVWAP；應寫入 `freshness = "missing"` 與 `missing_reason`，讓 1B/1C 以 caveat 顯示。
 - **公開 API 狀態**：不新增 public endpoint；只投影到 `/analyze` 與 Daily Radar response。Portfolio risk summary 已退役，沒有對應 projection 或 consumer。
@@ -391,7 +405,7 @@ make run-api
 
 > **Canonical technical profile（2026-08-28）**：`technical_profile` 由 `backend/src/ai_stock_sentinel/technical/` 的 canonical metrics/profile builder 產生，Analyze（含 `persist_result: false` 的即時研究查詢）與 Daily Radar 共用同一套公式。`technical_profile.version` 目前為 `technical-layer-v5`；`score_summary.technical_score = round(50 + capped_total * (17 / 5))`，cap 或映射公式變更時必須升級版本並更新測試 fixture。`primary_score_inputs` 只放方向與可操作性核心證據，例如均線結構、支撐壓力、量能參與、MACD、OBV 與 ATR 支撐距離；`risk_overheat_filters` 只放過熱或高波動懲罰，例如 RSI、BIAS、Bollinger 與 ATR 高波動；`secondary_evidence` 只作輔助，不主導 primary score；`display_only` 保存 raw/display values，不影響 `score_summary`。支撐壓力 primary scoring 與 Daily Radar compatibility scoring 都必須使用當前 bar 之前的 20 根已完成 bar；`technical_indicators.prior_high_20d` / `prior_low_20d` 是可回放的判斷基準，`high_20d` / `low_20d` 則保留包含當前 bar 的純顯示值。`macd_hist_pct = macd_hist / close * 100` 是跨股價尺度比較與門檻判斷的 canonical 值，禁止用 MACD 原始絕對值套用跨股票固定門檻。`atr_risk` 與 `atr_state` 必須分離，前者只回答支撐/停損距離是否可控，後者才處理高波動懲罰，避免 ATR 重複計票。`data_quality` 必須含 `data_date`、`is_final`、lookback coverage、OHLCV/volume 對齊狀態、`price_level_basis` 與 `missing_fields`；OHLC high/low 不完整時，支撐壓力 primary signal 應以 missing/caveat 呈現，不計主要分。`required_lookback_days` 是 profile v5 的最低完整判斷門檻，較長週期訊號需在各 signal state/reason/caveats 或 `missing_fields` 中標示不足，不得只用全域 lookback 判定所有欄位完整。`chip_stability_context` 只能透過 `companion_context_refs` 關聯，不得進入任何 technical bucket 或 `score_summary`。
 
-> **Phase 1 AVWAP Analyze projection（Phase 1B）**：`phase1_observation` 由 `phase1_avwap_snapshots` 以目前台北日期、指定 market 的 latest public Daily Radar selected candidates 範圍與 symbol 讀取。Analyze read path 可使用 requested date 當日或以前最新 fresh snapshot，最多回看 7 個 calendar days，避免台北日期已跨日但正式 snapshot 停在上一個交易日時誤判缺資料；response 會同時保留 snapshot `data_date` 與 `requested_data_date`。此欄位可供最終風控計算與資料品質追溯，不進入 LangGraph initial state，不觸發 provider 即時查詢，也不擴張 managed universe。Snapshot 命中時回傳 AVWAP anchors、`freshness`、`missing_reason`、`source` 與 `data_quality`；每個 anchor 的 `distance_to_avwap_pct` 代表 `snapshot_close` 相對 AVWAP 的資料日距離，並以 `distance_basis = "snapshot_close"` 標示。Analyze read projection 會額外以當次 `snapshot.current_price` 產生 `current_distance_to_avwap_pct`、`current_price` 與 `current_distance_basis = "analyze_current_price"`，供 Analyze / copy-to-AI 顯示目前價格相對 AVWAP 的距離；這些 current 欄位只存在 response projection，不寫回 shared `phase1_avwap_snapshots` payload。未命中、過期或讀取失敗時用 non-blocking missing payload 表示，且不得讓 `/analyze` 主流程失敗。
+> **Phase 1 AVWAP Analyze projection（Phase 1B）**：`phase1_observation` 由 `phase1_avwap_snapshots` 以目前台北日期、上述 managed universe（含本人的台股釘選）與 symbol 讀取。Analyze read path 可使用 requested date 當日或以前最新 fresh snapshot，最多回看 7 個 calendar days，避免台北日期已跨日但正式 snapshot 停在上一個交易日時誤判缺資料；response 會同時保留 snapshot `data_date` 與 `requested_data_date`。此欄位可供最終風控計算與資料品質追溯，不進入 LangGraph initial state，不觸發 provider 即時查詢，也不擴張 managed universe。Snapshot 命中時回傳 AVWAP anchors、`freshness`、`missing_reason`、`source` 與 `data_quality`；每個 anchor 的 `distance_to_avwap_pct` 代表 `snapshot_close` 相對 AVWAP 的資料日距離，並以 `distance_basis = "snapshot_close"` 標示。Analyze read projection 會額外以當次 `snapshot.current_price` 產生 `current_distance_to_avwap_pct`、`current_price` 與 `current_distance_basis = "analyze_current_price"`，供 Analyze / copy-to-AI 顯示目前價格相對 AVWAP 的距離；這些 current 欄位只存在 response projection，不寫回 shared `phase1_avwap_snapshots` payload。未命中、過期或讀取失敗時用 non-blocking missing payload 表示，且不得讓 `/analyze` 主流程失敗。
 
 > **`analysis_detail` 分維度欄位**（Session 8，2026-03-09）：
 >
@@ -505,6 +519,7 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 | `market` | 預設 `TW`，限 1 至 9 個大寫英文字母或數字。 |
 | `force` | 嚴格布林值，預設 `false`。設為 `true` 可重送已成功的版本，無法搶占傳送中的工作。 |
 | `webhook_url` | 選填機密。先取後端 `DISCORD_WEBHOOK_URL`，再取請求值。只接受指定格式的 Discord HTTPS webhook。 |
+| `sentinel_webhook_url` | 選填機密。哨兵先取後端 `DISCORD_SENTINEL_WEBHOOK_URL`，再取此欄位，皆未設時沿用雷達 webhook。 |
 
 請求模型驗證失敗回 HTTP 422，`detail` 為 `Invalid Discord digest request`，不回顯機密。呼叫成功仍須檢查 JSON 的 `status`。
 
@@ -513,6 +528,8 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 | `sent`、`already_sent` | 回傳目前公開版本的 `run_id`。`sent` 表示已送達 Discord，`already_sent` 表示該版本已送達或摘要與最近一次送達的內容相同。 |
 | `skipped` | `reason` 為 `webhook_not_configured`、`invalid_webhook_url`、`no_published_run` 或 `delivery_in_progress`。 |
 | `failed` | `reason=delivery_failed` 及 `run_id`。傳送失敗可重試，已發布內容保持不變。 |
+
+公開摘要為 `sent` 或 `already_sent` 後，後端依 `DISCORD_SENTINEL_OWNER_USER_ID` 優先、未填才查 `DISCORD_SENTINEL_OWNER_EMAIL` 的順序找出唯一活躍帳號。只用該帳號的台股釘選與指定 `run_date` 組成第二則摘要，由 `discord_sentinel_digest` 獨立記錄送達狀態。無擁有者、查無唯一活躍帳號或無釘選時略過。回應另附 `sentinel` 子狀態，哨兵失敗不覆寫公開摘要的 `status` 和 `run_id`。
 
 訊息包含當日 Top 5 焦點、可用的指數與廣度，以及前 5 個公開交易日各日 Top 10 的突破或失效摘要。收據按市場、交易日及 `run_id` 區分，成功後記錄摘要的 SHA-256。同一市場同日重跑時，若摘要與最近一次送達的內容相同，就不重發也不新增收據。`force=true` 可略過去重，仍須符合公開版本的狀態限制。
 
@@ -554,7 +571,7 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 - **公開 schema**：後端資料流改為分段 pipeline 後，public Daily Radar read endpoints 與 candidate response schema 不變。
 - **資料源 request budget**：
   - TWSE/TPEX institutional archive universe：live provider 從已完成的 `T86` / `3itrade_hedge` archive 建立外資當日、投信當日、外資近期連續累積、投信近期連續累積四條獨立軌道，合併上市 `.TW` 與上櫃 `.TWO`。近期軌道最多讀最近 5 個 TW/TWO 同時完整的市場日，要求截至 `run_date` 的 trailing buy streak 至少 2 日且窗口累計淨買超為正；streak 不得跨越缺少 completed archive 的平日，週末則可自然銜接。舊 `TWT38U` / `TWT44U` provider 只保留 legacy prepared-run 相容。
-  - Archive-first Phase 1 Daily AVWAP：只更新 prepared selected symbols，先重用同日 fresh snapshot，再讀合格官方歸檔。遠端 403 可有界切換 FinMind，無完整當日資料仍保存 missing reason 與來源 trace；AVWAP 維持 optional，不阻擋 scoring。`refresh-ohlcv.symbol_diagnostics` 為逐檔診斷字典，保存 requested run_date、實際 data_dates、is_final、missing_fields 與 recovery attempts；既有 missing reason code 不變。
+  - Archive-first Phase 1 Daily AVWAP：更新 prepared selected symbols 與活躍帳號的台股釘選，先重用同日 fresh snapshot，再讀合格官方歸檔。遠端 403 可有界切換 FinMind，無完整當日資料仍保存 missing reason 與來源 trace；AVWAP 維持 optional，不阻擋 scoring。`refresh-ohlcv.symbol_diagnostics` 為逐檔診斷字典，保存 requested run_date、實際 data_dates、is_final、missing_fields 與 recovery attempts；既有 missing reason code 不變。
   - AVWAP repair：台灣時間週二至週六 07:00 的 GitHub Actions 補修排程會對前一個 intended trading date 重跑 `refresh-avwap`；若 business status completed，立即重跑同日 `run-scoring`。Public read 以同日期最新完成 run 呈現補齊後版本，不直接改 candidate JSON。
   - FinMind lending / full margin：正式排程分別在 `refresh-lending` / `refresh-full-margin` 小時對 selected universe symbols refresh；同一 `run_date` 已有 fresh shared context 時直接重用，不再呼叫 provider。其餘 selected symbols 使用固定上限 8 路的 ordered sliding window，只維持最多 8 個 queued / in-flight futures，遇到前方致命錯誤時取消尚未開始的工作，不得先排入完整 symbol batch。所有 `FinMindClient` instance 另共用單一 process-wide HTTP capacity，並在第一個 client 建立時讀取 `FINMIND_MAX_CONCURRENT_REQUESTS`，預設上限 8；一般分析請求維持 non-blocking fail-fast，required Daily Radar refresh 則在整次 `fetch_data` 共用的 30 秒 admission deadline 內取得容量，HTTP retry 只可使用剩餘等待額度。逾時均回傳 `capacity_exhausted` 且不扣 hourly quota。上述路徑維持 per-symbol timeout、retry、quota ledger 與 deterministic response order，避免逐檔同步等待超過反向代理的單一 request 連線時間，也避免重疊 refresh 乘倍放大實際 upstream concurrency。
   - yfinance selected-symbol OHLCV：正式排程在 `refresh-ohlcv` 步驟對 selected universe 中缺少 final raw row，或 final row 缺少必要且為有限數值的 OHLCV / compatibility indicators、canonical `technical_profile`、非空且不晚於 `run_date` 的 `price_history`、必要資料日期的 symbols 做一次 batch download，區間 bounded by `run_date`。`raw_data_is_final = true` 只表示持久化狀態；只有同時通過 candidate/replay 完整度的既有 `StockRawData` 才可重用。補抓既有 row 只更新 technical payload，不得清空既有 institutional / fundamental payload；有明確 refresh payload 或 fresh full-margin context 時，再由對應 projection 覆寫。同一步驟會把技術面 tracks 回寫到 prepared universe，並以 `run_date` 做 point-in-time 查詢，將 fresh `full_margin` shared context 投影至新建或既有 final raw row 的 `fundamental.margin`：`margin_balance_delta_pct` 對應 `margin_delta_pct`，`latest_margin_balance × 1000 / ohlcv.volume` 對應 `margin_to_volume`，並以 context `as_of_date` 寫入 `data_dates.margin`；若比較起點融資餘額為 0，百分比在數學上不可定義，必須保留 `margin_delta_pct_unavailable_reason = baseline_zero`，完整度檢查接受這個明確理由，但 scoring 不得虛構 `0%`、無限大或套用需要該百分比的規則。任何入口的 context refresh 若降級或只回 missing/stale trace，不得清空 raw row 原本可用的 margin。`run-scoring` 與一鍵相容入口都必須在評分前拒絕空 selected universe，並重新確認每個 selected symbol 具備完整 raw row；不得在補抓失敗後退回未過完整度檢查的 final rows。

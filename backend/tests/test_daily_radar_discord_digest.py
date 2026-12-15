@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ai_stock_sentinel.daily_radar.router import router
 from ai_stock_sentinel.db.models import (
     DailyRadarCandidate, DailyRadarRun, SharedBackgroundContext, StockRawData, TaiwanDailyBar,
-    TaiwanInstitutionalFlow, TaiwanInstitutionalReportSnapshot,
+    TaiwanInstitutionalFlow, TaiwanInstitutionalReportSnapshot, User, UserWatchlist,
 )
 from ai_stock_sentinel.db.session import get_db
 from test_radar_jobs import db
@@ -22,6 +22,17 @@ DAY = date(2026, 12, 14)
 URL = "https://discord.com/api/webhooks/123/private-token"
 PATH = "/internal/daily-radar/notify-discord"
 BODY = {"run_date": DAY.isoformat()}
+
+
+@pytest.fixture(autouse=True)
+def clear_sentinel_env(monkeypatch):
+    for name in ("OWNER_USER_ID", "OWNER_EMAIL", "WEBHOOK_URL"):
+        monkeypatch.delenv(f"DISCORD_SENTINEL_{name}", raising=False)
+
+
+def public_only(status, run_id):
+    return {"status": status, "run_id": run_id,
+            "sentinel": {"status": "skipped", "reason": "sentinel_owner_not_configured"}}
 
 
 @pytest.fixture
@@ -270,7 +281,8 @@ def test_notify_requires_token_and_skips_without_webhook_or_published_run(client
         "status": "skipped", "reason": "no_published_run"}
 
 
-@pytest.mark.parametrize("body", [{"webhook_url": URL}, BODY | {"webhook_url": [URL]}, [URL]])
+@pytest.mark.parametrize("body", [{"webhook_url": URL}, BODY | {"webhook_url": [URL]}, [URL],
+                                  {"sentinel_webhook_url": URL}, BODY | {"sentinel_webhook_url": [URL]}])
 def test_validation_never_echoes_webhook_input(client, caplog, body):
     response = client.post(PATH, json=body)
     assert response.status_code == 422
@@ -311,22 +323,22 @@ def test_same_day_reruns_compare_only_the_latest_delivered_content(client, db, m
     now = datetime(2026, 12, 14, 13, 30, tzinfo=timezone.utc)
     monkeypatch.setattr(digest, "database_now", lambda db: now)
     first = publish(db, candidate(2330)).id
-    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": first}
+    assert client.post(PATH, json=BODY).json() == public_only("sent", first)
     newer_same_id = publish(db, candidate(2330)).id
-    assert client.post(PATH, json=BODY).json() == {"status": "already_sent", "run_id": newer_same_id}
+    assert client.post(PATH, json=BODY).json() == public_only("already_sent", newer_same_id)
     assert len(sent) == 1
     receipt, = db.scalars(select(SharedBackgroundContext)).all()
     assert receipt.payload == {"run_id": first, "content_sha256": hashlib.sha256(sent[0].encode()).hexdigest()}
 
     # Equal delivery timestamps must still select the newer receipt by id.
     changed = publish(db, candidate(2331)).id
-    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": changed}
+    assert client.post(PATH, json=BODY).json() == public_only("sent", changed)
     assert len(sent) == 2 and "2331" in sent[-1]
     reverted = publish(db, candidate(2330)).id
-    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": reverted}
+    assert client.post(PATH, json=BODY).json() == public_only("sent", reverted)
     assert len(sent) == 3 and sent[-1] == sent[0]
     same = publish(db, candidate(2330)).id
-    assert client.post(PATH, json=BODY | {"force": True}).json() == {"status": "sent", "run_id": same}
+    assert client.post(PATH, json=BODY | {"force": True}).json() == public_only("sent", same)
     assert len(sent) == 4 and sent[-1] == sent[0]
 
 
@@ -344,9 +356,9 @@ def test_publication_receipt_is_per_run_and_force_is_explicit(client, db, monkey
     publish(db, status="failed")
     db.rollback()
     payload = BODY | {"webhook_url": URL}
-    assert client.post(PATH, json=payload).json() == {"status": "sent", "run_id": latest}
+    assert client.post(PATH, json=payload).json() == public_only("sent", latest)
     assert sent[0][0] == URL and "2330" in sent[0][1] and "1234" not in sent[0][1]
-    assert client.post(PATH, json=payload).json() == {"status": "already_sent", "run_id": latest}
+    assert client.post(PATH, json=payload).json() == public_only("already_sent", latest)
     assert len(sent) == 1
     receipt, = db.scalars(select(SharedBackgroundContext)).all()
     receipt.payload = {"run_id": latest}  # Legacy receipt without a content hash.
@@ -363,7 +375,7 @@ def test_publication_receipt_is_per_run_and_force_is_explicit(client, db, monkey
     assert receipt.as_of_date == DAY and receipt.context_type == "discord_radar_digest"
     assert "private-token" not in str(vars(receipt))
     newer = publish(db, candidate(2331)).id
-    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": newer}
+    assert client.post(PATH, json=BODY).json() == public_only("sent", newer)
     assert len(sent) == 3
     publish(db, status="invalidated")
     assert client.post(PATH, json=BODY).json()["reason"] == "no_published_run"
@@ -383,7 +395,7 @@ def test_inflight_claim_blocks_overlap_and_failed_send_remains_retryable(db, mon
     result = digest.notify_discord(db, market="TW", run_date=DAY)
     assert result["status"] == "failed" and "private-token" not in caplog.text + str(result)
     monkeypatch.setattr(digest, "_send", lambda *_: None)
-    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "sent", "run_id": run_id}
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == public_only("sent", run_id)
 
 
 def test_abandoned_delivery_can_be_reclaimed_but_a_success_never_expires(db, monkeypatch):
@@ -406,9 +418,9 @@ def test_abandoned_delivery_can_be_reclaimed_but_a_success_never_expires(db, mon
         digest.notify_discord(db, market="TW", run_date=DAY)
     now += timedelta(minutes=3)
     monkeypatch.setattr(digest, "_send", lambda *_: None)
-    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "sent", "run_id": run_id}
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == public_only("sent", run_id)
     now += timedelta(days=1)
-    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "already_sent", "run_id": run_id}
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == public_only("already_sent", run_id)
 
 
 def test_https_delivery_disables_mentions_and_never_follows_redirects(monkeypatch):
@@ -434,3 +446,226 @@ def test_https_delivery_disables_mentions_and_never_follows_redirects(monkeypatc
     with pytest.raises(OSError):
         digest._send(URL, "@everyone")
     assert requests == [{"content": "@everyone", "allowed_mentions": {"parse": []}}]
+
+
+def seed_owner(db):
+    db.add_all([User(id=1, google_sub="owner", email="Owner@example.com"),
+                User(id=2, google_sub="friend", email="friend@example.com")])
+    db.flush()
+    db.add_all([UserWatchlist(user_id=1, symbol="2454.TW"), UserWatchlist(user_id=1, symbol="6488.TWO"),
+                UserWatchlist(user_id=1, symbol="AAPL"), UserWatchlist(user_id=2, symbol="2330.TW"),
+                *_tracking_bars(2454), *_tracking_bars(2330)])
+    return publish(db, candidate(2317)).id
+
+
+def test_private_digest_limits_distinct_normalized_pins_before_evaluating_alerts(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    db.add(User(id=1, google_sub="owner", email="owner@example.com"))
+    db.flush()
+    pins = ["6488.two", " 6488.TWO ", *(f"{code}.TW" for code in range(1101, 1119)), "2330.TW"]
+    db.add_all(UserWatchlist(user_id=1, symbol=s, sort_order=i) for i, s in enumerate(pins))
+    db.add_all(_tracking_bars(2330))
+    run = publish(db, candidate(2317))
+    sent = []
+    monkeypatch.setenv("DISCORD_SENTINEL_OWNER_USER_ID", "1")
+    monkeypatch.setattr(digest, "_send", lambda url, content: sent.append(content))
+    result = digest.notify_sentinel_discord(db, market="TW", run_date=DAY, run_id=run.id, webhook_url=URL)
+
+    assert result["status"] == "sent"
+    assert len(sent) == 1
+    assert "追蹤 20 檔｜觸發 1 檔" in sent[0]
+    assert "2330.TW" in sent[0] and "收盤 95｜跌破 MA20 99.75" in sent[0]
+
+
+@pytest.mark.parametrize("destination", ["env", "body", "shared"])
+def test_private_owner_only_separate_receipt_and_replay(client, db, monkeypatch, destination):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    run_id = seed_owner(db)
+    sent = []
+    def send(url, content):
+        assert not db.in_transaction()
+        sent.append((url, content))
+
+    monkeypatch.setattr(digest, "_send", send)
+    monkeypatch.setenv("DISCORD_SENTINEL_OWNER_EMAIL", "  OWNER@example.COM ")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", URL)
+    private = URL.replace("123", "456")
+    payload = BODY | {"webhook_url": URL.replace("123", "999")}
+    if destination != "shared":
+        payload["sentinel_webhook_url"] = private
+    if destination == "env":
+        payload["sentinel_webhook_url"] = URL.replace("123", "789")
+        monkeypatch.setenv("DISCORD_SENTINEL_WEBHOOK_URL", private)
+    result = client.post(PATH, json=payload).json()
+    assert result["status"] == result["sentinel"]["status"] == "sent"
+    assert result["run_id"] == run_id
+    public, sentinel = sent
+    assert public[0] == URL and "2454.TW" not in public[1]
+    assert sentinel[0] == (URL if destination == "shared" else private)
+    assert f"**{DAY} 釘選哨兵盤後警報**（追蹤 2 檔｜觸發 1 檔）" in sentinel[1]
+    assert "2454.TW" in sentinel[1] and "收盤 95｜跌破 MA20 99.75" in sentinel[1]
+    assert "資料待補：6488.TWO" in sentinel[1]
+    assert "2330.TW" not in sentinel[1] and "AAPL" not in sentinel[1]
+    replay = client.post(PATH, json=payload).json()
+    assert replay["status"] == replay["sentinel"]["status"] == "already_sent"
+    publish(db, candidate(2317))
+    replay = client.post(PATH, json=payload).json()
+    assert replay["status"] == replay["sentinel"]["status"] == "already_sent"
+    assert len(sent) == 2
+    receipts = {r.context_type: r for r in db.scalars(select(SharedBackgroundContext))}
+    assert set(receipts) == {"discord_radar_digest", "discord_sentinel_digest"}
+    receipt = receipts["discord_sentinel_digest"]
+    assert receipt.symbol == "__SENTINEL_OWNER__" and receipt.freshness == "fresh"
+    assert receipt.replay_key == f"discord_sentinel:TW:{DAY}:run-{run_id}"
+    assert receipt.payload == {"run_id": run_id, "content_sha256": hashlib.sha256(sentinel[1].encode()).hexdigest()}
+
+
+@pytest.mark.parametrize("error", [TimeoutError, RuntimeError])
+def test_sentinel_failure_retries_only_private_delivery(client, db, monkeypatch, caplog, error):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    run_id = seed_owner(db)
+    monkeypatch.setenv("DISCORD_SENTINEL_OWNER_USER_ID", "1")
+    sent = []
+    def send(url, content):
+        sent.append(content)
+        if len(sent) == 2:
+            raise error(url)
+
+    monkeypatch.setattr(digest, "_send", send)
+    payload = BODY | {"webhook_url": URL}
+    result = client.post(PATH, json=payload).json()
+    assert result["status"] == "sent" and result["sentinel"]["status"] == "failed"
+    assert "private-token" not in str(result) + caplog.text
+    receipt, = db.scalars(select(SharedBackgroundContext)).all()
+    assert receipt.context_type == "discord_radar_digest" and receipt.payload["run_id"] == run_id
+    retry = client.post(PATH, json=payload).json()
+    assert retry["status"] == "already_sent" and retry["sentinel"]["status"] == "sent"
+    assert len(sent) == 3 and sent[1] == sent[2] and "2454.TW" in sent[2] and "2330.TW" not in sent[2]
+
+
+def test_sentinel_build_error_rolls_back_only_private_claim(client, db, monkeypatch, caplog):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    seed_owner(db)
+    monkeypatch.setenv("DISCORD_SENTINEL_OWNER_USER_ID", "1")
+    monkeypatch.setattr(digest, "_send", lambda *_: None)
+    def fail(*args, **kwargs):
+        raise RuntimeError(URL)
+
+    monkeypatch.setattr(digest, "evaluate_sentinel_symbols", fail)
+    result = client.post(PATH, json=BODY | {"webhook_url": URL}).json()
+    assert result["status"] == "sent" and result["sentinel"]["status"] == "failed"
+    assert "private-token" not in str(result) + caplog.text
+    receipt, = db.scalars(select(SharedBackgroundContext)).all()
+    assert receipt.context_type == "discord_radar_digest" and receipt.freshness == "fresh"
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("unset", "sentinel_owner_not_configured"), ("inactive", "sentinel_owner_not_found"),
+    ("deleted", "sentinel_owner_not_found"), ("ambiguous", "sentinel_owner_not_found"),
+    ("invalid_id", "sentinel_owner_not_found"), ("empty", "sentinel_empty"), ("invalid_url", "invalid_webhook_url"),
+])
+def test_private_push_skips_unsafe_owner_or_destination(client, db, monkeypatch, case, reason):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    seed_owner(db)
+    if case != "unset":
+        monkeypatch.setenv("DISCORD_SENTINEL_OWNER_EMAIL", "owner@example.com")
+    if case == "inactive":
+        db.get(User, 1).is_active = False
+    elif case == "deleted":
+        db.get(User, 1).deleted_at = datetime.now(timezone.utc)
+    elif case == "ambiguous":
+        db.get(User, 2).email = "owner@example.com"
+    elif case == "invalid_id":
+        monkeypatch.setenv("DISCORD_SENTINEL_OWNER_USER_ID", "-1")
+    elif case == "empty":
+        db.query(UserWatchlist).filter_by(user_id=1).delete()
+    elif case == "invalid_url":
+        monkeypatch.setenv("DISCORD_SENTINEL_WEBHOOK_URL", "https://example.org/private-token")
+    db.commit()
+    sent = []
+    monkeypatch.setattr(digest, "_send", lambda url, content: sent.append(content))
+    result = client.post(PATH, json=BODY | {"webhook_url": URL}).json()
+    assert result["status"] == "sent" and result["sentinel"] == {"status": "skipped", "reason": reason}
+    assert len(sent) == 1 and "2454.TW" not in sent[0]
+
+
+def test_sentinel_digest_without_any_market_data_never_claims_support_held(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_sentinel_digest
+
+    content = build_sentinel_digest(db, run_date=DAY, owner_symbols=["9999.TW", "6488.TWO"])
+    assert "今日釘選 2 檔皆有核心盤後資料待補，尚未完成防守檢查。" in content
+    assert "資料待補：9999.TW、6488.TWO" in content
+    assert "均守住" not in content and "皆未觸發" not in content
+
+
+def test_digest_stable_critical_order_combines_reasons_and_bounds_utf16(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    symbols = ["2454.TW", "2330.TW", "6488.TWO"]
+    rows = {s: {"name": None, "close": 100, "status": "watch", "alerts": []} for s in symbols}
+    monkeypatch.setattr(digest, "evaluate_sentinel_symbols", lambda *args, **kwargs: rows)
+    def render():
+        return digest.build_sentinel_digest(db, run_date=DAY, owner_symbols=symbols)
+
+    assert "今日釘選 3 檔皆未觸發 MA20、關鍵支撐 AVWAP、法人重賣或排雷警報。" in render()
+    for s in symbols:
+        rows[s].update(status="alert", alerts=[{"label": "減持", "severity": "warning"}])
+    for s in symbols[1:]:
+        rows[s]["alerts"].insert(0, {"label": "破線", "severity": "critical"})
+    content = render()
+    assert content.index("2330.TW") < content.index("6488.TWO") < content.index("2454.TW")
+    assert content.count("破線・減持") == 2
+    rows["2330.TW"]["alerts"][0]["label"] = "🌟" * 2500
+    assert len(render().encode("utf-16-le")) <= 4000
+    assert "🌟" not in render()
+
+
+def test_sentinel_overflow_keeps_whole_rows_and_exact_omitted_count(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    symbols = [f"{i}.TWO" for i in range(6000, 6020)]
+    label = "警報🌟" * 23
+    rows = {s: {"name": "測試", "close": 100, "status": "alert",
+                "alerts": [{"label": label, "severity": "critical"}]} for s in symbols}
+    monkeypatch.setattr(digest, "evaluate_sentinel_symbols", lambda *args, **kwargs: rows)
+    content = digest.build_sentinel_digest(db, run_date=DAY, owner_symbols=symbols)
+    assert len(content.encode("utf-16-le")) <= 4000
+    header, *lines, footer = content.splitlines()
+    assert "追蹤 20 檔｜觸發 20 檔" in header
+    assert 0 < len(lines) < 20
+    assert lines == [f"{s} 測試｜收盤 100｜{label}" for s in symbols[:len(lines)]]
+    assert footer == f"…其餘 {20 - len(lines)} 檔觸發標的略（請至釘選哨兵頁查看）"
+
+
+@pytest.mark.parametrize("status", ["sent", "already_sent"])
+def test_close_script_warns_safely_when_only_sentinel_failed(monkeypatch, capsys, status):
+    import daily_radar_close as close
+
+    result = {"status": status, "sentinel": {"status": "failed", "reason": f"6488.TWO {URL}"}}
+    monkeypatch.setattr(close, "post", lambda *args: result)
+    assert close.run("https://example.test", "key", str(DAY), "notify-discord") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"Discord {DAY} {status}", "::warning::Discord sentinel notification was not delivered.",
+    ]
+
+
+def test_close_script_only_forwards_sentinel_secret_to_notification(monkeypatch, capsys):
+    import daily_radar_close as close
+
+    monkeypatch.setenv("DISCORD_SENTINEL_WEBHOOK_URL", URL)
+    payloads = []
+    def post(endpoint, token, payload, timeout):
+        payloads.append(payload)
+        raise TimeoutError(URL)
+
+    monkeypatch.setattr(close, "post", post)
+    for step in ("run-scoring", "notify-discord"):
+        assert close.run("https://example.test", "key", str(DAY), step) == 1
+    assert "sentinel_webhook_url" not in payloads[0]
+    assert payloads[1]["sentinel_webhook_url"] == URL
+    assert "private-token" not in capsys.readouterr().out
