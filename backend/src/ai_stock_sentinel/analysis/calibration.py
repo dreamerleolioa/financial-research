@@ -33,6 +33,7 @@ from ai_stock_sentinel.analysis.confidence_scorer import (
     ConfidenceScoringConfig,
     compute_confidence,
 )
+from ai_stock_sentinel.analysis.strategy_generator import resolve_close
 from ai_stock_sentinel.calibration.governance import (
     DEFAULT_BOOTSTRAP_ITERATIONS,
     DEFAULT_MIN_REPLAY_COVERAGE,
@@ -165,17 +166,17 @@ def capture_general_analysis_calibration_sample(
 
 
 def build_general_analysis_replay_input(result: Mapping[str, Any]) -> dict[str, Any]:
-    cleaned_news = _mapping(result.get("cleaned_news"))
+    # Legacy samples used news. The live scorer ignores even residual news metadata.
+    use_news = result.get("news_dimension_enabled", True)
+    cleaned_news = _mapping(result.get("cleaned_news")) if use_news else {}
     institutional = _mapping(result.get("institutional_flow"))
-    quality = _mapping(result.get("cleaned_news_quality"))
+    quality = _mapping(result.get("cleaned_news_quality")) if use_news else {}
     flags = [str(flag) for flag in _as_list(quality.get("quality_flags"))]
     snapshot = _mapping(result.get("snapshot"))
-    current_price = _number(snapshot.get("current_price"))
-    if current_price is None:
-        current_price = _last_number(snapshot.get("recent_closes"))
     return {
         "schema_version": GENERAL_REPLAY_INPUT_VERSION,
         "base_score": BASE_CONFIDENCE,
+        "red_flag_penalty": int(result.get("red_flag_penalty") or 0),
         "news_sentiment": str(cleaned_news.get("sentiment_label") or "neutral"),
         "sentiment_strength": _number(cleaned_news.get("sentiment_strength")) or 1.0,
         "institutional_flow": (
@@ -185,7 +186,7 @@ def build_general_analysis_replay_input(result: Mapping[str, Any]) -> dict[str, 
         ),
         "technical_signal": str(result.get("technical_signal") or "sideways"),
         "date_unknown": "DATE_UNKNOWN" in flags,
-        "entry_price": current_price,
+        "entry_price": resolve_close(snapshot),
         "baseline_config": ConfidenceScoringConfig().to_dict(),
     }
 
@@ -869,6 +870,7 @@ def _replay_rows(
                 technical_signal=str(replay["technical_signal"]),
                 date_unknown=replay["date_unknown"] is True,
                 sentiment_strength=float(replay["sentiment_strength"]),
+                red_flag_penalty=int(replay.get("red_flag_penalty", 0)),
                 config=config,
             )
             replayed_score = int(result["signal_confidence"])
@@ -1252,11 +1254,13 @@ def _is_complete_replay_input(
     replay = _mapping(value)
     expected_config = (baseline_config or ConfidenceScoringConfig()).to_dict()
     base_score = replay.get("base_score")
+    red_flag_penalty = replay.get("red_flag_penalty", 0)
     sentiment_strength = replay.get("sentiment_strength")
     return bool(
         replay.get("schema_version") == GENERAL_REPLAY_INPUT_VERSION
         and type(base_score) is int
         and 0 <= base_score <= 100
+        and type(red_flag_penalty) is int and red_flag_penalty <= 0
         and replay.get("news_sentiment")
         in {"positive", "negative", "neutral", "unknown"}
         and _is_finite_number(sentiment_strength)
@@ -1342,16 +1346,6 @@ def _parse_date(value: Any) -> date | None:
         return date.fromisoformat(str(value))
     except ValueError:
         return None
-
-
-def _last_number(value: Any) -> float | None:
-    if not isinstance(value, list):
-        return None
-    for item in reversed(value):
-        number = _number(item)
-        if number is not None:
-            return number
-    return None
 
 
 def _number(value: Any) -> float | None:

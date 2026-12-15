@@ -5,7 +5,7 @@
 > 類型：技術文件（Technical Doc）
 > 更新日期：2026-12-14
 > 更新摘要：2026-10-02 起只保留個股分析、Daily Radar 與主動式 ETF；持股、watchlist 與預留歷史趨勢端點已退役。`/analyze` 已移除 LLM 與 RSS 新聞執行路徑，改為 crawl → external data → judge → preprocess → score → strategy 的 deterministic contract。`persist_result` 控制是否讀寫完整分析快取；`skip_ai` 與 `news_text` 只保留 deprecated request 相容。舊 LLM/news response 欄位暫留但固定為空值，舊快取也不得重新送出歷史 AI 內容。本文後段若仍提及 LLM prompt 或 cleaner，視為歷史設計而非現行 runtime contract。
-> Cache 邊界：deterministic contract 的 `STRATEGY_VERSION` 為 `2.0.0`。`1.0.0` 與更舊的當日快取可能含新聞／LLM 派生的 confidence、strategy 或 action plan，必須視為版本失效並重跑，不得只清空顯示欄位後沿用派生決策。
+> Cache 邊界：Wave 1 使用 `STRATEGY_VERSION = "3.0.0"` 與 `CONFIDENCE_CONFIG_VERSION = "general-analysis-confidence-config-v2"`。舊版風控結果不得跨版本重用。`1.0.0` 與更舊的當日快取可能含新聞／LLM 派生的 confidence、strategy 或 action plan，必須視為版本失效並重跑，不得只清空顯示欄位後沿用派生決策。
 > 現行驗證保留 Determinism Gate、Shared Context Gate 與 Copy Guard Gate，以及退役端點回傳 404、歷史持股資料不參與研究刷新等回歸檢查。
 > Technical profile v4 保留純量化的 `ma20_slope_pct_5d`、`ma60_slope_pct_10d`、`macd_hist_slope_pct_3d`、`macd_hist_trend`、`atr_pct_percentile_60d`、`bollinger_bandwidth_percentile_60d` 與 profile 內的 `temporal_evidence`；移除跨指標綜合判斷 `volatility_regime`、`technical_conflicts`、`signal_conflicts`。新增時序欄位目前全為 evidence-only、`impact=0`，不得改變 `score_summary`；盤中若無日期可證明 completed bars，temporal evidence 必須 fail closed。
 > 主動式 ETF 保留 authenticated 每日持股讀取 API 與 internal refresh API；現行持股 adapter 為 MoneyDJ-only，保存 point-in-time 原始證據，有可用快照即發布比較，由雷達讀取符合日期條件的持股快照作為評分證據。
@@ -92,6 +92,21 @@ make run-api
 
 ### `POST /analyze`
 
+**Wave 1 排雷與部位風控**
+
+新分析在取得本地證據、大盤狀態或新鮮 AVWAP 後，以相同證據完成評分與風控。`position_risk_plan` 和 `red_flags` 位於回應頂層，`action_plan` 保留平鋪的風控欄位（含 `red_flags`），不再巢狀放入 `position_risk_plan`。舊回應可以缺少這些欄位。
+
+| 欄位 | 語意 |
+| --- | --- |
+| `entry_low`、`entry_high`、`chase_limit_price` | 有效觀察買區的上下界都須高於硬性停損價。隔日跳空勿追上限為收盤參考價 × 1.035。 |
+| `stop_loss_price`、`stop_loss_basis`、`stop_distance_pct` | 依前 20 日支撐、新鮮 AVWAP、兩倍 ATR 或 MA20 緩衝選取防守價，含波動與距離限制。距離為正百分點，無有效停損時不建立部位。 |
+| `risk_budget_pct`、`conviction_cap_pct`、`max_position_pct`、`suggested_position_size` | 以 1% 風險預算除以停損距離，換成部位百分比後套用 8%、15% 或 25% 上限並向下取至 0.5 個百分點。觀望或否決時為 0%。 |
+| `intraday_estimated_max_position_pct` | 盤中暫估的收盤上限，盤中 `max_position_pct` 固定為 0，收盤確認前不建新倉。 |
+| `red_flags`、`red_flag_penalty` | 每筆含 `code`、`severity`、`title`、`detail`。近期虧損、獲利依賴業外或月營收重摔可觸發 `veto`，轉為 `defensive_wait`。ETF 同步減持、大戶減持且借券壓力高、市場風險等可觸發 `warning`。合計扣分最低為 −35。 |
+| `technical_indicators.chart_bars` | 最多 120 筆按日排序的日線，含 `date`、`open`、`high`、`low`、`close`、`volume`。無法對齊高低價時可為 `null`，缺量保留 `null`。開盤價缺漏或超出當日高低價區間時，`open` 保留 `null`，不以收盤價代替。 |
+
+`StockStructureChart` 用上述序列顯示攻防價位。`recent_ohlcv` 仍供近 10 日表格與中立資料包使用。`redTeamPrompt.ts` 僅在前端加入反方問題，無新增外部模型呼叫。
+
 **回應中的多維本地研究證據**
 
 `AnalyzeResponse.local_signals` 為可空物件，無須新增請求參數。新分析與快取命中都在回傳前以相同股票和快照日期查詢本地資料。截止日優先取 `snapshot.data_dates.ohlcv`，其次取 `data_date`、最後一筆 `recent_close_dates`、`fetched_at` 或台北當日，最晚為台北當日。
@@ -103,7 +118,7 @@ make run-api
 | `active_etf`、`chip` | 主動式 ETF 增減持、大戶持股變化與借券壓力。 |
 | `avwap`、`peer_strength` | 錨定成交量加權均價、產業與同業相對強弱。 |
 
-無可用資料庫連線、股票不適用、快照缺漏或不符、完全沒有本地證據或讀取失敗時，這個欄位為 `null`。部分缺資料保留各維度的 `missing`、`unavailable` 或空值。符合條件的證據會補入 `observation_conditions` 與 `discipline_triggers` 並去重。前端使用相同資料顯示與複製，這一步不重算信心分數。
+無可用資料庫連線、股票不適用、快照缺漏或不符、完全沒有本地證據或讀取失敗時，這個欄位為 `null`。部分缺資料保留各維度的 `missing`、`unavailable` 或空值。符合條件的證據會補入 `observation_conditions` 與 `discipline_triggers` 並去重。新分析在保存結果前完成風控計算。完整快取命中時會重新讀取本地脈絡、市場風險與 AVWAP 支撐。排雷或支撐訊號新增或解除時，依原快照重新評分並更新本次回應的風控，不覆寫首次校準樣本。若相關來源讀取失敗，保留快取中既有的風險防守結論，並在 `discipline_triggers` 提示資料暫時無法更新。其他來源確認的新否決仍會生效。
 
 - **用途**：執行確定性股票分析流程（LangGraph：crawl → fetch_external_data → judge → preprocess → score → strategy）
 - **產品語義**：此端點對應 Analyze 頁的「新倉策略建議」，用於評估是否值得觀察、等待與建立新倉；**不是**持股中的續抱 / 減碼 / 出場指令端點
@@ -125,6 +140,8 @@ make run-api
 
 - **Response 200（成功/可降級成功）**
 
+以下範例以收盤價 925 元、新鮮 AVWAP 支撐 896.70 元及觀察買區 905 至 915 元示範頂層計畫與 `action_plan` 的平鋪欄位。
+
 ```json
 {
   "snapshot": {
@@ -145,7 +162,7 @@ make run-api
     "recent_closes": [910.0, 915.0, 920.0, 925.0],
     "data_dates": {"ohlcv": "2026-03-03"},
     "fetched_at": "2026-03-03T00:00:00+00:00",
-    "support_20d": 900.0,
+    "support_20d": 905.0,
     "resistance_20d": 950.0
   },
   "analysis": "",
@@ -153,11 +170,12 @@ make run-api
   "news_display": null,
   "cleaned_news_quality": null,
   "data_confidence": 100,
-  "signal_confidence": 72,
+  "signal_confidence": 78,
   "confidence_score": 78,
   "cross_validation_note": "技術面與籌碼面訊號一致，信心偏高",
   "analysis_detail": null,
   "technical_indicators": {
+    "chart_bars": null,
     "bollinger_upper": 932.41,
     "bollinger_mid": 905.2,
     "bollinger_lower": 878.0,
@@ -257,58 +275,70 @@ make run-api
       "TDCC 週頻資料只作籌碼穩定性補充，不納入 technical score。"
     ]
   },
-  "sentiment_label": "positive",
+  "sentiment_label": null,
+  "is_final": true,
+  "intraday_disclaimer": null,
+  "red_flags": [],
+  "position_risk_plan": {
+    "entry_low": 905.0, "entry_high": 915.0, "chase_limit_price": 957.37,
+    "stop_loss_price": 896.7, "stop_loss_basis": "avwap", "stop_distance_pct": 3.06,
+    "risk_budget_pct": 1.0, "conviction_cap_pct": 25.0, "max_position_pct": 25.0,
+    "suggested_position_size": "上限 25.0%（單筆風險 1% ÷ 停損 3.1%）",
+    "red_flags": [], "red_flag_penalty": 0
+  },
   "action_plan": {
-    "action": "分批佈局（首筆 20-30%）",
-    "target_zone": "900.0–915.0（support_20d ~ MA20）",
-    "defense_line": "880.5（近20日低點×0.97）或跌破 MA60",
+    "entry_low": 905.0, "entry_high": 915.0, "chase_limit_price": 957.37,
+    "stop_loss_price": 896.7, "stop_loss_basis": "avwap", "stop_distance_pct": 3.06,
+    "risk_budget_pct": 1.0, "conviction_cap_pct": 25.0, "max_position_pct": 25.0,
+    "red_flags": [], "red_flag_penalty": 0,
+    "action": "分批佈局（上限 25.0%（單筆風險 1% ÷ 停損 3.1%））",
+    "target_zone": "觀察區 905.00–915.00",
+    "defense_line": "896.70（AVWAP 支撐，距現價 -3.1%）",
     "momentum_expectation": "強（法人集結中）；若突破 950.0 壓力則動能轉強",
     "breakeven_note": "當帳面獲利達 5% 時，建議停損位上移至入場成本價",
     "conviction_level": "high",
     "thesis_points": [
       "法人籌碼偏多（持續吸籌）",
-      "均線維持多頭排列（close > MA5 > MA20）",
-      "新聞情緒偏正向"
+      "均線維持多頭排列（close > MA5 > MA20）"
     ],
     "upgrade_triggers": ["突破近 20 日壓力（950.0）且量能同步放大"],
     "downgrade_triggers": ["跌破 MA20（915.0）", "法人轉賣超（出貨訊號出現）"],
     "invalidation_conditions": [
-      "跌破近 20 日支撐（900.0）",
+      "跌破近 20 日支撐（905.0）",
       "RSI 快速轉弱且價格失守 MA20（915.0）",
       "法人由買超轉為持續賣超"
     ],
-    "suggested_position_size": "20-30%"
+    "suggested_position_size": "上限 25.0%（單筆風險 1% ÷ 停損 3.1%）"
   },
-  "data_sources": ["google-news-rss", "yfinance", "twse-openapi"],
+  "data_sources": ["yfinance", "twse-openapi"],
   "institutional_flow_label": "institutional_accumulation",
   "strategy_type": "mid_term",
-  "entry_zone": "現價附近分批買進",
-  "stop_loss": "近20日低點 - 3% 或跌破 MA60",
+  "entry_zone": "觀察區 905.00–915.00",
+  "stop_loss": "896.70（AVWAP 支撐，距現價 -3.1%）",
   "holding_period": "1-3 個月",
   "action_plan_tag": "opportunity",
   "risk_state": "setup_observation",
   "risk_state_label": "可觀察 setup",
   "discipline_triggers": [
-    "跌破近 20 日支撐（900.0）",
+    "跌破近 20 日支撐（905.0）",
     "RSI 快速轉弱且價格失守 MA20（915.0）",
     "法人由買超轉為持續賣超"
   ],
   "observation_conditions": [
     "法人籌碼偏多（持續吸籌）",
     "均線維持多頭排列（close > MA5 > MA20）",
-    "新聞情緒偏正向",
     "突破近 20 日壓力（950.0）且量能同步放大"
   ],
   "risk_control_reference": {
-    "reference": "880.5（近20日低點×0.97）或跌破 MA60",
+    "reference": "896.70（AVWAP 支撐，距現價 -3.1%）",
     "reference_type": "setup_risk_control_reference"
   },
   "command_language_deprecated": {
-    "entry_zone": "現價附近分批買進",
-    "stop_loss": "近20日低點 - 3% 或跌破 MA60",
-    "action_plan_action": "分批佈局（首筆 20-30%）",
-    "target_zone": "900.0–915.0（support_20d ~ MA20）",
-    "suggested_position_size": "20-30%"
+    "entry_zone": "觀察區 905.00–915.00",
+    "stop_loss": "896.70（AVWAP 支撐，距現價 -3.1%）",
+    "action_plan_action": "分批佈局（上限 25.0%（單筆風險 1% ÷ 停損 3.1%））",
+    "target_zone": "觀察區 905.00–915.00",
+    "suggested_position_size": "上限 25.0%（單筆風險 1% ÷ 停損 3.1%）"
   },
   "errors": []
 }
@@ -341,7 +371,7 @@ make run-api
   | `sentiment_label`          | string \| null | 已停用的舊消息面相容欄位；固定為 null                                                                                                                                                                                                                                                          |
   | `action_plan`              | object \| null | rule-based 新倉戰術行動計劃（含 `action` / `target_zone` / `defense_line` / `momentum_expectation` / `breakeven_note` / `conviction_level` / `thesis_points` / `upgrade_triggers` / `downgrade_triggers` / `invalidation_conditions` / `suggested_position_size`）；前端主要呈現應改用 risk-language 欄位 |
   | `shared_context`           | object \| null | Phase 2C shared background context read payload；只作 evidence/caveat 與資料完整度 trace，不參與核心數值計算、ranking、bucket、`action_plan` 或 rule-based 欄位覆寫 |
-  | `phase1_observation`       | object \| null | Phase 1 Daily AVWAP snapshot read projection；只讀 `phase1_avwap_snapshots`，不進入 Graph，也不觸發 provider backfill。Out-of-universe 回 `missing_reason = "not_in_phase1_universe"`；managed universe 內但未有 snapshot 回 `missing_reason = "phase1_snapshot_missing"`；若最新 snapshot 超過 7 個 calendar days 回 `missing_reason = "phase1_snapshot_stale"`；snapshot read failure 回 `missing_reason = "phase1_snapshot_read_failed"` |
+  | `phase1_observation`       | object \| null | Phase 1 Daily AVWAP snapshot read projection；只讀 `phase1_avwap_snapshots`，新分析可使用新鮮錨點計算防守價，不觸發 provider backfill。Out-of-universe 回 `missing_reason = "not_in_phase1_universe"`；managed universe 內但未有 snapshot 回 `missing_reason = "phase1_snapshot_missing"`；若最新 snapshot 超過 7 個 calendar days 回 `missing_reason = "phase1_snapshot_stale"`；snapshot read failure 回 `missing_reason = "phase1_snapshot_read_failed"` |
   | `data_sources`             | array          | 本次實際成功取得資料的來源列表（如 `["yfinance", "twse-openapi"]`）                                                                                                                                                                                                                          |
   | `institutional_flow_label` | enum \| null   | 籌碼歸屬標籤：`institutional_accumulation` / `retail_chasing` / `distribution` / `neutral`                                                                                                                                                                                                      |
   | `action_plan_tag`          | enum \| null   | 燈號標籤（rule-based，後端計算）：`opportunity` / `overheated` / `neutral`；前端僅做顯示映射                                                                                                                                                                                                    |
@@ -361,7 +391,7 @@ make run-api
 
 > **Canonical technical profile（2026-08-28）**：`technical_profile` 由 `backend/src/ai_stock_sentinel/technical/` 的 canonical metrics/profile builder 產生，Analyze（含 `persist_result: false` 的即時研究查詢）與 Daily Radar 共用同一套公式。`technical_profile.version` 目前為 `technical-layer-v5`；`score_summary.technical_score = round(50 + capped_total * (17 / 5))`，cap 或映射公式變更時必須升級版本並更新測試 fixture。`primary_score_inputs` 只放方向與可操作性核心證據，例如均線結構、支撐壓力、量能參與、MACD、OBV 與 ATR 支撐距離；`risk_overheat_filters` 只放過熱或高波動懲罰，例如 RSI、BIAS、Bollinger 與 ATR 高波動；`secondary_evidence` 只作輔助，不主導 primary score；`display_only` 保存 raw/display values，不影響 `score_summary`。支撐壓力 primary scoring 與 Daily Radar compatibility scoring 都必須使用當前 bar 之前的 20 根已完成 bar；`technical_indicators.prior_high_20d` / `prior_low_20d` 是可回放的判斷基準，`high_20d` / `low_20d` 則保留包含當前 bar 的純顯示值。`macd_hist_pct = macd_hist / close * 100` 是跨股價尺度比較與門檻判斷的 canonical 值，禁止用 MACD 原始絕對值套用跨股票固定門檻。`atr_risk` 與 `atr_state` 必須分離，前者只回答支撐/停損距離是否可控，後者才處理高波動懲罰，避免 ATR 重複計票。`data_quality` 必須含 `data_date`、`is_final`、lookback coverage、OHLCV/volume 對齊狀態、`price_level_basis` 與 `missing_fields`；OHLC high/low 不完整時，支撐壓力 primary signal 應以 missing/caveat 呈現，不計主要分。`required_lookback_days` 是 profile v5 的最低完整判斷門檻，較長週期訊號需在各 signal state/reason/caveats 或 `missing_fields` 中標示不足，不得只用全域 lookback 判定所有欄位完整。`chip_stability_context` 只能透過 `companion_context_refs` 關聯，不得進入任何 technical bucket 或 `score_summary`。
 
-> **Phase 1 AVWAP Analyze projection（Phase 1B）**：`phase1_observation` 由 `phase1_avwap_snapshots` 以目前台北日期、指定 market 的 latest public Daily Radar selected candidates 範圍與 symbol 讀取。Analyze read path 可使用 requested date 當日或以前最新 fresh snapshot，最多回看 7 個 calendar days，避免台北日期已跨日但正式 snapshot 停在上一個交易日時誤判缺資料；response 會同時保留 snapshot `data_date` 與 `requested_data_date`。此欄位只作 evidence/data-quality trace，不進入 LangGraph initial state，不觸發 provider 即時查詢，也不擴張 managed universe。Snapshot 命中時回傳 AVWAP anchors、`freshness`、`missing_reason`、`source` 與 `data_quality`；每個 anchor 的 `distance_to_avwap_pct` 代表 `snapshot_close` 相對 AVWAP 的資料日距離，並以 `distance_basis = "snapshot_close"` 標示。Analyze read projection 會額外以當次 `snapshot.current_price` 產生 `current_distance_to_avwap_pct`、`current_price` 與 `current_distance_basis = "analyze_current_price"`，供 Analyze / copy-to-AI 顯示目前價格相對 AVWAP 的距離；這些 current 欄位只存在 response projection，不寫回 shared `phase1_avwap_snapshots` payload。未命中、過期或讀取失敗時用 non-blocking missing payload 表示，且不得讓 `/analyze` 主流程失敗。
+> **Phase 1 AVWAP Analyze projection（Phase 1B）**：`phase1_observation` 由 `phase1_avwap_snapshots` 以目前台北日期、指定 market 的 latest public Daily Radar selected candidates 範圍與 symbol 讀取。Analyze read path 可使用 requested date 當日或以前最新 fresh snapshot，最多回看 7 個 calendar days，避免台北日期已跨日但正式 snapshot 停在上一個交易日時誤判缺資料；response 會同時保留 snapshot `data_date` 與 `requested_data_date`。此欄位可供最終風控計算與資料品質追溯，不進入 LangGraph initial state，不觸發 provider 即時查詢，也不擴張 managed universe。Snapshot 命中時回傳 AVWAP anchors、`freshness`、`missing_reason`、`source` 與 `data_quality`；每個 anchor 的 `distance_to_avwap_pct` 代表 `snapshot_close` 相對 AVWAP 的資料日距離，並以 `distance_basis = "snapshot_close"` 標示。Analyze read projection 會額外以當次 `snapshot.current_price` 產生 `current_distance_to_avwap_pct`、`current_price` 與 `current_distance_basis = "analyze_current_price"`，供 Analyze / copy-to-AI 顯示目前價格相對 AVWAP 的距離；這些 current 欄位只存在 response projection，不寫回 shared `phase1_avwap_snapshots` payload。未命中、過期或讀取失敗時用 non-blocking missing payload 表示，且不得讓 `/analyze` 主流程失敗。
 
 > **`analysis_detail` 分維度欄位**（Session 8，2026-03-09）：
 >
@@ -642,7 +672,7 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
   | `name`              | string \| null | 持久化於 candidate 的顯示名稱；public read 不做 live metadata resolver，若 ingestion/backfill 當下未取得名稱可等於 `symbol` |
   | `primary_bucket`    | string         | 主要觀察分類                  |
   | `secondary_buckets` | array          | 次要觀察分類                  |
-  | `observation_score` | number         | rule-based 內部排序分，用於排序、校準與 trace，不是勝率、推薦分數或預設前台 headline |
+  | `observation_score` | number         | 綜合評分，用於排序、校準與 trace。列表和候選明細會顯示此分數，不代表勝率或推薦 |
   | `risk_labels`       | array          | rule-based 風險標籤           |
   | `repeat_status`     | string \| null | 是否連續進入雷達或重新出現    |
   | `explanation`       | string         | 候選原因摘要                  |
@@ -771,7 +801,7 @@ Provider failure 以 `status: "failed"` 與 `errors[]` 記錄，response 仍是 
 
 Alembic migration `f7a8b9c0d1e2_backfill_tdcc_weekly_holders_v2_payload.py` 是 data-only backfill：只針對已存在的 `weekly_major_holders` rows，從既有 `payload.distribution` 重算 holder-level v2 欄位，不呼叫 TDCC、不改 `replay_key`，且可重跑。缺少或格式不合法的 distribution 會跳過，之後由正式 weekly background updater 補新資料。
 
-> **Daily Radar 邊界**：Daily Radar 是 deterministic rule-based 觀察清單。它可整理觀察理由與風險標籤，但不產生交易指令，也不讓 LLM 決定候選標的、排序、bucket 或風險。Raw scores 保留於 API 作為內部排序、校準、回測與 traceability；一般使用者介面應優先顯示觀察等級、bucket、風險標籤與命中原因，若顯示 `observation_score` 應標示為內部排序分，不得稱為勝率、推薦分數或保證性結果。
+> **Daily Radar 邊界**：Daily Radar 是 deterministic rule-based 觀察清單。它可整理觀察理由與風險標籤，但不產生交易指令，也不讓 LLM 決定候選標的、排序、bucket 或風險。Raw scores 保留於 API 作為內部排序、校準、回測與 traceability；一般使用者介面應優先顯示觀察等級、bucket、風險標籤與命中原因，以「綜合評分」顯示 `observation_score` 並保留排序免責說明，不得稱為勝率、推薦分數或保證性結果。
 
 ---
 

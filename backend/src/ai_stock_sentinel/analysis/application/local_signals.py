@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.analysis.application.response_builder import dedupe_strings
 from ai_stock_sentinel.analysis.schemas import AnalyzeResponse
+from ai_stock_sentinel.analysis.strategy_generator import resolve_close
 from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.clock import TAIPEI_TZ
 from ai_stock_sentinel.daily_radar.local_selection_signals import build_local_selection_signals
@@ -86,18 +87,20 @@ def _conditions(signals: dict[str, Any]) -> tuple[list[str], list[str]]:
     return observations, risks
 
 
-def attach_local_signals(response: AnalyzeResponse, db: Session, *, symbol: str, today: date) -> None:
+def attach_local_signals(
+    response: AnalyzeResponse, db: Session, *, symbol: str, today: date,
+) -> Literal["ok", "empty", "read_failed"]:
     response.local_signals = None
     if not isinstance(db, Session) or not (
         is_supported_taiwan_symbol(symbol) and is_daily_radar_supported_symbol(symbol)
     ):
-        return
+        return "empty"
     snapshot = response.snapshot
     if not snapshot or snapshot.get("symbol", symbol) != symbol:
-        return
+        return "empty"
     try:
         effective_date = _effective_date(snapshot, today)
-        current_price = number(snapshot.get("current_price"))
+        current_price = resolve_close(snapshot)
         # A connection savepoint isolates missing optional tables on PostgreSQL
         # without flushing pending application changes via Session.begin_nested().
         with db.no_autoflush, db.connection().begin_nested():
@@ -107,11 +110,12 @@ def attach_local_signals(response: AnalyzeResponse, db: Session, *, symbol: str,
             ).get(symbol)
         signals = _project_signals(evidence, effective_date) if evidence else None
         if not signals:
-            return
+            return "empty"
         observations, risks = _conditions(signals)
     except Exception as exc:
         logger.warning("local_signals_read_failed", extra={"symbol": symbol, "error_type": type(exc).__name__})
-        return
+        return "read_failed"
     response.local_signals = signals
     response.observation_conditions = dedupe_strings([*response.observation_conditions, *observations])
     response.discipline_triggers = dedupe_strings([*response.discipline_triggers, *risks])
+    return "ok"

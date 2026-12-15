@@ -9,6 +9,11 @@ export const testUser = {
   avatar_url: null,
 };
 
+const chartDates = Array.from({ length: 112 }, (_, i) => new Date(Date.UTC(2026, 6, 16 - i)))
+  .filter(day => day.getUTCDay() !== 0 && day.getUTCDay() !== 6)
+  .map(day => day.toISOString().slice(0, 10))
+  .reverse();
+
 export const quickAnalyzeResult = {
   snapshot: {
     symbol: "3661.TW",
@@ -61,6 +66,13 @@ export const quickAnalyzeResult = {
     distance_to_prior_high_20d_pct: -2.52, range_position_60d_pct: 76.27, distance_to_high_60d_pct: -4.32,
     input_context: { indicator_mode: "completed_daily", indicator_close_confirmed: true,
       volume_data_date: "2026-07-16", volume_state: "full_day" },
+    chart_bars: chartDates.map((date, i) => {
+      const close = i < 70 ? 2820 + i * 4 : 3100;
+      return {
+        date, close, open: close + (i % 3 === 0 ? 10 : -15), high: close + 20, low: close - 25,
+        volume: i === 1 ? null : 1800 + (i % 9) * 100,
+      };
+    }),
     recent_ohlcv: ["03", "06", "07", "08", "09", "10", "13", "14", "15", "16"].map((day, index) => ({
       date: `2026-07-${day}`, open: index === 0 ? null : 3050, high: 3120, low: 3010, close: 3100,
       change_pct: index === 0 ? null : 0, volume: 2380, volume_ratio_20: 1.13,
@@ -85,6 +97,13 @@ export const quickAnalyzeResult = {
     bollinger_bandwidth_percentile_60d: 77.5,
   },
   technical_profile: null,
+  position_risk_plan: {
+    entry_low: 3010, entry_high: 3080, chase_limit_price: 3208.5,
+    stop_loss_price: 2914, stop_loss_basis: "atr_2x", stop_distance_pct: 6,
+    risk_budget_pct: 1, conviction_cap_pct: 25, max_position_pct: 16.5,
+    suggested_position_size: "上限 16.5%（單筆風險 1% ÷ 停損 6.0%）",
+    red_flags: [], red_flag_penalty: 0,
+  },
   action_plan: {
     action: "wait",
     target_zone: "3010 至 3080",
@@ -165,6 +184,9 @@ export const radarRun = {
       score_breakdown: {},
       input_snapshot: {
         ohlcv: { close: 1085, previous_close: 1050 },
+        replay_input: { record: { price_history: chartDates.map((date, i) => ({
+          date, close: i === 79 ? 1085 : 972 + i,
+        })) } },
         indicators: { ma20: 1048, support_level: 1000, resistance_level: 1120, volume_ratio: 1.5 },
         phase1_avwap_context: {
           data_date: "2026-07-16", freshness: "fresh", dataset: "phase1_daily_ohlcv_amount", adjustment_mode: "unadjusted",
@@ -185,6 +207,15 @@ export const radarRun = {
       background_context_labels: [],
     },
   ],
+};
+
+export const radarEtfExitCandidate = {
+  ...radarRun.candidates[0],
+  risk_labels: ["flow_conflict"],
+  score_breakdown: { risk_penalties: [{
+    rule_code: "risk_active_etf_exit", label: "flow_conflict", score_adjustment: -8,
+    reason: "多檔主動式 ETF 同步減持", details: { fund_count: 2 },
+  }] },
 };
 
 export const activeEtfDaily = {

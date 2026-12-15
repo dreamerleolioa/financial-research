@@ -250,7 +250,7 @@ Stage 2 使用 `daily-radar-scoring-v3.1`、`daily-radar-rules-v3.1`、`daily-ra
 | Freshness | 初次出現或冷卻後再出現時加分 |
 | Relative strength | 候選與 market benchmark 在可對齊交易日上的相對報酬差，資料不足時只保存 missing reason，不補中性值 |
 
-分數用途是內部排序、降級、回測校準與 traceability，不是承諾結果。前端預設應以觀察等級、bucket、風險標籤與命中原因呈現；`observation_score` 可保留在 API 與 advanced trace，但不應作為一般使用者主畫面的 headline，也不得稱為勝率或推薦分數。
+分數用於排序、降級、回測校準與追溯。主清單與明細以「綜合評分」顯示 `observation_score`，搭配觀察等級、bucket、風險標籤與命中原因。保留排序免責說明，不得稱為勝率或推薦分數。
 
 ### 7.3 Risk penalties
 
@@ -557,13 +557,19 @@ React 前端 Daily Radar 頁定位為投資候選池，協助尋找與排序值�
 | Header | 最新掃描日期、資料日期、掃描狀態、候選數 |
 | Market context | 大盤狀態、波動與整體風險提示 |
 | Bucket tabs | 四個 setup buckets 與數量 |
-| Candidate list | 股票、bucket、觀察等級或優先順序、風險標籤、repeat 狀態 |
+| Candidate list | 股票、bucket、綜合評分、觀察順序、紅橘色風險標籤、repeat 狀態 |
 | Detail drawer | 命中規則、資料日期、隔日觀察重點、shared background context labels、試驗版 AVWAP 脈絡；分數拆解僅作為 advanced trace |
 | Link out | 連到 `/analyze` 做單股完整分析 |
 
 ### 11.2 互動原則
 
-1. 預設排序使用內部 `observation_score`，但 UI 預設呈現觀察等級與理由，不以 raw 0-100 分數作為主視覺；可按 bucket 篩選。
+主清單與抽屜研究卡合併 `risk_labels` 及 `score_breakdown.risk_penalties` 的已知排雷規則，按顯示文字去重。即使沒有一般風險標籤，本業虧損或營收重摔的扣分仍以紅色「本業或營收警訊」顯示。
+
+Wave 1 的 `StockStructureChart` 位於抽屜價位座標條下方。目前 `input_snapshot.replay_input.record.price_history` 只存日期與收盤價，抽屜依既有快照顯示歷史收盤折線。資料足夠時疊加 MA20／60、`phase1_avwap_context` 中新鮮可用的 AVWAP 與 `indicators` 的支撐壓力線。少於兩筆有效日線時保留關鍵價位文字。只有快照提供完整開高低收時才畫日 K，缺量的日期不補零。使用者可前往單股完整分析查看日 K 與量能。
+
+單股分析的 `STRATEGY_VERSION = "3.0.0"`、`position_risk_plan`、`red_flags`、`technical_indicators.chart_bars` 與 `redTeamPrompt` 複製功能由 `/analyze` 提供。開啟雷達抽屜只讀此次候選快照，不另查單股分析，也不改動雷達評分版本。
+
+1. 保留後端排序及 bucket 篩選。列表與抽屜研究卡直接顯示四捨五入的綜合評分，主列不顯示 `bucket_scores` 子分數或規則代碼。
 2. 高風險標籤需在列表直接可見，不能只藏在詳情。
 3. `repeat` 標的需顯示連續天數，避免使用者誤以為每日都是新訊號。
 4. 空狀態需說明是「今日沒有通過濾網的高品質 setup」，不是系統失敗。

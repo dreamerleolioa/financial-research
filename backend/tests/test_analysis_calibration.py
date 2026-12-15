@@ -154,6 +154,41 @@ def test_final_general_analysis_capture_is_append_only_deduplicated_and_private(
     assert "full news body" not in encoded
 
 
+def test_risk_penalty_replays_exactly_with_and_without_legacy_news():
+    from ai_stock_sentinel.graph.nodes import score_node
+
+    assert CONFIDENCE_CONFIG_VERSION == "general-analysis-confidence-config-v2"
+    engine = _engine()
+    Base.metadata.create_all(engine, tables=[AnalysisCalibrationSample.__table__])
+    state = {"snapshot": {"current_price": float("inf"), "recent_closes": [100], "prior_low_20d": 70},
+             "cleaned_news": {"sentiment_label": "positive"},
+             "cleaned_news_quality": {"quality_flags": ["DATE_UNKNOWN"]},
+             "market_context": {"regime": "risk_off"}}
+    state.update(score_node(state))
+    assert state["red_flag_penalty"] == -8
+    with Session(engine) as session:
+        sample = capture_general_analysis_calibration_sample(
+            session, symbol="2330.TW", record_date=date(2026, 1, 5), result=state, is_final=True,
+        )
+        assert sample.replay_input["red_flag_penalty"] == -8
+        assert sample.replay_input["entry_price"] == 100
+        assert sample.replay_input["news_sentiment"] == "neutral"
+        assert sample.replay_input["date_unknown"] is False
+        legacy = capture_general_analysis_calibration_sample(
+            session, symbol="2330.TW", record_date=date(2026, 1, 6), result=_analysis_result(), is_final=True,
+        )
+        legacy.replay_input.pop("red_flag_penalty")
+        assert calibration_module._is_complete_replay_input(legacy.replay_input)
+        for invalid in (True, False, 1, -1.5, "-5", None):
+            assert not calibration_module._is_complete_replay_input({**sample.replay_input, "red_flag_penalty": invalid})
+        samples = {row.id: row for row in [sample, legacy]}
+        rows = calibration_module._replay_rows(
+            [{"sample": row, "sample_id": row.id} for row in samples.values()], ConfidenceScoringConfig(),
+        )
+        assert [row["replayed_score"] for row in rows] == [42, 70]
+        assert not calibration_module._baseline_replay_mismatch_sample_ids(rows, sample_by_id=samples)
+
+
 def test_general_calibration_canonicalizes_same_day_reruns_and_current_versions() -> None:
     engine = _engine()
     Base.metadata.create_all(engine, tables=[AnalysisCalibrationSample.__table__])

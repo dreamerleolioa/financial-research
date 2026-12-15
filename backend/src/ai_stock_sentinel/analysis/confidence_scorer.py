@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from ai_stock_sentinel.analysis.metrics import ma as calc_ma
 
 BASE_CONFIDENCE = 50
-CONFIDENCE_CONFIG_VERSION = "general-analysis-confidence-config-v1"
+CONFIDENCE_CONFIG_VERSION = "general-analysis-confidence-config-v2"
 
 
 @dataclass(frozen=True)
@@ -265,6 +265,7 @@ def compute_confidence(
     institutional_available: bool | None = None,
     technical_available: bool | None = None,
     news_dimension_enabled: bool = True,
+    red_flag_penalty: int = 0,
 ) -> dict[str, int | str]:
     """計算 data_confidence、signal_confidence 與 cross_validation_note。
 
@@ -282,6 +283,8 @@ def compute_confidence(
             "cross_validation_note": str,
         }
     """
+    if type(red_flag_penalty) is not int or red_flag_penalty > 0:
+        raise ValueError("red_flag_penalty must be a non-positive integer")
     resolved_news_available = news_sentiment != "unknown" if news_available is None else news_available
     resolved_institutional_available = inst_flow != "unknown" if institutional_available is None else institutional_available
     resolved_technical_available = technical_signal != "unknown" if technical_available is None else technical_available
@@ -297,7 +300,7 @@ def compute_confidence(
 
     signal_confidence, note = adjust_confidence_by_divergence(
         base_score,
-        news_sentiment=news_sentiment,
+        news_sentiment=news_sentiment if news_dimension_enabled else "neutral",
         inst_flow=inst_flow,
         technical_signal=technical_signal,
         sentiment_strength=sentiment_strength,
@@ -316,15 +319,10 @@ def compute_confidence(
         ):
             note = "技術面與籌碼面訊號衝突，宜等待確認"
 
-    # DATE_UNKNOWN 懲罰：在各維度加總後、clamp 前扣 -3（僅影響 signal_confidence）
-    if date_unknown:
-        signal_confidence = max(
-            0,
-            min(
-                100,
-                signal_confidence + (config or ConfidenceScoringConfig()).date_unknown_penalty,
-            ),
-        )
+    date_penalty = (config or ConfidenceScoringConfig()).date_unknown_penalty if date_unknown else 0
+    signal_confidence = max(0, min(100, signal_confidence + date_penalty + red_flag_penalty))
+    if red_flag_penalty:
+        note = f"排雷訊號扣 {abs(red_flag_penalty)} 分，請留意風險警示"
 
     return {
         "data_confidence": data_confidence,

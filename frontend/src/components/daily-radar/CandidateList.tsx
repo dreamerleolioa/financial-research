@@ -1,7 +1,8 @@
-import { type DailyRadarCandidate } from "../../lib/dailyRadarTypes";
+import type { DailyRadarCandidate } from "../../lib/dailyRadarTypes";
 import {
   formatBucketLabel,
-  formatRiskLabel,
+  type CandidateRiskBadge,
+  getCandidateRiskBadges,
   formatMembershipLabel,
   formatObservationHistory,
   formatSignalStatus,
@@ -21,7 +22,30 @@ import {
   getCandidateDiscoverySources,
 } from "../../features/daily-radar/presentation";
 
-export function CandidateResearchCard({ candidate }: { candidate: DailyRadarCandidate }) {
+function ObservationScore({ score }: { score: number }) {
+  return (
+    <span className="rounded-md bg-accent-soft px-2 py-1 text-xs font-semibold tabular-nums text-accent">
+      綜合評分 {Number.isFinite(score) ? Math.round(score) : "—"}
+    </span>
+  );
+}
+
+function RiskBadge({ risk }: { risk: CandidateRiskBadge }) {
+  const tone = risk.tone === "critical"
+    ? "border-red-400/50 bg-red-100 text-red-900 dark:bg-red-950 dark:text-red-200"
+    : "border-orange-400/50 bg-orange-100 text-orange-900 dark:bg-orange-950 dark:text-orange-200";
+  return (
+    <span className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-semibold ${tone}`}>
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+      {risk.text}
+    </span>
+  );
+}
+
+export function CandidateResearchCard({ candidate, riskBadges = getCandidateRiskBadges(candidate) }: {
+  candidate: DailyRadarCandidate;
+  riskBadges?: CandidateRiskBadge[];
+}) {
   const reasons = getCandidateReasonHighlights(candidate);
   const watchItems = getCandidateWatchItems(candidate);
   const discoverySources = getCandidateDiscoverySources(candidate);
@@ -29,6 +53,8 @@ export function CandidateResearchCard({ candidate }: { candidate: DailyRadarCand
   return (
     <section className="rounded-xl border border-accent/30 bg-accent-soft/35 p-4">
       <div className="flex flex-wrap items-center gap-2">
+        <ObservationScore score={candidate.observation_score} />
+        {riskBadges.map(risk => <RiskBadge key={risk.text} risk={risk} />)}
         <span
           className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${getRepeatStatusClass(candidate.repeat_status)}`}
         >
@@ -105,7 +131,7 @@ function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & 
 }) {
   const name = getCandidateDisplayName(candidate);
   const quote = getCandidateQuote(candidate);
-  const riskLabels = Array.from(new Set(candidate.risk_labels));
+  const riskBadges = getCandidateRiskBadges(candidate);
   const volumeRatio = formatMetric(quote.volumeRatio);
   const reasons = getCandidateReasonHighlights(candidate).slice(0, 2)
     .map(reason => reason.replace(/。$/, "")).join(" · ");
@@ -127,6 +153,7 @@ function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & 
       </div>
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
+          <ObservationScore score={candidate.observation_score} />
           <span className="text-xs font-semibold text-accent">{formatBucketLabel(candidate.primary_bucket)}</span>
           <span className={`rounded-full px-2 py-0.5 text-xs ${getRepeatStatusClass(candidate.repeat_status)}`}>
             {formatMembershipLabel(candidate)}
@@ -137,11 +164,8 @@ function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & 
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 lg:max-w-44 lg:flex-col lg:items-end">
         <div className="flex flex-wrap gap-1">
-          {riskLabels.length ? riskLabels.map(risk => (
-            <span key={risk} className="rounded-md bg-amber-100 px-2 py-1 text-xs font-medium text-amber-900 dark:bg-amber-950 dark:text-amber-300">
-              {formatRiskLabel(risk)}
-            </span>
-          )) : <span className="text-xs text-text-faint">未觸發明確風險</span>}
+          {riskBadges.length ? riskBadges.map(risk => <RiskBadge key={risk.text} risk={risk} />)
+            : <span className="text-xs text-text-faint">未觸發明確風險</span>}
         </div>
         <button type="button" aria-haspopup="dialog" className="ui-button-secondary min-h-10 px-3 text-xs"
           onClick={() => onSelectCandidate(candidate)}>查看細節</button>

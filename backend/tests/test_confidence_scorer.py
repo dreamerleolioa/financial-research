@@ -10,7 +10,24 @@ from ai_stock_sentinel.analysis.confidence_scorer import derive_technical_score
 BASE = 50
 
 
+@pytest.mark.parametrize(("penalty", "expected"), [(-17, 45), (-70, 0), (0, 62)])
+def test_red_flag_penalty_only_changes_live_signal_strength(penalty, expected):
+    result = compute_confidence(
+        BASE, "positive", "institutional_accumulation", "bullish",
+        news_dimension_enabled=False, red_flag_penalty=penalty,
+    )
+    assert result["signal_confidence"] == expected
+    assert result["data_confidence"] == 100
+    assert compute_confidence(BASE, "positive", "institutional_accumulation", "bullish")["signal_confidence"] == 70
+
+
 # ─── 四個主要情境 ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("invalid", [True, False, 1, -1.5])
+def test_red_flags_cannot_add_points_or_supply_fractional_values(invalid):
+    with pytest.raises(ValueError, match="red_flag_penalty"):
+        compute_confidence(BASE, "neutral", "neutral", "sideways", red_flag_penalty=invalid)
+
 
 def test_three_dimensional_resonance():
     """三維共振：sentiment=positive + flow=institutional_accumulation + technical=bullish → +20"""

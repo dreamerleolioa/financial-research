@@ -29,6 +29,7 @@ const technicalIndicatorsSchema = z.object({
   range_position_60d_pct: nullableNumber.optional(),
   distance_to_high_60d_pct: nullableNumber.optional(),
   recent_ohlcv: z.array(recentBarSchema).nullable().optional(),
+  chart_bars: z.array(recentBarSchema).nullable().optional(),
 }).loose();
 
 const institutionalFlowSchema = z.object({
@@ -140,8 +141,36 @@ export type RecentBar = z.infer<typeof recentBarSchema>;
 export type InstitutionalFlow = z.infer<typeof institutionalFlowSchema>;
 export type AnalyzeMarketContext = z.infer<typeof marketContextSchema>;
 
+const analysisRedFlagSchema = z.object({
+  code: z.string(),
+  severity: z.string(),
+  title: z.string(),
+  detail: z.string(),
+});
+
+const positionRiskPlanSchema = z.object({
+  entry_low: nullableNumber.optional(),
+  entry_high: nullableNumber.optional(),
+  chase_limit_price: nullableNumber.optional(),
+  stop_loss_price: nullableNumber.optional(),
+  stop_loss_basis: nullableString.optional(),
+  stop_distance_pct: nullableNumber.optional(),
+  risk_budget_pct: nullableNumber.optional(),
+  conviction_cap_pct: nullableNumber.optional(),
+  max_position_pct: nullableNumber.optional(),
+  intraday_estimated_max_position_pct: nullableNumber.optional(),
+  suggested_position_size: nullableString.optional(),
+  red_flags: z.array(analysisRedFlagSchema).nullable().optional(),
+  red_flag_penalty: nullableNumber.optional(),
+});
+
+export type AnalysisRedFlag = z.infer<typeof analysisRedFlagSchema>;
+export type PositionRiskPlan = z.infer<typeof positionRiskPlanSchema>;
+
 const actionPlanSchema = z
   .object({
+    ...positionRiskPlanSchema.shape,
+    position_risk_plan: positionRiskPlanSchema.nullable().optional(),
     action: nullableString.optional(),
     target_zone: nullableString.optional(),
     defense_line: nullableString.optional(),
@@ -150,7 +179,6 @@ const actionPlanSchema = z
     conviction_level: z.enum(["low", "medium", "high"]).nullable().optional(),
     thesis_points: z.array(z.string()).optional(),
     invalidation_conditions: z.array(z.string()).optional(),
-    suggested_position_size: nullableString.optional(),
     upgrade_triggers: z.array(z.string()).optional(),
     downgrade_triggers: z.array(z.string()).optional(),
   })
@@ -311,6 +339,8 @@ export const analyzeResponseSchema = z
     technical_indicators: technicalIndicatorsSchema.nullable().optional(),
     technical_profile: technicalProfileSchema.nullable().optional(),
     action_plan: actionPlanSchema.nullable(),
+    position_risk_plan: positionRiskPlanSchema.nullable().optional(),
+    red_flags: positionRiskPlanSchema.shape.red_flags,
     risk_state: nullableString.optional(),
     risk_state_label: nullableString.optional(),
     discipline_triggers: z.array(z.string()).optional(),

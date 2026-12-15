@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { parseAnalyzeResponse } from "../src/lib/analysisSchemas";
+import { buildRedTeamPromptCopyText } from "../src/lib/redTeamPrompt";
 import {
   buildTechnicalIndicatorsCopyText, buildTechnicalIndicatorsNeutralPromptCopyText,
 } from "../src/lib/technicalIndicators";
@@ -506,8 +507,22 @@ test("Packet boundary preserves missing columns, explicit zero and unknown units
   expect(prompt).not.toMatch(/(?:RSI|BIAS|R:R)\d*\s*[<>≤≥]|否決|買進|賣出|必買|推薦/);
 });
 
+test("Packet boundary preserves the exact objective text under the red-team questions", () => {
+  const result = parseAnalyzeResponse(quickAnalyzeResult);
+  const legacy = parseAnalyzeResponse({
+    ...quickAnalyzeResult, position_risk_plan: undefined,
+    technical_indicators: { ...quickAnalyzeResult.technical_indicators, chart_bars: undefined },
+  });
+  const packet = buildTechnicalIndicatorsCopyText(legacy, legacy.snapshot);
+  expect(packet.split("\n").length).toBeLessThanOrEqual(38);
+  expect(buildTechnicalIndicatorsCopyText(result, result.snapshot)).toBe(packet);
+  const prompt = buildRedTeamPromptCopyText(result, result.snapshot);
+  expect(prompt.split("\n\n")).toEqual([expect.stringContaining("反方挑刺"), ...packet.split("\n\n")]);
+  expect(prompt).not.toMatch(/atr_2x|上限 16.5%|3208\.5/);
+});
+
 test("Packet boundary accepts legacy responses and rejects malformed new numeric columns", () => {
-  const legacy = { ...quickAnalyzeResult, technical_indicators: null, institutional_flow: undefined, market_context: null };
+  const legacy = { ...quickAnalyzeResult, position_risk_plan: undefined, technical_indicators: null, institutional_flow: undefined, market_context: null };
   const result = parseAnalyzeResponse(legacy);
   const packet = buildTechnicalIndicatorsCopyText(result, result.snapshot);
   expect(packet).toContain("技術指標：資料不足");
@@ -515,6 +530,11 @@ test("Packet boundary accepts legacy responses and rejects malformed new numeric
   for (const invalid of [
     { technical_indicators: { return_5d_pct: "5" } },
     { technical_indicators: { recent_ohlcv: [{ volume_ratio_20: false }] } },
+    { technical_indicators: { chart_bars: [{ close: "3100" }] } },
+    { position_risk_plan: { max_position_pct: "16.5" } },
+    { action_plan: { position_risk_plan: { stop_loss_price: false } } },
+    { action_plan: { chase_limit_price: Infinity } },
+    { red_flags: [{ code: "invalid", severity: "veto", title: "資料不足", detail: 42 }] },
     { market_context: { above_ma20: 1 } }, { institutional_flow: { foreign_net_5d: "0" } },
   ]) expect(() => parseAnalyzeResponse({ ...legacy, ...invalid })).toThrow();
 });
@@ -605,6 +625,17 @@ test("Analyze deterministic research supports copy without retired feature reque
   await page.getByRole("button", { name: "開始分析" }).click();
 
   await expect(page.getByText("世芯-KY 3661.TW", { exact: true }).first()).toBeVisible();
+  const risk = page.getByRole("region", { name: "部位與風控" });
+  for (const text of ["觀察買區", "3010", "3080", "跳空勿追上限（+3.5%）", "3208.5",
+    "硬性停損防守價", "2914", "-6%", "1% 風險預算部位上限", "上限 16.5%"]) {
+    await expect(risk).toContainText(text);
+  }
+  const chart = page.getByTestId("stock-structure-chart");
+  await expect(chart.locator("canvas").first()).toBeVisible();
+  for (const text of ["日 K", "成交量", "MA20", "MA60", "AVWAP", "3090", "2940", "3010", "3080", "2914", "3208.5"]) {
+    await expect(chart).toContainText(text);
+  }
+  await expect(chart).not.toContainText("3500");
   const panel = page.getByRole("article").filter({ has: page.getByRole("heading", { name: "技術指標摘要" }) });
   await expect(panel.getByText("漲停", { exact: true }).first()).toBeVisible();
   await expect(panel.getByRole("region", { name: "關鍵價位座標條" })).toContainText("前20日支撐");
@@ -649,8 +680,18 @@ test("Analyze deterministic research supports copy without retired feature reque
     "(4) 需自行確認的外部事件風險", "", packet,
   ].join("\n"));
 
+  await panel.getByRole("button", { name: "複製資料包＋反方挑刺 Prompt" }).click();
+  await expect(panel.getByRole("status")).toHaveText("已複製資料包＋反方挑刺 Prompt");
+  const redTeam = await page.evaluate(() => navigator.clipboard.readText());
+  expect(redTeam.endsWith("\n\n" + packet)).toBe(true);
+  const instructions = redTeam.slice(0, -packet.length);
+  for (const phrase of ["反方", "嚴禁捏造", "5–10 日", "20–60 日", "3 個", "AVWAP", "跳空", "法說", "退場觀望"]) {
+    expect(instructions).toContain(phrase);
+  }
+
   for (const width of [320, 375, 1024, 1280]) {
     await page.setViewportSize({ width, height: 812 });
+    await expect.poll(() => chart.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
     for (const opened of [false, true]) {
       if (await disclosure.evaluate(node => (node as HTMLDetailsElement).open) !== opened) {
         await disclosure.locator("summary").click();
@@ -672,12 +713,82 @@ test("Analyze deterministic research supports copy without retired feature reque
   }));
   for (const [button, status] of [
     ["複製客觀資料包", "客觀資料包複製失敗"], ["複製數據＋中立提問框", "數據＋中立提問框複製失敗"],
+    ["複製資料包＋反方挑刺 Prompt", "資料包＋反方挑刺 Prompt複製失敗"],
   ]) {
     await panel.getByRole("button", { name: button }).click();
     await expect(panel.getByRole("status")).toHaveText(status);
   }
   await expect(page.getByRole("button", { name: /加入持股|加入關注/ })).toHaveCount(0);
 
+});
+
+test("Analyze veto overrides a positive position and keeps only readable warnings and sparse price levels", async ({ page }) => {
+  await authenticate(page);
+  await installApiMocks(page, { analyzeResult: {
+    ...quickAnalyzeResult,
+    red_flags: [{ code: "non_operating_earnings_reliance", severity: "veto",
+      title: "獲利依賴業外", detail: "稅後有盈餘，但本業營業利益未轉正" }],
+    technical_indicators: { chart_bars: [{ date: "2026-07-16", close: 3100 }] },
+    phase1_observation: { ...quickAnalyzeResult.phase1_observation, freshness: "stale" },
+  } });
+  await page.goto("/analyze");
+  await page.getByRole("button", { name: "開始分析" }).click();
+  await expect(page.getByText("排雷紅燈（一票否決・觀望 0%）")).toBeVisible();
+  await expect(page.getByText("獲利依賴業外")).toBeVisible();
+  await expect(page.getByText("稅後有盈餘，但本業營業利益未轉正")).toBeVisible();
+  const risk = page.getByRole("region", { name: "部位與風控" });
+  await expect(risk).toContainText("觀望 0%");
+  await expect(page.locator("body")).not.toContainText(/non_operating_earnings_reliance|上限 16.5%|atr_2x/);
+  const chart = page.getByTestId("stock-structure-chart");
+  await expect(chart).toContainText("日線序列不足，以下為關鍵價位參考");
+  await expect(chart).toContainText("2914");
+  await expect(chart).not.toContainText("3090");
+  await expect(chart.locator("canvas")).toHaveCount(0);
+});
+
+test("Analyze shows only observed prices when every chart bar lacks an open", async ({ page }) => {
+  await authenticate(page);
+  const indicators = quickAnalyzeResult.technical_indicators;
+  await installApiMocks(page, { analyzeResult: {
+    ...quickAnalyzeResult,
+    technical_indicators: { ...indicators, chart_bars: indicators.chart_bars.map(bar => ({ ...bar, open: null })) },
+  } });
+  await page.goto("/analyze");
+  await page.getByRole("button", { name: "開始分析" }).click();
+  const chart = page.getByTestId("stock-structure-chart");
+  await expect(chart.locator("canvas").first()).toBeVisible();
+  await expect(chart.locator("figcaption")).toHaveText("每日高低與收盤價 與成交量");
+  await expect(chart).toContainText("日 K 資料不完整的日期僅標出已知價格");
+  await expect(chart.getByText("開 —", { exact: true })).toBeVisible();
+  await expect(chart.getByText("收 3100", { exact: true })).toBeVisible();
+});
+
+test("Analyze reads intraday estimates and warnings from flat action plan fields", async ({ page }) => {
+  await authenticate(page);
+  await installApiMocks(page, { analyzeResult: {
+    ...quickAnalyzeResult, is_final: false, position_risk_plan: null,
+    action_plan: {
+      ...quickAnalyzeResult.action_plan, ...quickAnalyzeResult.position_risk_plan,
+      max_position_pct: 0, intraday_estimated_max_position_pct: 12.5,
+      red_flags: [{ code: "active_etf_sync_sell", severity: "warning",
+        title: "主動式 ETF 同步減持", detail: "多檔主動式 ETF 減持且沒有增持" }],
+    },
+    technical_indicators: { ...quickAnalyzeResult.technical_indicators, chart_bars: null },
+    local_signals: { avwap: { freshness: "fresh", anchors: {
+      high_volume_60d: { available: true, avwap: 3089 },
+    } } },
+  } });
+  await page.goto("/analyze");
+  await page.getByRole("button", { name: "開始分析" }).click();
+  await expect(page.getByText("風險降級警示")).toBeVisible();
+  const risk = page.getByRole("region", { name: "部位與風控" });
+  await expect(risk).toContainText(/盤中暫估.*12\.5%/);
+  await expect(risk).toContainText("收盤確認前不建新倉");
+  await expect(risk).not.toContainText("上限 16.5%");
+  const chart = page.getByTestId("stock-structure-chart");
+  await expect(chart.locator("canvas").first()).toBeVisible();
+  await expect(chart).toContainText("3089");
+  await expect(chart).not.toContainText(/MA20|MA60|3500/);
 });
 
 test("Analyze presents a bearish directional score without calling it low consistency", async ({ page }) => {
@@ -724,6 +835,58 @@ test("Analyze presents a user-facing failure without backend codes or exception 
 
   await expect(page.getByText("無法取得這檔股票的市場資料，請稍後再試。")).toBeVisible();
   await expect(page.getByText(/CRAWL_ERROR|yfinance|connection reset/)).toHaveCount(0);
+});
+
+test("Daily Radar shows the score and an adaptive close-only chart without adding tab stops", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await authenticate(page);
+  await installApiMocks(page, { dailyRadar: radarRun });
+  await page.goto("/daily-radar");
+  const row = page.locator("[data-daily-radar-candidate]");
+  await expect(row).toContainText("綜合評分 86");
+  await row.getByRole("button", { name: "查看細節" }).click();
+  const drawer = page.getByRole("dialog");
+  await expect(drawer).toContainText("綜合評分 86");
+  const chart = drawer.getByTestId("stock-structure-chart");
+  await expect(chart.locator("canvas").first()).toBeVisible();
+  await expect(chart).toContainText("雷達快照為歷史收盤序列（完整日 K 與量能請至單股完整分析查看）");
+  for (const text of ["MA20", "MA60", "1000", "1120", "AVWAP", "1010", "1060"]) {
+    await expect(chart).toContainText(text);
+  }
+  await expect(chart.locator("button, a[href]:not([tabindex='-1']), [tabindex='0']")).toHaveCount(0);
+  for (const width of [375, 320, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 812 });
+    await expect.poll(() => chart.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    expect(await drawer.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  }
+});
+
+test("Daily Radar draws real daily bars, preserves missing volume and skips stale anchors", async ({ page }) => {
+  const candidate = radarRun.candidates[0];
+  const history = [
+    { date: "2026-07-16", open: 1050, high: 1090, low: 1040, close: 1085, volume: null },
+    { date: "2026-07-15", open: 1055, high: 1075, low: 1040, close: 1050, volume: 4800 },
+    { date: "2026-07-15", open: 1055, high: 1075, low: 1040, close: 1050, volume: 4800 },
+    { date: "2026-07-32", close: 9999 },
+  ];
+  await authenticate(page);
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [{
+    ...candidate,
+    input_snapshot: {
+      ...candidate.input_snapshot,
+      replay_input: { record: { price_history: history } },
+      phase1_avwap_context: { ...candidate.input_snapshot.phase1_avwap_context, freshness: "stale" },
+    },
+  }] } });
+  await page.goto("/daily-radar");
+  await page.getByRole("button", { name: "查看細節" }).click();
+  const chart = page.getByTestId("stock-structure-chart");
+  await expect(chart.locator("canvas").first()).toBeVisible();
+  for (const value of ["日 K 與成交量", "2026-07-16", "開 1050", "高 1090", "低 1040", "收 1085", "量 —", "MA20", "1048"]) {
+    await expect(chart).toContainText(value);
+  }
+  await expect(chart).not.toContainText(/歷史收盤序列|AVWAP|9999/);
 });
 
 test("Daily Radar detail drawer traps focus and restores it on Escape", async ({ page }) => {

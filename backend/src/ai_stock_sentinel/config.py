@@ -2,8 +2,8 @@ import logging as _logging
 import os
 from dataclasses import dataclass
 
-# 2.0.0 is the first deterministic contract with no news/LLM-derived decisions.
-STRATEGY_VERSION = "2.0.0"
+# Risk-budget sizing and Radar evidence invalidate pre-3.0 analysis caches.
+STRATEGY_VERSION = "3.0.0"
 
 
 @dataclass(slots=True, frozen=True)

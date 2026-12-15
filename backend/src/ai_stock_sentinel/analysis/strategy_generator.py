@@ -5,8 +5,12 @@
 """
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from ai_stock_sentinel.calibration.forward_validation import number
 
 # 策略類型常數
 STRATEGY_SHORT_TERM = "short_term"
@@ -23,7 +27,7 @@ _HOLDING_PERIOD_MAP: dict[str, str] = {
 
 @dataclass
 class EvidenceScores:
-    """四組證據分數。"""
+    """保留舊欄位，現行策略只用技術、籌碼與風險。"""
     technical: int = 0
     flow: int = 0
     sentiment: int = 0
@@ -33,7 +37,7 @@ class EvidenceScores:
 
     @property
     def total(self) -> int:
-        return self.technical + self.flow + self.sentiment + self.risk_penalty
+        return self.technical + self.flow + self.risk_penalty
 
 
 def _compute_evidence_scores(
@@ -43,7 +47,7 @@ def _compute_evidence_scores(
     close: float | None,
     ma5: float | None,
     ma20: float | None,
-    sentiment_label: str | None,
+    sentiment_label: str | None = None,  # compatibility only
     flow_label: str | None,
     macd_data: dict | None = None,
     bb: dict | None = None,
@@ -58,7 +62,7 @@ def _compute_evidence_scores(
     dominant_seller: str | None = None,
     technical_profile: dict[str, Any] | None = None,
 ) -> EvidenceScores:
-    """計算四組 evidence score，供策略分類使用。"""
+    """計算策略分類用的證據分數。"""
     scores = EvidenceScores()
 
     # ── 1. technical_evidence ──────────────────────────────────
@@ -188,18 +192,7 @@ def _compute_evidence_scores(
     if dominant_seller in {"foreign", "trust"}:
         scores.flow -= 1
 
-    # ── 3. sentiment_evidence ─────────────────────────────────
-    if sentiment_label == "positive":
-        scores.sentiment += 1
-    elif sentiment_label == "negative":
-        scores.sentiment -= 1
-
-    # ── 4. risk_penalty ───────────────────────────────────────
-    # 訊號衝突：正面情緒 + 法人出貨
-    if sentiment_label == "positive" and flow_label == "distribution":
-        scores.risk_penalty -= 2
-        scores.signal_conflict = True
-
+    # ── 3. risk_penalty ───────────────────────────────────────
     if technical_profile is None:
         # 價格過熱：bias 超高且 rsi 偏熱
         if bias is not None and bias > 15:
@@ -247,6 +240,10 @@ def _int_value(value: Any) -> int:
 def generate_strategy(
     technical_context_data: dict[str, Any],
     inst_data: dict[str, Any] | None,
+    *,
+    local_signals: dict | None = None,
+    market_context: dict | None = None,
+    phase1_observation: dict | None = None,
 ) -> dict[str, Any]:
     """純 rule-based 策略建議生成。
 
@@ -257,10 +254,9 @@ def generate_strategy(
             - close: float | None — 最新收盤價
             - ma5: float | None
             - ma20: float | None
-            - ma60: float | None
             - support_20d: float | None — 近20日支撐位
+            - prior_low_20d: float | None — 訊號日前已完成的 20 日低點
             - low_20d: float | None — 近20日最低收盤價
-            - sentiment_label: str | None — "positive"/"negative"/"neutral"/None
             - macd_data: dict | None — MACD 指標 dict（macd_line/signal/hist/bias）
             - bb: dict | None — 布林通道 dict（bollinger_mid/upper/lower/bandwidth）
             - kd_data: dict | None — KD 指標 dict（k/d/signal/zone）
@@ -276,15 +272,11 @@ def generate_strategy(
             - holding_period: "1-2 週" | "1-3 個月" | "觀望"
             - evidence_scores: dict — 各組分數（供除錯 / 前端顯示）
     """
-    bias: float | None = technical_context_data.get("bias")
+    bias = number(technical_context_data.get("bias"))
     rsi: float | None = technical_context_data.get("rsi")
-    close: float | None = technical_context_data.get("close")
+    close = resolve_close(technical_context_data)
     ma5: float | None = technical_context_data.get("ma5")
-    ma20: float | None = technical_context_data.get("ma20")
-    ma60: float | None = technical_context_data.get("ma60")
-    support_20d: float | None = technical_context_data.get("support_20d")
-    low_20d: float | None = technical_context_data.get("low_20d")
-    sentiment_label: str | None = technical_context_data.get("sentiment_label")
+    ma20 = _positive(technical_context_data.get("ma20"))
     macd_data: dict | None = technical_context_data.get("macd_data")
     bb: dict | None = technical_context_data.get("bb")
     kd_data: dict | None = technical_context_data.get("kd_data")
@@ -306,7 +298,6 @@ def generate_strategy(
         close=close,
         ma5=ma5,
         ma20=ma20,
-        sentiment_label=sentiment_label,
         flow_label=flow_label,
         macd_data=macd_data,
         bb=bb,
@@ -325,25 +316,25 @@ def generate_strategy(
     strategy_type = _determine_strategy_from_scores(
         scores=scores,
         bias=bias,
-        rsi=rsi,
         close=close,
         ma5=ma5,
         ma20=ma20,
-        sentiment_label=sentiment_label,
-        flow_label=flow_label,
         macd_data=macd_data,
         bb=bb,
         technical_profile=technical_profile,
     )
 
-    entry_zone = _determine_entry_zone(bias=bias, support_20d=support_20d, ma20=ma20)
-    stop_loss = _determine_stop_loss(low_20d=low_20d, ma60=ma60)
+    risk = assess_risk(
+        technical_context_data, local_signals=local_signals,
+        market_context=market_context, phase1_observation=phase1_observation,
+    )
+    if risk["entry_invalidated_by_stop"] or _has_veto(risk["red_flags"]):
+        strategy_type = STRATEGY_DEFENSIVE_WAIT
     holding_period = _HOLDING_PERIOD_MAP[strategy_type]
 
     return {
+        **risk,
         "strategy_type": strategy_type,
-        "entry_zone": entry_zone,
-        "stop_loss": stop_loss,
         "holding_period": holding_period,
         "evidence_scores": {
             "technical": scores.technical,
@@ -361,12 +352,9 @@ def _determine_strategy_from_scores(
     *,
     scores: EvidenceScores,
     bias: float | None,
-    rsi: float | None,
     close: float | None,
     ma5: float | None,
     ma20: float | None,
-    sentiment_label: str | None,
-    flow_label: str | None,
     macd_data: dict | None = None,
     bb: dict | None = None,
     technical_profile: dict[str, Any] | None = None,
@@ -376,10 +364,6 @@ def _determine_strategy_from_scores(
     強制防守（hard rules）優先，再依分數分層。
     """
     # ── Hard rules：強制 defensive_wait ──────────────────────
-    # 訊號衝突時直接觀望
-    if scores.signal_conflict:
-        return STRATEGY_DEFENSIVE_WAIT
-
     # 嚴重過熱（bias > 10）直接觀望
     if technical_profile is None and bias is not None and bias > 10:
         return STRATEGY_DEFENSIVE_WAIT
@@ -415,8 +399,6 @@ def _determine_strategy_from_scores(
     ):
         return STRATEGY_MID_TERM
 
-    # short_term：中等分數 或 超賣反彈機會
-    # 原有條件：positive sentiment + RSI 超賣
     # MACD 翻多但價格偏離上軌過大（近上軌 + bias > 5）→ 不直接追價，改為觀望等回測
     if (
         technical_profile is None
@@ -430,11 +412,7 @@ def _determine_strategy_from_scores(
     ):
         return STRATEGY_DEFENSIVE_WAIT
 
-    if sentiment_label == "positive" and rsi is not None and rsi < 30:
-        return STRATEGY_SHORT_TERM
-
-    # 分數中等（2-3）且非衝突 → 短線試單
-    if total >= 2 and not scores.signal_conflict and not macd_bearish_below_mid:
+    if total >= 2 and not macd_bearish_below_mid:
         return STRATEGY_SHORT_TERM
 
     # 預設觀望
@@ -462,37 +440,186 @@ def _canonical_technical_profile(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value.get("score_summary"), dict) else None
 
 
-def _determine_entry_zone(
-    *,
-    bias: float | None,
-    support_20d: float | None = None,
-    ma20: float | None = None,
-) -> str:
-    """依 support_20d / ma20 / bias 決定進場區間，優先使用實際價格。"""
-    if support_20d is not None and ma20 is not None:
-        if bias is not None and bias > 5:
-            return f"拉回 MA20（{ma20:.1f}）附近分批佈局"
-        return f"{support_20d:.1f}–{ma20:.1f}（support_20d ~ MA20）"
-    if ma20 is not None and bias is not None and bias > 5:
-        return f"拉回 MA20（{ma20:.1f}）附近分批佈局"
-    if bias is not None and bias > 5:
-        return "拉回 MA20 分批佈局"
-    if support_20d is None and ma20 is None:
-        return "資料不足，建議參考現價 +/- 5%"
-    return "現價附近分批買進"
+def _positive(value: Any) -> float | None:
+    parsed = number(value)
+    return parsed if parsed is not None and parsed > 0 else None
 
 
-def _determine_stop_loss(
-    *,
-    low_20d: float | None,
-    ma60: float | None,
-) -> str:
-    """依 low_20d / ma60 決定停損位，優先使用實際價格。"""
-    if low_20d is not None and ma60 is not None:
-        return f"{low_20d * 0.97:.1f}（近20日低點×0.97）或跌破 MA60（{ma60:.1f}），取較寬者"
-    if low_20d is not None:
-        return f"{low_20d * 0.97:.1f}（近20日低點×0.97）"
-    return "近20日低點 - 3%（位階資料不足，以描述性規則代替）"
+def resolve_close(data: Mapping[str, Any]) -> float | None:
+    closes = data.get("recent_closes") or []
+    return (_positive(data.get("close")) or _positive(data.get("current_price"))
+            or (_positive(closes[-1]) if isinstance(closes, (list, tuple)) and closes else None))
+
+
+def _entry_zone(
+    close: float | None, bias: float | None, ma20: float | None, support: float | None,
+    stop: float | None, chase_limit: float | None,
+) -> tuple[float | None, float | None, str]:
+    label = "觀察區"
+    overheated = bias is not None and bias > 5
+    if overheated and ma20:
+        low, high = ma20 * 0.99, ma20 * 1.01
+        label = f"拉回 MA20（{ma20:.2f}）觀察"
+    elif support and ma20:
+        low, high = sorted((support, ma20))
+    elif close:
+        low, high = close * 0.98, close
+    else:
+        return None, None, "價格資料不足，等待確認觀察區"
+    low, high = round(low, 2), round(high, 2)
+    if stop is not None and close is not None and chase_limit is not None:
+        min_entry_above_stop = round(stop + max(0.01, stop * 0.005), 2)
+        if min_entry_above_stop > round(close, 2):
+            return None, None, f"現價與硬性停損（{stop:.2f}）過近，暫無有效進場區間，先行觀望"
+        if high < min_entry_above_stop:
+            if overheated:
+                return None, None, f"拉回目標區低於硬性停損（{stop:.2f}），暫無有效進場區間，先行觀望"
+            low, high = min_entry_above_stop, round(close, 2)
+        else:
+            high = min(high, chase_limit)
+            low = round(min(high, max(low, min_entry_above_stop)), 2)
+    return low, high, f"{label} {low:.2f}–{high:.2f}"
+
+
+_STOP_LABELS = {
+    "prior_low_20d": "近 20 日低點下方 1%",
+    "avwap": "AVWAP 支撐",
+    "atr_2x": "兩倍平均真實波幅",
+    "ma20_buffer": "MA20 下方 1.5%",
+    "max_stop_cap": "結構支撐偏遠，限制停損距離",
+    "noise_floor": "保留波動緩衝",
+}
+
+
+def _structural_stop(
+    close: float, low: float | None, ma20: float | None,
+    atr: float | None, atr_pct: float | None, avwap_sources: tuple[dict, dict],
+) -> tuple[float | None, str | None]:
+    minimum = min(8.0, max(1.5, 0.8 * (atr_pct or 0)))
+    candidates: list[tuple[float, str]] = []
+    if low:
+        candidates.append((low * 0.99, "prior_low_20d"))
+    for source in avwap_sources:
+        if source.get("freshness") != "fresh":
+            continue
+        anchors = source.get("anchors") or {}
+        for key in ("high_volume_60d", "swing_low_60d", "breakout_20d"):
+            anchor = anchors.get(key) or {}
+            price = _positive(anchor.get("avwap"))
+            if anchor.get("available") is True and price and close * .88 <= price <= close * .985:
+                candidates.append((price, "avwap"))
+    atr_stop = close - 2 * atr if atr else 0.0
+    if atr:
+        candidates.append((atr_stop, "atr_2x"))
+    if ma20 and close >= ma20:
+        candidates.append((ma20 * .985, "ma20_buffer"))
+
+    below = [(price, basis) for price, basis in candidates if 0 < price < close]
+    if not below:
+        return None, None
+    # Compare unrounded prices. Round only the chosen stop, then size against that price.
+    floor_price = close * (1 - minimum / 100)
+    eligible = [(price, basis) for price, basis in below if close * .88 <= price <= floor_price]
+    if eligible:
+        price, basis = max(eligible, key=lambda item: item[0])
+    elif any(price > floor_price for price, _ in below):
+        price, basis = floor_price, "noise_floor"
+    else:
+        price, basis = max(atr_stop, close * .90), "max_stop_cap"
+    rounded = round(price, 2)
+    return (rounded, basis) if 0 < rounded < close else (None, None)
+
+
+def _has_veto(flags: list[dict]) -> bool:
+    return any(flag["severity"] == "veto" for flag in flags)
+
+
+def evaluate_red_flags(
+    *, local_signals: dict, market_context: dict, fundamental_data: dict,
+    bias: float | None, stop_loss_basis: str | None,
+) -> tuple[list[dict[str, str]], int]:
+    """Only verified evidence can trigger a flag. Each rule scores at most once."""
+    flags: list[dict[str, str]] = []
+    penalty = 0
+
+    def add(code: str, severity: str, points: int, title: str, detail: str) -> None:
+        nonlocal penalty
+        flags.append({"code": code, "severity": severity, "title": title, "detail": detail})
+        penalty += points
+
+    fundamental = local_signals.get("fundamental") or {}
+    if fundamental.get("is_loss_making") is True:
+        add("loss_making", "veto", -15, "近期財報虧損", "近期財報虧損，尚無單季轉盈證據")
+    if fundamental.get("non_operating_earnings_reliance") is True:
+        add("non_operating_earnings_reliance", "veto", -15, "獲利依賴業外", "稅後有盈餘，但本業營業利益未轉正")
+    yoy = number(fundamental.get("revenue_yoy_pct"))
+    if fundamental.get("revenue_status") == "available" and (
+        fundamental.get("revenue_contracting") is True or (yoy is not None and yoy <= -20)
+    ):
+        add("revenue_severe_contraction", "veto", -12, "月營收重摔", "月營收較去年同期下滑至少 20%")
+
+    etf = local_signals.get("active_etf") or {}
+    sells = number(etf.get("active_sell_fund_count"))
+    if (etf.get("freshness") == "fresh" and sells is not None and sells >= 2
+            and number(etf.get("active_buy_fund_count")) == 0):
+        add("active_etf_sync_sell", "warning", -6, "主動式 ETF 同步減持", "多檔主動式 ETF 減持且沒有增持")
+    chip = local_signals.get("chip") or {}
+    delta = number(chip.get("thousand_lot_delta_pct_pts"))
+    if (chip.get("major_holders_freshness") == "fresh" and delta is not None and delta < 0
+            and chip.get("lending_pressure") == "elevated"):
+        add("major_holder_drop_lending_high", "warning", -6, "大戶減持", "千張大戶比重下降且借券壓力偏高")
+    if (market_context.get("index_breadth_divergence") is True
+            or "index_breadth_divergence" in (market_context.get("market_risk_flags") or [])
+            or market_context.get("regime") == "risk_off"):
+        add("market_breadth_or_risk_off", "warning", -5, "大盤風險升高", "大盤與櫃買廣度背離或市場轉向避險")
+    if bias is not None and bias > 8 and "expensive" in (fundamental.get("pe_band"), fundamental_data.get("pe_band")):
+        add("expensive_valuation_overheated", "warning", -5, "估值與股價偏熱", "估值昂貴且高於 MA20 超過 8%")
+    if stop_loss_basis == "max_stop_cap":
+        add("wide_structure_stop", "warning", -3, "結構支撐偏遠", "結構支撐距現價超過 12%，已限制停損距離")
+    return flags, max(-35, penalty)
+
+
+def assess_risk(
+    tech: dict, *, local_signals: dict | None = None, market_context: dict | None = None,
+    phase1_observation: dict | None = None,
+) -> dict[str, Any]:
+    """Combine price levels and Radar evidence identically for scoring and strategy."""
+    signals = local_signals if local_signals is not None else tech.get("local_signals") or {}
+    market = market_context if market_context is not None else tech.get("market_context") or {}
+    phase = phase1_observation if phase1_observation is not None else tech.get("phase1_observation") or {}
+    close = resolve_close(tech)
+    bias = number(tech.get("bias"))
+    ma20 = _positive(tech.get("ma20"))
+    prior = _positive(tech.get("prior_low_20d"))
+    support = _positive(tech.get("support_20d"))
+    chase_limit = round(close * 1.035, 2) if close else None
+    stop = basis = raw_distance_pct = None
+    description = "價格或結構資料不足，暫無有效停損價"
+    if close:
+        atr_data = tech.get("atr_data") or {}
+        stop, basis = _structural_stop(
+            close, prior or support or _positive(tech.get("low_20d")), ma20,
+            _positive(atr_data.get("atr")) or _positive(tech.get("atr")),
+            _positive(atr_data.get("atr_pct")) or _positive(tech.get("atr_pct")),
+            (signals.get("avwap") or {}, phase),
+        )
+        if stop and basis:
+            raw_distance_pct = (close - stop) / close * 100.0
+            description = f"{stop:.2f}（{_STOP_LABELS[basis]}，距現價 -{raw_distance_pct:.1f}%）"
+    entry_low, entry_high, zone = _entry_zone(close, bias, ma20, support or prior, stop, chase_limit)
+    flags, penalty = evaluate_red_flags(
+        local_signals=signals, market_context=market, fundamental_data=tech.get("fundamental_data") or {},
+        bias=bias, stop_loss_basis=basis,
+    )
+    return {
+        "entry_zone": zone, "entry_low": entry_low, "entry_high": entry_high,
+        "entry_invalidated_by_stop": stop is not None and entry_low is None,
+        "chase_limit_price": chase_limit,
+        "stop_loss": description, "stop_loss_price": stop, "stop_loss_basis": basis,
+        "raw_distance_pct": raw_distance_pct,
+        "stop_distance_pct": round(raw_distance_pct, 2) if raw_distance_pct is not None else None,
+        "red_flags": flags, "red_flag_penalty": penalty,
+    }
 
 
 def generate_action_plan(
@@ -511,6 +638,17 @@ def generate_action_plan(
     close: float | None = None,
     ma5: float | None = None,
     ma20: float | None = None,
+    *,
+    local_signals: dict | None = None,
+    market_context: dict | None = None,
+    phase1_observation: dict | None = None,
+    fundamental_data: dict | None = None,
+    prior_low_20d: float | None = None,
+    low_20d: float | None = None,
+    atr_data: dict | None = None,
+    atr: float | None = None,
+    atr_pct: float | None = None,
+    risk_assessment: dict | None = None,
 ) -> dict:
     """由 strategy_type / flow_label / confidence_score 推導 action_plan 各欄位。
 
@@ -518,7 +656,15 @@ def generate_action_plan(
     包含 evidence-based 說明欄位：thesis_points、upgrade_triggers、
     downgrade_triggers、invalidation_conditions、conviction_level、suggested_position_size。
     """
-    # ── conviction_level（初步，guardrails 後可降級）─────────
+    risk = risk_assessment or assess_risk(
+        {"bias": bias, "close": close, "ma20": ma20, "support_20d": support_20d,
+         "prior_low_20d": prior_low_20d, "low_20d": low_20d, "atr_data": atr_data,
+         "atr": atr, "atr_pct": atr_pct, "fundamental_data": fundamental_data},
+        local_signals=local_signals, market_context=market_context, phase1_observation=phase1_observation,
+    )
+    flags = risk["red_flags"]
+    if risk["entry_invalidated_by_stop"] or _has_veto(flags):
+        strategy_type = STRATEGY_DEFENSIVE_WAIT
     conviction_level = _determine_conviction_level(
         strategy_type=strategy_type,
         confidence_score=confidence_score,
@@ -526,21 +672,23 @@ def generate_action_plan(
         is_final=is_final,
     )
 
-    # ── suggested_position_size ───────────────────────────────
-    suggested_position_size = _determine_position_size(
-        strategy_type=strategy_type,
-        conviction_level=conviction_level,
-        data_confidence=data_confidence,
-        is_final=is_final,
-    )
+    warnings = sum(flag["severity"] == "warning" for flag in flags)
+    if warnings >= 2:
+        conviction_level = "low"
+    elif warnings and conviction_level == "high":
+        conviction_level = "medium"
+    position = _position_risk_plan(risk, strategy_type, conviction_level, is_final)
+    suggested_position_size = position["suggested_position_size"]
 
     # ── action text ───────────────────────────────────────────
     if strategy_type == "defensive_wait":
         action = "觀望（待訊號明確再試單）"
-    elif strategy_type == "mid_term":
-        action = f"分批佈局（首筆 {suggested_position_size}）"
-    else:  # short_term
-        action = f"短線試單（首筆 {suggested_position_size}，確認站穩再加碼）"
+    elif not is_final:
+        action = "盤中觀察，收盤確認前不建新倉"
+    else:
+        label = "分批佈局" if strategy_type == "mid_term" else "短線試單"
+        action = (f"{label}（{suggested_position_size}）" if position["max_position_pct"]
+                  else f"缺少有效停損價，暫不{label}")
 
     # ── breakeven_note ────────────────────────────────────────
     breakeven_note = (
@@ -570,7 +718,6 @@ def generate_action_plan(
     # ── thesis_points ─────────────────────────────────────────
     thesis_points = _build_thesis_points(
         flow_label=flow_label,
-        sentiment_label=sentiment_label,
         rsi=rsi,
         bias=bias,
         close=close,
@@ -596,14 +743,14 @@ def generate_action_plan(
         flow_label=flow_label,
     )
 
-    # 盤中 guardrail：覆蓋 suggested_position_size
-    if not is_final:
-        suggested_position_size = "盤中觀察，建議等待收盤確認後再評估部位"
-
     return {
+        **position,
+        "position_risk_plan": position,
         "action": action,
-        "target_zone": entry_zone,
-        "defense_line": stop_loss,
+        "target_zone": (
+            risk["entry_zone"] if risk["entry_low"] is not None or risk["entry_invalidated_by_stop"] else entry_zone
+        ),
+        "defense_line": risk["stop_loss"] if risk["stop_loss_price"] is not None else stop_loss,
         "momentum_expectation": momentum,
         "breakeven_note": breakeven_note,
         "conviction_level": conviction_level,
@@ -611,7 +758,6 @@ def generate_action_plan(
         "upgrade_triggers": upgrade_triggers,
         "downgrade_triggers": downgrade_triggers,
         "invalidation_conditions": invalidation_conditions,
-        "suggested_position_size": suggested_position_size,
     }
 
 
@@ -652,41 +798,36 @@ def _determine_conviction_level(
     return base
 
 
-def _determine_position_size(
-    *,
-    strategy_type: str,
-    conviction_level: str,
-    data_confidence: int | None,  # noqa: ARG001 — guardrail 已在 conviction 降級時體現
-    is_final: bool,  # noqa: ARG001 — guardrail 已在 conviction 降級時體現
-) -> str:
-    """依 strategy_type + conviction_level + guardrails 決定建議首筆部位大小。
-
-    data_confidence < 60 與 is_final=False 的 guardrail 均已在
-    _determine_conviction_level 的降級邏輯中體現，此處不需重複判斷。
-    """
-    if strategy_type == "defensive_wait":
-        return "0%"
-
-    if strategy_type == "mid_term":
-        if conviction_level == "high":
-            return "20-30%"
-        elif conviction_level == "medium":
-            return "10-20%"
+def _position_risk_plan(risk: dict, strategy_type: str, conviction: str, is_final: bool) -> dict:
+    cap = {"high": 25.0, "medium": 15.0, "low": 8.0}[conviction]
+    budget = 1.0
+    distance = _positive(risk["raw_distance_pct"])
+    size = 0.0
+    suggestion = "0%"
+    if (distance and not risk["entry_invalidated_by_stop"]
+            and strategy_type != STRATEGY_DEFENSIVE_WAIT and not _has_veto(risk["red_flags"])):
+        capped = min(cap, budget / distance * 100.0)
+        size = math.floor(capped * 2 + 1e-9) / 2
+        if is_final:
+            suggestion = f"上限 {size:.1f}%（單筆風險 {budget:g}% ÷ 停損 {distance:.1f}%）"
         else:
-            return "10%"
-    else:  # short_term
-        if conviction_level == "high":
-            return "20%"
-        elif conviction_level == "medium":
-            return "10-20%"
-        else:
-            return "10%"
+            suggestion = f"盤中暫估（收盤確認前不建新倉，收盤預估上限 {size:.1f}%）"
+    plan = {key: risk[key] for key in (
+        "entry_low", "entry_high", "chase_limit_price", "stop_loss_price", "stop_loss_basis",
+        "stop_distance_pct", "red_flags", "red_flag_penalty",
+    )}
+    plan.update(
+        risk_budget_pct=budget, conviction_cap_pct=cap, max_position_pct=size if is_final else 0.0,
+        suggested_position_size=suggestion,
+    )
+    if not is_final or risk["entry_invalidated_by_stop"]:
+        plan["intraday_estimated_max_position_pct"] = size
+    return plan
 
 
 def _build_thesis_points(
     *,
     flow_label: str | None,
-    sentiment_label: str | None,
     rsi: float | None,
     bias: float | None,
     close: float | None,
@@ -705,11 +846,6 @@ def _build_thesis_points(
         points.append("均線維持多頭排列（close > MA5 > MA20）")
     elif close is not None and ma20 is not None and close < ma20:
         points.append("價格跌破 MA20，短線趨勢偏弱")
-
-    if sentiment_label == "positive":
-        points.append("新聞情緒偏正向")
-    elif sentiment_label == "negative":
-        points.append("新聞情緒偏負向")
 
     if rsi is not None:
         if rsi < 30:

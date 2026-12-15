@@ -8,13 +8,13 @@ from ai_stock_sentinel.analysis.strategy_generator import calculate_action_plan_
 
 # ─── Strategy Type Tests ─────────────────────────────────────────────────────
 
-def test_short_term_positive_sentiment_rsi_oversold():
-    """正面情緒 + RSI 超賣 → short_term"""
+def test_legacy_sentiment_does_not_shortcut_oversold_rsi():
     tech = {"sentiment_label": "positive", "rsi": 25.0, "bias": 2.0}
     inst = {"flow_label": "neutral"}
     result = generate_strategy(tech, inst)
-    assert result["strategy_type"] == "short_term"
-    assert result["holding_period"] == "1-2 週"
+    assert result["strategy_type"] == "defensive_wait"
+    assert result["holding_period"] == "觀望"
+    assert result == generate_strategy({**tech, "sentiment_label": "negative"}, inst)
 
 
 def test_mid_term_institutional_accumulation_bullish_ma():
@@ -36,8 +36,7 @@ def test_defensive_wait_high_bias():
     assert result["holding_period"] == "觀望"
 
 
-def test_defensive_wait_signal_conflict():
-    """正面情緒 + distribution 法人出貨 → 訊號衝突 → defensive_wait"""
+def test_distribution_outweighs_oversold_rsi():
     tech = {"sentiment_label": "positive", "rsi": 25.0, "bias": 3.0}
     inst = {"flow_label": "distribution"}
     result = generate_strategy(tech, inst)
@@ -92,20 +91,19 @@ def test_entry_zone_bias_just_above_5_with_ma20():
 
 # ─── Stop Loss Tests ──────────────────────────────────────────────────────────
 
-def test_stop_loss_with_low20d_and_ma60():
-    """low_20d 與 ma60 均可用 → stop_loss 包含實際數值"""
-    tech = {"low_20d": 100.0, "ma60": 95.0}
+def test_completed_low_takes_precedence_over_current_low_and_ma60():
+    tech = {"close": 105, "prior_low_20d": 100, "low_20d": 89, "support_20d": 87, "ma60": 70}
     result = generate_strategy(tech, None)
-    assert "97.0" in result["stop_loss"]
-    assert "95.0" in result["stop_loss"]
-    assert "MA60" in result["stop_loss"]
+    assert result["stop_loss_price"] == 99
+    assert result["stop_distance_pct"] == 5.71
+    assert result["stop_loss_basis"] == "prior_low_20d"
+    assert "99.00" in result["stop_loss"] and "MA60" not in result["stop_loss"]
 
 
 def test_stop_loss_with_only_low20d():
-    """只有 low_20d → stop_loss 包含 low_20d × 0.97，不含 MA60"""
-    tech = {"low_20d": 100.0}
+    tech = {"close": 105, "low_20d": 100.0}
     result = generate_strategy(tech, None)
-    assert "97.0" in result["stop_loss"]
+    assert "99.00" in result["stop_loss"]
     assert "MA60" not in result["stop_loss"]
 
 
@@ -113,7 +111,7 @@ def test_stop_loss_fallback_when_no_price_data():
     """無 low_20d → fallback 描述性字串"""
     tech = {}
     result = generate_strategy(tech, None)
-    assert "近20日低點" in result["stop_loss"]
+    assert result["stop_loss_price"] is result["chase_limit_price"] is None
     assert "資料不足" in result["stop_loss"]
 
 
@@ -156,7 +154,7 @@ def test_defensive_wait_takes_priority_over_short_term():
 
 
 def test_defensive_wait_takes_priority_over_mid_term():
-    """訊號衝突優先於 mid_term"""
+    """法人出貨時，均線多頭加上健康 RSI 仍未達試單門檻。"""
     tech = {"sentiment_label": "positive", "rsi": 55.0, "bias": 3.0,
             "close": 105.0, "ma5": 103.0, "ma20": 100.0}
     inst = {"flow_label": "distribution"}
@@ -187,13 +185,11 @@ def test_mid_term_with_none_ma_values():
 
 
 def test_short_term_evidence_based():
-    """evidence scoring：positive sentiment + 健康 RSI → 分數夠 short_term；
-    單純 neutral sentiment + 超賣 RSI 單獨仍可觸發 short_term。"""
-    # positive(+1) + RSI in 45-65(+1) = 2 → short_term（新版允許）
+    """單靠健康或超賣 RSI 都不足以試單。"""
     tech = {"sentiment_label": "positive", "rsi": 50.0, "bias": 2.0}
     inst = {"flow_label": "neutral"}
     result = generate_strategy(tech, inst)
-    assert result["strategy_type"] in {"short_term", "defensive_wait"}
+    assert result["strategy_type"] == "defensive_wait"
 
     # 情緒中性 + RSI 超賣(+1) = 1 < 2 → defensive_wait
     tech2 = {"sentiment_label": "neutral", "rsi": 20.0, "bias": 2.0}
@@ -213,7 +209,7 @@ def test_inst_none_does_not_crash_mid_term_check():
 # ─── Holding Period Mapping ───────────────────────────────────────────────────
 
 def test_holding_period_short_term():
-    tech = {"sentiment_label": "positive", "rsi": 25.0}
+    tech = {"close": 105, "ma5": 102, "ma20": 100}
     result = generate_strategy(tech, None)
     assert result["holding_period"] == "1-2 週"
 
@@ -667,36 +663,35 @@ def test_evidence_scores_distribution():
 
 
 def test_evidence_scores_positive_sentiment():
-    """positive → sentiment +1"""
+    """舊情緒參數保留相容，不再計分。"""
     scores = _compute_evidence_scores(
         bias=3.0, rsi=50.0,
         close=None, ma5=None, ma20=None,
         sentiment_label="positive", flow_label="neutral",
     )
-    assert scores.sentiment == 1
+    assert scores.sentiment == 0
 
 
-def test_evidence_scores_signal_conflict():
-    """positive + distribution → risk_penalty -2 且 signal_conflict = True"""
+def test_legacy_sentiment_cannot_trigger_distribution_conflict():
     scores = _compute_evidence_scores(
         bias=3.0, rsi=50.0,
         close=None, ma5=None, ma20=None,
         sentiment_label="positive", flow_label="distribution",
     )
-    assert scores.risk_penalty <= -2
-    assert scores.signal_conflict is True
+    assert scores.risk_penalty == 0
+    assert scores.signal_conflict is False
 
 
 def test_evidence_scores_total_computed():
-    """total = technical + flow + sentiment + risk_penalty"""
+    """total = technical + flow + risk_penalty"""
     scores = _compute_evidence_scores(
         bias=3.0, rsi=55.0,        # technical +1 (rsi)
         close=105.0, ma5=103.0, ma20=100.0,  # technical +2 (ma alignment)
-        sentiment_label="positive",  # sentiment +1
+        sentiment_label="positive",  # compatibility only
         flow_label="institutional_accumulation",  # flow +2
     )
     assert scores.total == scores.technical + scores.flow + scores.sentiment + scores.risk_penalty
-    assert scores.total >= 6
+    assert scores.total == 5
 
 
 # ─── generate_strategy returns evidence_scores ────────────────────────────────
@@ -850,7 +845,7 @@ def test_suggested_position_size_zero_for_defensive_wait():
 
 
 def test_suggested_position_size_capped_when_low_confidence():
-    """低信心時 suggested_position_size 不超過 10%"""
+    """低信心時上限為 8%。"""
     result = generate_action_plan(
         strategy_type="mid_term",
         entry_zone="900",
@@ -859,8 +854,10 @@ def test_suggested_position_size_capped_when_low_confidence():
         confidence_score=50,  # < 60 → conviction low
         resistance_20d=None,
         support_20d=None,
+        close=100, ma20=98,
     )
-    assert result["suggested_position_size"] == "10%"
+    assert result["max_position_pct"] == result["conviction_cap_pct"] == 8
+    assert result["suggested_position_size"].startswith("上限 8.0%")
 
 
 # ─── thesis_points & invalidation_conditions ─────────────────────────────────
@@ -971,7 +968,10 @@ def test_suggested_position_size_intraday_is_conservative():
         entry_zone="150-155",
         stop_loss="145",
         data_confidence=70,
+        close=155, ma20=150,
     )
+    assert result["max_position_pct"] == 0
+    assert result["intraday_estimated_max_position_pct"] == 15
     pos_size = result.get("suggested_position_size", "")
     assert "盤中" in pos_size or "收盤確認" in pos_size, (
         f"盤中時應輸出保守提示，但得到：{pos_size}"
@@ -1025,6 +1025,196 @@ def _base_tech_data(**overrides):
     }
     base.update(overrides)
     return base
+
+
+def _fresh_anchors(**anchors):
+    return {"freshness": "fresh", "anchors": {
+        key: {"available": True, "avwap": value} for key, value in anchors.items()
+    }}
+
+
+def _assert_valid_entry(plan):
+    assert plan["stop_loss_price"] < plan["entry_low"] <= plan["entry_high"] <= plan["chase_limit_price"]
+
+
+@pytest.mark.parametrize("is_final", [True, False])
+@pytest.mark.parametrize(("atr", "distance"), [(3.05, 6.1), (1.5, 3), (6, 12)])
+def test_high_bias_uses_tight_stop_and_floors_budget(atr, distance, is_final):
+    from ai_stock_sentinel.analysis.application.response_builder import build_response
+    from ai_stock_sentinel.graph.nodes import strategy_node
+
+    closes = [60.0] * 40 + [80.0] * 15 + [95.0] * 5
+    result = strategy_node({
+        "snapshot": {"recent_closes": closes, "current_price": 100,
+                     "recent_highs": [v + atr / 2 for v in closes],
+                     "recent_lows": [v - atr / 2 for v in closes]},
+        "technical_profile": _profile_with_scores(primary=3, risk=0, secondary=1),
+        "institutional_flow": {"flow_label": "institutional_accumulation"},
+        "confidence_score": 75, "data_confidence": 100, "is_final": is_final,
+        "prior_low_20d": 72, "atr_data": {"atr": atr, "atr_pct": atr},
+    })
+    risk = result["position_risk_plan"]
+    assert result["strategy_type"] == "defensive_wait" and result["holding_period"] == "觀望"
+    assert result["action_plan"]["conviction_level"] == "low"
+    assert risk["chase_limit_price"] == 103.5
+    assert risk["entry_low"] is None and risk["entry_high"] is None
+    zone = f"拉回目標區低於硬性停損（{100 - distance:.2f}），暫無有效進場區間，先行觀望"
+    assert result["entry_zone"] == result["action_plan"]["target_zone"] == zone
+    legacy = build_response({"snapshot": {}, **result}).command_language_deprecated
+    assert legacy["entry_zone"] == legacy["target_zone"] == zone
+    assert legacy["suggested_position_size"] == risk["suggested_position_size"] == "0%"
+    assert risk["stop_loss_basis"] == "atr_2x" and risk["stop_loss_price"] == 100 - distance
+    assert risk["stop_distance_pct"] == distance
+    assert risk["risk_budget_pct"] == 1
+    assert risk["max_position_pct"] == 0
+    assert risk["intraday_estimated_max_position_pct"] == 0
+    assert all(result["action_plan"][key] == value for key, value in risk.items())
+    assert "MA60" not in result["stop_loss"]
+    assert "20-30%" not in result["action_plan"]["action"]
+
+
+def test_position_budget_uses_actual_price_gap_before_display_rounding():
+    plan = generate_action_plan("mid_term", "", "", None, 80, close=49.95, atr=1)
+    assert plan["stop_loss_price"] == 47.95 and plan["stop_distance_pct"] == 4.0
+    assert plan["max_position_pct"] == 24.5
+    assert plan["max_position_pct"] * (49.95 - plan["stop_loss_price"]) / 49.95 <= 1
+    _assert_valid_entry(plan)
+
+
+@pytest.mark.parametrize("is_final", [True, False])
+@pytest.mark.parametrize(("prices", "expected"), [
+    ({"close": 96.14, "ma20": 93.13, "support_20d": 89.59, "bias": 3.23,
+      "phase1_observation": _fresh_anchors(swing_low_60d=93.4)}, (93.87, 96.14)),
+    ({"close": 100, "ma20": 94, "bias": 6.38, "atr": 3.05}, (94.37, 94.94)),
+    ({"close": 100, "ma20": 99, "support_20d": 94, "bias": 1}, (98.01, 99)),
+    ({"close": 100, "ma20": 110, "support_20d": 95}, (95, 103.5)),
+])
+def test_entry_clips_to_valid_structural_range(prices, expected, is_final):
+    plan = generate_action_plan("mid_term", "舊買區", "", None, 80, is_final=is_final, **prices)
+    assert plan["max_position_pct" if is_final else "intraday_estimated_max_position_pct"] > 0
+    _assert_valid_entry(plan)
+    assert (plan["entry_low"], plan["entry_high"]) == expected
+    assert plan["target_zone"].endswith(f"{expected[0]:.2f}–{expected[1]:.2f}")
+    if prices.get("bias", 0) > 5:
+        assert plan["max_position_pct"] == (16 if is_final else 0)
+        assert "MA20" in plan["target_zone"]
+
+
+def test_invalid_entry_never_falls_back_to_supplied_target_zone():
+    for prices in ({"close": 100, "bias": 19.4, "ma20": 83.75, "atr": 3.05},
+                   {"close": 0.104, "atr": 0.002}):
+        plan = generate_action_plan("mid_term", "舊買區", "", None, 80, is_final=False, **prices)
+        assert plan["max_position_pct"] == plan["intraday_estimated_max_position_pct"] == 0
+        assert plan["suggested_position_size"] == "0%" and plan["conviction_level"] == "low"
+        assert plan["entry_low"] is None and plan["entry_high"] is None
+        assert "暫無有效進場區間" in plan["target_zone"] and "舊買區" not in plan["target_zone"]
+
+
+@pytest.mark.parametrize(("strategy", "confidence", "cap"), [
+    ("mid_term", 80, 25), ("short_term", 80, 15), ("mid_term", 55, 8),
+])
+def test_every_hundredth_of_stop_distance_stays_within_budget(strategy, confidence, cap):
+    # Check the loss using integer basis points rather than duplicating the sizing formula.
+    for distance_bps in range(150, 1201):
+        plan = generate_action_plan(strategy, "", "", None, confidence, close=100, atr=distance_bps / 200)
+        assert plan["stop_distance_pct"] == distance_bps / 100
+        assert plan["conviction_cap_pct"] == cap
+        _assert_valid_entry(plan)
+        half_steps = plan["max_position_pct"] * 2
+        assert half_steps.is_integer() and 0 < half_steps <= cap * 2
+        assert half_steps * distance_bps <= 20_000
+        assert half_steps == cap * 2 or (half_steps + 1) * distance_bps > 20_000
+
+
+def test_stop_filters_stale_unavailable_and_too_close_anchors():
+    tech = {"close": 100, "atr_data": {"atr": 4, "atr_pct": 4}, "ma20": 95}
+    local = _fresh_anchors(swing_low_60d=99, high_volume_60d=96, breakout_20d=94)
+    phase = _fresh_anchors(breakout_20d=96.5)
+    phase["anchors"]["breakout_20d"]["available"] = False
+    result = generate_strategy(tech, None, local_signals={"avwap": local}, phase1_observation=phase)
+    assert (result["stop_loss_basis"], result["stop_loss_price"]) == ("avwap", 96)
+    local["freshness"] = "stale"
+    fallback = generate_strategy(tech, None, local_signals={"avwap": local}, phase1_observation=phase)
+    assert (fallback["stop_loss_basis"], fallback["stop_loss_price"]) == ("ma20_buffer", 93.58)
+    phase["anchors"]["breakout_20d"]["available"] = True
+    assert generate_strategy(tech, None, phase1_observation=phase)["stop_loss_price"] == 96.5
+
+
+def test_stop_bounds_missing_prices_and_intraday_veto():
+    near = generate_strategy({"close": float("nan"), "recent_closes": [100], "prior_low_20d": 100}, None)
+    assert (near["entry_low"], near["entry_high"]) == (98.99, 100)
+    assert (near["stop_loss_basis"], near["stop_loss_price"]) == ("noise_floor", 98.5)
+    far = generate_strategy({"close": 100, "prior_low_20d": 72, "atr": 8}, None)
+    assert (far["stop_loss_basis"], far["stop_loss_price"]) == ("max_stop_cap", 90)
+    assert [flag["code"] for flag in far["red_flags"]] == ["wide_structure_stop"]
+    assert far["red_flag_penalty"] == -3
+    for context in ({"close": 0}, {"close": 100}, {"close": 100, "ma20": 97, "is_final": False,
+                    "local_signals": {"fundamental": {"is_loss_making": True}}}):
+        plan = generate_action_plan("mid_term", "區間", "防守", "neutral", 80, **context)
+        assert plan["suggested_position_size"] == "0%" and plan["max_position_pct"] == 0
+
+
+@pytest.mark.parametrize(("fundamental", "code", "points"), [
+    ({"is_loss_making": True}, "loss_making", -15),
+    ({"non_operating_earnings_reliance": True}, "non_operating_earnings_reliance", -15),
+    ({"revenue_status": "available", "revenue_yoy_pct": -20}, "revenue_severe_contraction", -12),
+    ({"revenue_status": "available", "revenue_contracting": True}, "revenue_severe_contraction", -12),
+])
+def test_fundamental_veto_overrides_bullish_setup(fundamental, code, points):
+    from ai_stock_sentinel.graph.nodes import score_node, strategy_node
+    from ai_stock_sentinel.analysis.application.response_builder import build_response
+
+    state = {
+        "snapshot": {"recent_closes": list(range(81, 101))},
+        "institutional_flow": {"flow_label": "institutional_accumulation"},
+        "technical_profile": _profile_with_scores(primary=4, risk=0, secondary=0),
+        "is_final": True,
+    }
+    assert strategy_node(state)["strategy_type"] == "mid_term"
+    baseline = score_node(state)
+    state["local_signals"] = {"fundamental": fundamental}
+    state.update(score_node(state))
+    assert state["red_flag_penalty"] == points
+    assert state["signal_confidence"] == state["confidence_score"] == baseline["signal_confidence"] + points
+    result = build_response({**state, **strategy_node(state)})
+    assert result.strategy_type == "defensive_wait" and result.holding_period == "觀望"
+    assert result.risk_state == "risk_elevated" and result.action_plan["conviction_level"] == "low"
+    assert result.action_plan["max_position_pct"] == 0 and result.action_plan["suggested_position_size"] == "0%"
+    assert [(item["code"], item["severity"]) for item in result.red_flags] == [(code, "veto")]
+
+
+def test_warnings_stack_without_double_counting_or_using_missing_evidence():
+    from ai_stock_sentinel.graph.nodes import score_node
+
+    signals = {
+        "active_etf": {"freshness": "fresh", "active_sell_fund_count": 2, "active_buy_fund_count": 0},
+        "chip": {"major_holders_freshness": "fresh", "thousand_lot_delta_pct_pts": -1,
+                 "lending_pressure": "elevated"},
+        "fundamental": {"revenue_status": "unavailable", "revenue_yoy_pct": -30},
+    }
+    market = {"index_breadth_divergence": True, "market_risk_flags": ["index_breadth_divergence"],
+              "regime": "risk_off"}
+    state = {"local_signals": signals, "market_context": market}
+    result = score_node(state)
+    assert result["signal_confidence"] == 50 - 17 and result["red_flag_penalty"] == -17
+    assert {flag["code"] for flag in result["red_flags"]} == {
+        "active_etf_sync_sell", "major_holder_drop_lending_high", "market_breadth_or_risk_off",
+    }
+    for local, conviction, cap in ((None, "medium", 15), (signals, "low", 8)):
+        plan = generate_action_plan("mid_term", "區間", "防守", "neutral", 80, close=100, ma20=98,
+                                    market_context=market, local_signals=local, sentiment_label="positive")
+        assert plan["conviction_level"] == conviction and plan["max_position_pct"] == cap
+        _assert_valid_entry(plan)
+        assert all("新聞" not in item for item in plan["thesis_points"])
+    signals["fundamental"].update(is_loss_making=True, non_operating_earnings_reliance=True)
+    assert score_node(state)["red_flag_penalty"] == -35
+    signals["fundamental"].clear()
+    signals["chip"]["major_holders_freshness"] = "stale"
+    signals["active_etf"]["active_buy_fund_count"] = None
+    assert score_node({"local_signals": signals})["red_flags"] == []
+    expensive = generate_strategy(_base_tech_data(bias=8.01, fundamental_data={"pe_band": "expensive"}), None)
+    assert expensive["red_flag_penalty"] == -5
+    assert expensive["red_flags"][0]["code"] == "expensive_valuation_overheated"
 
 
 def _bull_macd(line=1.5):
@@ -1108,7 +1298,7 @@ def test_near_lower_band_macd_shrinking_adds_score():
 
 
 def test_existing_defensive_wait_rules_unchanged():
-    """訊號衝突（positive + distribution）→ 仍強制 defensive_wait（既有規則不回歸）"""
+    """法人出貨扣分後未達試單門檻。"""
     tech = _base_tech_data(sentiment_label="positive")
     strategy = generate_strategy(tech, {"flow_label": "distribution"})
     assert strategy["strategy_type"] == "defensive_wait"

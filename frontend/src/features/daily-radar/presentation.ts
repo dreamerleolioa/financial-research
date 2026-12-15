@@ -105,6 +105,36 @@ export function formatRiskLabel(value: string): string {
   return (RISK_LABEL as Record<string, string>)[value] ?? "其他風險訊號";
 }
 
+export type CandidateRiskBadge = { text: string; tone: "critical" | "warning" };
+
+const PENALTY_BADGES = new Map<string, CandidateRiskBadge>([
+  ["risk_core_operating_loss_or_revenue_slump", { text: "本業或營收警訊", tone: "critical" }],
+  ["risk_lending_pressure", { text: "借券壓力偏高", tone: "warning" }],
+  ["risk_market_breadth_divergence", { text: "市場廣度背離", tone: "warning" }],
+  ["risk_active_etf_exit", { text: "主動式 ETF 同步減持", tone: "warning" }],
+  ["risk_valuation_overheated", { text: RISK_LABEL.overextended, tone: "critical" }],
+]);
+
+export function getCandidateRiskBadges(candidate: DailyRadarCandidate): CandidateRiskBadge[] {
+  const badges = new Map<string, CandidateRiskBadge>();
+  const rawPenalties = candidate.score_breakdown?.risk_penalties;
+  const penalties = Array.isArray(rawPenalties) ? rawPenalties.filter(isTraceRecord) : [];
+  const hasEtfExit = penalties.some(p => p.rule_code === "risk_active_etf_exit");
+  const hasOtherConflict = penalties.some(p => p.label === "flow_conflict" && p.rule_code !== "risk_active_etf_exit");
+  for (const label of candidate.risk_labels) {
+    if (label === "flow_conflict" && hasEtfExit && !hasOtherConflict) continue;
+    const text = formatRiskLabel(label);
+    badges.set(text, { text, tone: label === "overextended" || label === "margin_crowding" ? "critical" : "warning" });
+  }
+  // Some scored penalties have a null label and never enter risk_labels.
+  for (const penalty of penalties) {
+    if (typeof penalty.rule_code !== "string") continue;
+    const badge = PENALTY_BADGES.get(penalty.rule_code);
+    if (badge) badges.set(badge.text, badge);
+  }
+  return [...badges.values()];
+}
+
 export function formatRepeatStatusLabel(value: string): string {
   return (REPEAT_STATUS_LABEL as Record<string, string>)[value] ?? "觀察狀態未明";
 }
@@ -659,7 +689,7 @@ export function formatTraceValue(
 }
 
 const FOCUSABLE_ELEMENT_SELECTOR = [
-  "a[href]",
+  "a[href]:not([tabindex='-1'])",
   "details > summary:first-of-type",
   "button:not([disabled])",
   "textarea:not([disabled])",
@@ -717,6 +747,18 @@ export function getRunStatusClass(status: DailyRadarRunStatus): string {
 export function getPhase1AvwapContext(candidate: DailyRadarCandidate): DailyRadarPhase1AvwapContext | null {
   const context = candidate.input_snapshot.phase1_avwap_context;
   return isDailyRadarPhase1AvwapContext(context) ? context : null;
+}
+
+export function getCandidateChartData(candidate: DailyRadarCandidate) {
+  const snapshot = candidate.input_snapshot;
+  const record = traceRecord(traceRecord(snapshot.replay_input).record);
+  const matchesSymbol = record.symbol == null || record.symbol === candidate.symbol;
+  return {
+    symbol: candidate.symbol,
+    bars: matchesSymbol && Array.isArray(record.price_history) ? record.price_history : [],
+    radarIndicators: traceRecord(snapshot.indicators),
+    observation: getPhase1AvwapContext(candidate),
+  };
 }
 
 export function getPhase1AvwapDisplayAnchors(context: DailyRadarPhase1AvwapContext): Array<{
@@ -800,7 +842,9 @@ export function getPriceMapPoints(candidate: DailyRadarCandidate) {
   const profile = traceRecord(snapshot.technical_profile);
   const close = getCandidateQuote(candidate).close;
   const context = getPhase1AvwapContext(candidate);
-  const anchors = context && context.freshness !== "missing" && !context.missing_reason ? context.anchors : {};
+  const anchors = context?.freshness === "fresh" && !context.missing_reason
+    && (context.symbol == null || context.symbol === candidate.symbol)
+    && !context.data_quality?.blocking && !context.data_quality?.missing_reason ? context.anchors : {};
   const avwap = [anchors.breakout_20d, ...Object.values(anchors)]
     .filter(anchor => isTraceRecord(anchor) && anchor.available !== false)
     .map(anchor => toFiniteNumber(anchor.avwap))

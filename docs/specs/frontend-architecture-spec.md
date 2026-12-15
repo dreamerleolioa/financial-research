@@ -3,7 +3,7 @@
 # 前端架構規格
 
 > 最近同步：2026-10-02。本文記錄目前已落地的前端架構事實；短期執行討論不放在這裡。
-> 現行 Analyze 只呈現 deterministic 技術、籌碼、基本面與策略結果，不再提供站內 LLM 分析。本文後段若仍出現 `skip_ai` 或 AI 報告，視為退役歷史設計；對外延伸研究只保留「複製技術摘要」工作流。
+> 現行 Analyze 只呈現 deterministic 技術、籌碼、基本面與策略結果，不再提供站內 LLM 分析。本文後段若仍出現 `skip_ai` 或 AI 報告，視為退役歷史設計；對外延伸研究由使用者複製客觀資料包，可選擇附上中立提問或反方挑刺 Prompt。
 
 ## 技術棧
 
@@ -127,6 +127,16 @@ TanStack Query 管理 server state：
 `frontend/src/lib/technicalIndicators.ts` 的 `buildTechnicalIndicatorsCopyText()` 是 copy-to-AI 專用 raw/context formatter。它必須維持中立資料包：股票、資料狀態、價格成交量、raw 技術指標、AVWAP context 與千張大戶資料。它不得輸出 `technical_profile` 的 Primary/Risk/Secondary/Display-only 分段、bucket impact、score summary、cap 後分數或任何內部 scoring 權重；此契約由 `backend/tests/test_technical_indicator_copy_contract.py` 以 source guard 保護。
 
 
+### Wave 1 風控與互動圖表
+
+後端 `STRATEGY_VERSION = "3.0.0"` 決定價位、風險與部位。前端 `analysisSchemas.ts` 保留舊回應相容性，檢查新數值欄位，拒絕以字串或布林值代替數字。`AnalyzePage` 優先讀取 `position_risk_plan`，也接受 `action_plan` 中的巢狀計畫或平鋪欄位。缺少計畫時沿用原觀察區間與風險控制參考。
+
+- `red_flags` 只顯示標題和說明。任一 `veto` 以紅燈顯示觀望 0%，即使回應夾帶正部位也不可顯示該上限。僅有 `warning` 時顯示橘色風險降級警示。
+- 風控卡列出觀察買區、跳空勿追上限、硬性停損防守價及風險預算部位上限。收盤使用 `max_position_pct`，盤中獨立標示 `intraday_estimated_max_position_pct` 與收盤確認前不建新倉。
+- `components/charts/StockStructureChart.tsx` 使用 `lightweight-charts@5.4.0`。優先讀取 `technical_indicators.chart_bars`，缺少時讀取 `recent_ohlcv`。依交易日排序、去重，紅漲綠跌，量柱只取有效成交量。收盤序列滿 20 或 60 筆才繪製各自的滾動均線。可用的 `fresh` AVWAP 優先取 `phase1_observation`，同一錨點不足時再檢查 `local_signals.avwap`。水平線與文字圖例共用價位，少於兩日只呈現文字。
+- `ResizeObserver` 依容器寬度調整畫布，`MutationObserver` 監聽根元素主題。兩者及圖表在卸載時清理。圖表不新增 Tab 停靠點，保留抽屜的鍵盤循環。
+- `lib/redTeamPrompt.ts` 的 `buildRedTeamPromptCopyText` 在原客觀資料包前加入短、中波段反方提問，要求引用數據、說明失效條件並列出待查事件。三種複製操作共用剪貼簿與狀態回饋，均不發送外部分析請求。
+
 ## Daily Radar Surface
 
 最新結果由 `features/daily-radar/queries.ts` 的 TanStack Query hook 管理，快取 60 秒。切頁返回先呈現快取，過期時背景更新；手動更新失敗保留上次結果並明示錯誤。沒有公開結果的 404 視為空結果。讀取支援 AbortSignal，登入身分切換仍取消並清除全部 query cache。
@@ -135,8 +145,8 @@ TanStack Query 管理 server state：
 
 - Run status：掃描日、執行狀態、候選數與資料新鮮度使用同一個狀態區呈現。各資料源日期預設收合，只有使用者展開時才顯示完整清單；資料落後時仍須顯示明確警示。
 - Bucket filters：候選分類篩選在捲動時保持可用，窄螢幕改為區塊內水平捲動，不得造成整頁水平溢出。
-- Candidate list：以固定比較欄顯示 symbol/name、repeat status、bucket、風險標籤與操作。列表不重複顯示分類研究論述，也不顯示 internal score、bucket score、rule code 或 raw backend identifier；單股完整分析 link 移至 detail drawer 頂部。
-- Detail drawer：顯示觀察理由、隔日觀察點、失效條件、背景脈絡、`input_snapshot.phase1_avwap_context` 的試驗版 AVWAP 脈絡、可讀規則細節與資料日期。技術細節不得顯示分類分數、規則代碼或完整 raw input snapshot。
+- 候選列表以固定比較欄顯示股票代號與名稱、重複入選狀態、分類、風險標籤與操作。列表與抽屜研究卡顯示四捨五入的綜合評分 `observation_score`。兩處共用 `getCandidateRiskBadges`，合併 `risk_labels` 與 `score_breakdown.risk_penalties` 的已知排雷規則，依文字去重後顯示紅橘色標籤。隱藏分類分數、規則代碼與原始識別碼。單股完整分析連結位於抽屜頂部。
+- 候選抽屜在價位座標條下方以 `StockStructureChart` 繪製歷史收盤序列。目前 `input_snapshot.replay_input.record.price_history` 只存日期與收盤價。依既有快照呈現收盤折線，資料足夠時疊加 MA20／60、可用的最新 AVWAP 與支撐壓力線。只有具備完整開高低收時才畫日 K，缺少成交量時不補量柱。抽屜亦顯示觀察理由、隔日觀察點、失效條件、背景脈絡、`input_snapshot.phase1_avwap_context` 的試驗版 AVWAP 脈絡、可讀規則細節與資料日期。技術細節不得顯示分類分數、規則代碼或完整 raw input snapshot。
 - 試驗版 AVWAP trace：只在 detail drawer 顯示 anchors、距離、資料日期、dataset、adjustment mode 與 missing snapshot 狀態；不得改 Daily Radar scoring/ranking/bucket/matched rules。
 
 ## Active ETF Surface
