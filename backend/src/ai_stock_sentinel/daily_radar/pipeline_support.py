@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from datetime import date
@@ -55,17 +56,30 @@ from ai_stock_sentinel.daily_radar.universe import (
 )
 from ai_stock_sentinel.data_sources.symbol_metadata import resolve_symbol_industry
 from ai_stock_sentinel.db.models import DailyRadarPreparedRun
+from ai_stock_sentinel.phase1_avwap.provider import ArchiveFirstDailyPriceProvider
 from ai_stock_sentinel.phase1_avwap.service import (
     DailyPriceProvider,
     Phase1AvwapRefreshCollection,
+    Phase1AvwapRefreshPreparation,
     prepare_phase1_avwap_refresh_for_symbols,
     collect_phase1_avwap_refresh,
     persist_phase1_avwap_refresh,
 )
-from ai_stock_sentinel.phase1_avwap.universe import resolve_phase1_refresh_symbol_set
+from ai_stock_sentinel.phase1_avwap.universe import Phase1RefreshSymbolSet, resolve_phase1_refresh_symbol_set
 
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_daily_radar_avwap(
+    db: Session, *, symbols: list[str], run_date: date, provider: DailyPriceProvider,
+) -> tuple[Phase1RefreshSymbolSet, Phase1AvwapRefreshPreparation]:
+    refresh = resolve_phase1_refresh_symbol_set(db, seed_symbols=symbols)
+    if refresh.sentinel_only_symbols and isinstance(provider, ArchiveFirstDailyPriceProvider):
+        provider = provider.for_archive_only_symbols(refresh.sentinel_only_symbols)
+    preparation = prepare_phase1_avwap_refresh_for_symbols(
+        db, symbols=refresh.symbols, data_date=run_date, provider=provider)
+    return refresh, preparation
 
 
 def _collect_phase1_avwap_for_daily_radar(
@@ -73,20 +87,19 @@ def _collect_phase1_avwap_for_daily_radar(
 ) -> Phase1AvwapRefreshCollection | None:
     """Optional AVWAP collection belongs to the owner's read phase."""
     try:
-        refresh_symbol_set = resolve_phase1_refresh_symbol_set(db, seed_symbols=symbols)
-        preparation = prepare_phase1_avwap_refresh_for_symbols(db,
-            symbols=refresh_symbol_set.symbols, data_date=run_date, provider=provider)
+        refresh_symbol_set, preparation = _prepare_daily_radar_avwap(
+            db, symbols=symbols, run_date=run_date, provider=provider)
         db.rollback()
         collection = collect_phase1_avwap_refresh(preparation)
-        if refresh_symbol_set.skipped_symbol_reasons:
-            logger.info("[DailyRadar] Phase 1 AVWAP refresh skipped unsupported symbols run_date=%s skipped_symbol_reasons=%s",
-                run_date.isoformat(), refresh_symbol_set.skipped_symbol_reasons)
+        if skipped := refresh_symbol_set.skipped_symbol_reasons:
+            logger.info("[DailyRadar] Phase 1 AVWAP refresh run_date=%s skipped_count=%d skipped_reason_counts=%s",
+                run_date.isoformat(), len(skipped), dict(Counter(skipped.values())))
         return collection
-    except Exception:
+    except Exception as exc:
         with suppress(Exception):
             db.rollback()
-        logger.exception("[DailyRadar] Phase 1 AVWAP collection failed; continuing with read-only missing trace run_date=%s",
-            run_date.isoformat())
+        logger.error("[DailyRadar] Phase 1 AVWAP collection failed run_date=%s error_type=%s",
+            run_date.isoformat(), type(exc).__name__)
         return None
 
 
@@ -97,13 +110,13 @@ def _persist_phase1_avwap_for_daily_radar(db: Session, collection: Phase1AvwapRe
     try:
         result = persist_phase1_avwap_refresh(db, collection)
         if result.missing_symbols:
-            logger.warning("[DailyRadar] Phase 1 AVWAP refresh completed with missing snapshots run_date=%s missing_symbol_reasons=%s",
-                run_date.isoformat(), result.missing_symbol_reasons)
-    except Exception:
+            logger.warning("[DailyRadar] Phase 1 AVWAP refresh run_date=%s missing_count=%d missing_reason_counts=%s",
+                run_date.isoformat(), len(result.missing_symbols), dict(Counter(result.missing_symbol_reasons.values())))
+    except Exception as exc:
         with suppress(Exception):
             db.rollback()
-        logger.exception("[DailyRadar] Phase 1 AVWAP persistence failed; continuing with read-only missing trace run_date=%s",
-            run_date.isoformat())
+        logger.error("[DailyRadar] Phase 1 AVWAP persistence failed run_date=%s error_type=%s",
+            run_date.isoformat(), type(exc).__name__)
 
 
 def _refresh_phase1_avwap_for_daily_radar(

@@ -33,6 +33,7 @@ class DiscordDigestRequest(BaseModel):
     run_date: date
     force: StrictBool = False
     webhook_url: SecretStr | None = None
+    sentinel_webhook_url: SecretStr | None = None
 
     @model_validator(mode="wrap")
     @classmethod

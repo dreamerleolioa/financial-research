@@ -10,6 +10,7 @@ import { ProductBrand } from "./components/brand/ProductBrand";
 const routeTitles = [
   { matches: (pathname: string) => pathname.startsWith("/active-etf"), title: "主動式 ETF 持股追蹤" },
   { matches: (pathname: string) => pathname.startsWith("/daily-radar"), title: "每日盤後觀察雷達" },
+  { matches: (pathname: string) => pathname.startsWith("/sentinel"), title: "釘選哨兵" },
   { matches: () => true, title: "個股分析" },
 ];
 

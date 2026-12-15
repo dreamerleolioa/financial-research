@@ -1,6 +1,7 @@
-"""Private, date-pinned summary of public Radar selections and former leaders."""
+"""Date-pinned Radar and owner-only Sentinel digests with separate delivery receipts."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 import hashlib
 from http.client import HTTPException, HTTPSConnection
@@ -26,11 +27,15 @@ from ai_stock_sentinel.daily_radar.repository import get_final_raw_data_rows_for
 from ai_stock_sentinel.daily_radar.work_queue import database_now, insert
 from ai_stock_sentinel.db.models import (
     DailyRadarCandidate as Candidate, DailyRadarRun as Run, SharedBackgroundContext as Receipt, TaiwanDailyBar,
+    User, UserWatchlist,
 )
-from ai_stock_sentinel.taiwan_symbols import taiwan_stock_symbol_predicate
+from ai_stock_sentinel.sentinel.evaluator import evaluate_sentinel_symbols
+from ai_stock_sentinel.sentinel.schemas import MAX_SENTINEL_SYMBOLS
+from ai_stock_sentinel.taiwan_symbols import normalize_taiwan_symbol, taiwan_stock_symbol_predicate
 
 
 logger = logging.getLogger(__name__)
+_SENTINEL_CONTEXT = "discord_sentinel_digest"
 _WEBHOOK = re.compile(r"https://(?:discord|discordapp)\.com/api/webhooks/[0-9]+/(?!\.{1,2}/?$)[A-Za-z0-9._-]+/?")
 _BUCKETS = {"institutional_accumulation": "法人籌碼延續", "price_volume_strengthening": "量價結構轉強",
             "bottoming_reversal": "低位修復", "support_retest": "支撐回測"}
@@ -224,12 +229,100 @@ def build_digest(db: Session, run: Run) -> str:
              "**近期焦點｜前 5 個公開交易日 Top 10**", "轉強／突破確認", *(changes["strong"] or ["無"]),
              "轉弱／破線失效", *(changes["weak"] or ["無"])]
     # Bound fields above so a long name cannot displace either tracking section.
+    return _bounded_digest(lines)
+
+
+def _bounded_digest(lines: list[str]) -> str:
     return "\n".join(lines).encode("utf-16-le")[:4000].decode("utf-16-le", errors="ignore")
 
 
-def _digest_with_hash(db: Session, run: Run) -> tuple[str, str]:
-    content = build_digest(db, run)
-    return content, hashlib.sha256(content.encode("utf-8")).hexdigest()
+def build_sentinel_digest(db: Session, *, run_date: date, owner_symbols: Sequence[str]) -> str:
+    items = evaluate_sentinel_symbols(db, symbols=owner_symbols, as_of_date=run_date)
+    triggered = [s for s in owner_symbols if items[s]["alerts"]]
+    triggered.sort(key=lambda s: not any(a["severity"] == "critical" for a in items[s]["alerts"]))
+    total = len(owner_symbols)
+    header = f"**{run_date} 釘選哨兵盤後警報**（追蹤 {total} 檔｜觸發 {len(triggered)} 檔）"
+    gaps = [s for s in owner_symbols if items[s]["status"] == "data_gap"]
+    notes = ["資料待補：" + "、".join(gaps)] if gaps else []
+    if not triggered:
+        if len(gaps) == total:
+            summary = f"今日釘選 {total} 檔皆有核心盤後資料待補，尚未完成防守檢查。"
+        elif gaps:
+            summary = "目前可用資料未觸發風險警報（尚有部分標的資料待補）。"
+        else:
+            summary = f"今日釘選 {total} 檔皆未觸發 MA20、關鍵支撐 AVWAP、法人重賣或排雷警報。"
+        return "\n".join([header, summary, *notes])
+
+    rows = []
+    for symbol in triggered:
+        item = items[symbol]
+        label = _label(symbol, item["name"] or "").rstrip()
+        price = f"{item['close']:g}" if item["close"] is not None else "缺資料"
+        reasons = "・".join(alert["label"] for alert in item["alerts"])
+        rows.append(f"{label}｜收盤 {price}｜{reasons}")
+
+    def render(visible: list[str]) -> str:
+        lines = [header, *visible, *notes]
+        if omitted := len(rows) - len(visible):
+            lines.append(f"…其餘 {omitted} 檔觸發標的略（請至釘選哨兵頁查看）")
+        return "\n".join(lines)
+
+    content = render(rows)
+    if len(content.encode("utf-16-le")) <= 4000:
+        return content
+    # At most 20 rows. Reserve the exact footer and gap list before accepting each row.
+    kept = []
+    for row in rows:
+        if len(render([*kept, row]).encode("utf-16-le")) <= 4000:
+            kept.append(row)
+    return render(kept)
+
+
+def _resolve_sentinel_owner(db: Session) -> User | None:
+    owner_id = os.getenv("DISCORD_SENTINEL_OWNER_USER_ID", "").strip()
+    email = os.getenv("DISCORD_SENTINEL_OWNER_EMAIL", "").strip().lower()
+    query = select(User).where(User.is_active.is_(True), User.deleted_at.is_(None))
+    if owner_id:
+        if not re.fullmatch(r"[0-9]{1,10}", owner_id) or not 0 < int(owner_id) <= 2_147_483_647:
+            return None
+        query = query.where(User.id == int(owner_id))
+    elif email:
+        query = query.where(func.lower(func.trim(User.email)) == email)
+    else:
+        return None
+    # Case-sensitive unique emails can still collide after normalization.
+    matches = db.scalars(query.limit(2)).all()
+    return matches[0] if len(matches) == 1 else None
+
+
+def notify_sentinel_discord(
+    db: Session, *, market: str, run_date: date, run_id: int, force: bool = False,
+    webhook_url: str | None = None, sentinel_webhook_url: str | None = None,
+) -> dict:
+    owner = _resolve_sentinel_owner(db)
+    if owner is None:
+        configured = any(os.getenv(k, "").strip() for k in (
+            "DISCORD_SENTINEL_OWNER_USER_ID", "DISCORD_SENTINEL_OWNER_EMAIL",
+        ))
+        return {"status": "skipped", "reason": "sentinel_owner_not_found" if configured else "sentinel_owner_not_configured"}
+    pins = db.scalars(select(UserWatchlist.symbol).where(
+        UserWatchlist.user_id == owner.id, taiwan_stock_symbol_predicate(UserWatchlist.symbol),
+    ).order_by(UserWatchlist.sort_order, UserWatchlist.id))
+    symbols = list(dict.fromkeys(normalize_taiwan_symbol(s) for s in pins))[:MAX_SENTINEL_SYMBOLS]
+    if not symbols:
+        return {"status": "skipped", "reason": "sentinel_empty"}
+    url = (os.getenv("DISCORD_SENTINEL_WEBHOOK_URL", "").strip() or (sentinel_webhook_url or "").strip()
+           or os.getenv("DISCORD_WEBHOOK_URL", "").strip() or (webhook_url or "").strip())
+    if not url:
+        return {"status": "skipped", "reason": "webhook_not_configured"}
+    if not _WEBHOOK.fullmatch(url):
+        return {"status": "skipped", "reason": "invalid_webhook_url"}
+    return _deliver_digest(
+        db, run_date=run_date, run_id=run_id, force=force, url=url,
+        symbol="__SENTINEL_OWNER__", context_type=_SENTINEL_CONTEXT,
+        key=f"discord_sentinel:{market}:{run_date}:run-{run_id}",
+        build=lambda: build_sentinel_digest(db, run_date=run_date, owner_symbols=symbols),
+    )
 
 
 def _send(url: str, content: str) -> None:
@@ -245,7 +338,7 @@ def _send(url: str, content: str) -> None:
 
 
 def notify_discord(db: Session, *, market: str, run_date: date, force: bool = False,
-                   webhook_url: str | None = None) -> dict:
+                   webhook_url: str | None = None, sentinel_webhook_url: str | None = None) -> dict:
     url = os.getenv("DISCORD_WEBHOOK_URL", "").strip() or (webhook_url or "").strip()
     if not url:
         return {"status": "skipped", "reason": "webhook_not_configured"}
@@ -258,8 +351,35 @@ def notify_discord(db: Session, *, market: str, run_date: date, force: bool = Fa
     if run is None or run.status != "completed":
         return {"status": "skipped", "reason": "no_published_run"}
     run_id = run.id
-    symbol = f"__MARKET_{market}__"
-    context_type = "discord_radar_digest"
+    result = _deliver_digest(
+        db, run_date=run_date, run_id=run_id, force=force, url=url,
+        symbol=f"__MARKET_{market}__", context_type="discord_radar_digest",
+        key=f"discord_digest:{market}:{run_date}:run-{run_id}", build=lambda: build_digest(db, run),
+    )
+    if result["status"] not in {"sent", "already_sent"}:
+        return result
+    if result["status"] == "already_sent":
+        db.commit()  # End the public receipt lookup before the independent retry.
+    try:
+        sentinel = notify_sentinel_discord(
+            db, market=market, run_date=run_date, run_id=run_id, force=force,
+            webhook_url=webhook_url, sentinel_webhook_url=sentinel_webhook_url,
+        )
+    except Exception:
+        db.rollback()
+        logger.warning("Sentinel notification failed for Daily Radar run %s", run_id)
+        sentinel = {"status": "failed", "reason": "delivery_failed", "run_id": run_id}
+    return {**result, "sentinel": sentinel}
+
+
+def _deliver_digest(
+    db: Session, *, run_date: date, run_id: int, force: bool, url: str, symbol: str,
+    context_type: str, key: str, build: Callable[[], str],
+) -> dict:
+    def digest_with_hash() -> tuple[str, str]:
+        content = build()
+        return content, hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     content = None
     if not force:
         latest_fresh = db.scalar(
@@ -271,11 +391,10 @@ def notify_discord(db: Session, *, market: str, run_date: date, force: bool = Fa
         if latest_fresh is not None:
             if latest_fresh.get("run_id") == run_id:
                 return {"status": "already_sent", "run_id": run_id}
-            content, content_sha256 = _digest_with_hash(db, run)
+            content, content_sha256 = digest_with_hash()
             if latest_fresh.get("content_sha256") == content_sha256:
                 return {"status": "already_sent", "run_id": run_id}
 
-    key = f"discord_digest:{market}:{run_date}:run-{run_id}"
     receipt_key = (Receipt.symbol == symbol) & (Receipt.context_type == context_type) & (Receipt.replay_key == key)
     attempt = uuid4().hex
     now = database_now(db)
@@ -297,13 +416,17 @@ def notify_discord(db: Session, *, market: str, run_date: date, force: bool = Fa
             return {"status": "already_sent", "run_id": run_id}
 
     if content is None:
-        content, content_sha256 = _digest_with_hash(db, run)
+        content, content_sha256 = digest_with_hash()
     db.commit()  # Do not hold a DB connection during network I/O.
     owned = (Receipt.id == receipt_id) & (Receipt.payload["attempt"].as_string() == attempt)
     try:
         _send(url, content)
-    except (OSError, HTTPException):
-        logger.warning("Discord delivery failed for Daily Radar run %s", run_id)
+    except Exception as exc:
+        # Preserve the public worker's crash-recovery contract. A private
+        # delivery error is reported separately and must allow immediate retry.
+        if context_type != _SENTINEL_CONTEXT and not isinstance(exc, (OSError, HTTPException)):
+            raise
+        logger.warning("Discord delivery failed for %s run %s", context_type, run_id)
         if receipt_id is not None:
             db.execute(delete(Receipt).where(owned))
             db.commit()

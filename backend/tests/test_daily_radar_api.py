@@ -63,6 +63,7 @@ from ai_stock_sentinel.db.models import (
 )
 from ai_stock_sentinel.db.session import Base, get_db
 from ai_stock_sentinel.phase1_avwap.calculator import DailyPriceBar
+from ai_stock_sentinel.phase1_avwap.provider import ArchiveFirstDailyPriceProvider
 
 
 @compiles(JSONB, "sqlite")
@@ -483,6 +484,7 @@ def _api_client(
     institutional_flow_provider: FakeInstitutionalFlowProvider | None = None,
     phase1_avwap_provider: (
         FakePhase1AvwapDailyPriceProvider
+        | ArchiveFirstDailyPriceProvider
         | RaisingPhase1AvwapDailyPriceProvider
         | MissingPhase1AvwapDailyPriceProvider
         | None
@@ -2010,13 +2012,14 @@ def test_daily_radar_refresh_avwap_endpoint_uses_prepared_symbols(
     assert provider.calls == [("2330.TW", date(2026, 2, 1), date(2026, 6, 1))]
 
 
-def test_daily_radar_refresh_avwap_endpoint_ignores_retired_holdings_and_watchlist(
+def test_daily_radar_refresh_avwap_includes_active_tw_pins_without_blocking_selected(
     monkeypatch,
     daily_radar_db_session: Session,
 ) -> None:
-    daily_radar_db_session.add(
-        User(id=1, google_sub="user-1", email="user@example.com", name="User")
-    )
+    daily_radar_db_session.add_all([
+        User(id=1, google_sub="user-1", email="user@example.com", name="User"),
+        User(id=2, google_sub="user-2", email="inactive@example.com", is_active=False),
+    ])
     daily_radar_db_session.flush()
     daily_radar_db_session.add(
         UserPortfolio(
@@ -2030,6 +2033,8 @@ def test_daily_radar_refresh_avwap_endpoint_ignores_retired_holdings_and_watchli
     )
     daily_radar_db_session.add(UserWatchlist(user_id=1, symbol="3035.TW", sort_order=1))
     daily_radar_db_session.add(UserWatchlist(user_id=1, symbol="AAPL", sort_order=2))
+    daily_radar_db_session.add(UserWatchlist(user_id=1, symbol="6488.TWO", sort_order=3))
+    daily_radar_db_session.add(UserWatchlist(user_id=2, symbol="2303.TW"))
     prepared = DailyRadarPreparedRun(
         run_date=date(2026, 6, 1),
         market="TW",
@@ -2047,7 +2052,12 @@ def test_daily_radar_refresh_avwap_endpoint_ignores_retired_holdings_and_watchli
     )
     daily_radar_db_session.add(prepared)
     daily_radar_db_session.commit()
-    client = _api_client(monkeypatch, daily_radar_db_session)
+    class PartialProvider(FakePhase1AvwapDailyPriceProvider):
+        def fetch_history(self, symbol, *, start_date, end_date):
+            bars = super().fetch_history(symbol, start_date=start_date, end_date=end_date)
+            return bars[:-1] if symbol == "6488.TWO" else bars
+
+    client = _api_client(monkeypatch, daily_radar_db_session, phase1_avwap_provider=PartialProvider())
 
     try:
         response = client.post(
@@ -2060,15 +2070,207 @@ def test_daily_radar_refresh_avwap_endpoint_ignores_retired_holdings_and_watchli
 
     assert response.status_code == 200
     body = response.json()
-    assert body["symbol_count"] == 1
+    assert body["symbol_count"] == 3
+    assert body["status"] == "completed"
+    assert body["fetched_symbols"] == ["2330.TW"]
+    assert body["missing_symbols"] == []
+    assert body["missing_symbol_reasons"] == {}
     assert body["skipped_symbols"] == []
     assert body["skipped_symbol_reasons"] == {}
     daily_radar_db_session.refresh(prepared)
-    assert prepared.step_statuses["refresh-avwap"]["skipped_symbol_reasons"] == {}
+    step = prepared.step_statuses["refresh-avwap"]
+    assert step["skipped_symbol_reasons"] == {}
+    assert step["status"] == "completed"
+    assert step["missing_symbol_reasons"] == body["missing_symbol_reasons"]
+    assert step["sentinel_symbol_count"] == 2
+    assert step["sentinel_missing_count"] == 1
+    assert step["sentinel_missing_reason_counts"] == {"daily_price_row_missing_for_data_date": 1}
+    snapshots = {s.symbol: s for s in daily_radar_db_session.scalars(
+        select(Phase1AvwapSnapshot).where(Phase1AvwapSnapshot.data_date == prepared.run_date)
+    )}
+    assert snapshots["3035.TW"].freshness == "fresh"
+    assert snapshots["6488.TWO"].missing_reason == "daily_price_row_missing_for_data_date"
     provider = client.fake_phase1_avwap_provider  # type: ignore[attr-defined]
     assert provider.calls == [
         ("2330.TW", date(2026, 2, 1), date(2026, 6, 1)),
+        ("3035.TW", date(2026, 2, 1), date(2026, 6, 1)),
+        ("6488.TWO", date(2026, 2, 1), date(2026, 6, 1)),
     ]
+
+
+def test_avwap_publication_readiness_hides_fetched_reused_missing_and_skipped_pins(
+    monkeypatch, daily_radar_db_session: Session,
+) -> None:
+    import json
+
+    from ai_stock_sentinel.daily_radar.readiness import read_readiness
+    from ai_stock_sentinel.phase1_avwap.provider import InsufficientListedHistory
+
+    db = daily_radar_db_session
+    day = date(2026, 6, 1)
+    private_pins = ("3035.TW", "6488.TWO", "2303.TW")
+    db.add(User(id=1, google_sub="owner", email="owner@example.com"))
+    db.flush()
+    db.add_all(UserWatchlist(user_id=1, symbol=s) for s in ("2330.TW", *private_pins))
+    db.add(DailyRadarPreparedRun(run_date=day, market="TW", selected_symbols=["2330.TW"],
+                                 universe=[], symbol_count=1))
+    db.commit()
+
+    class PartialProvider(FakePhase1AvwapDailyPriceProvider):
+        def fetch_history(self, symbol, *, start_date, end_date):
+            if symbol == "2303.TW":
+                raise InsufficientListedHistory("insufficient_listed_history")
+            bars = super().fetch_history(symbol, start_date=start_date, end_date=end_date)
+            return bars[:-1] if symbol == "6488.TWO" else bars
+
+    provider = PartialProvider()
+    client = _api_client(monkeypatch, db, phase1_avwap_provider=provider)
+    try:
+        for expected_field in ("fetched_symbols", "reused_symbols"):
+            response = client.post(
+                "/internal/daily-radar/refresh-avwap", json={"run_date": str(day), "market": "TW"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+            assert response.status_code == 200
+            report = read_readiness(db, run_date=day, scope="publication", include_optional_avwap=True)
+            assert report["requested_run_date"] == report["effective_run_date"] == str(day)
+            step = report["auxiliary"]["refresh-avwap"]
+            assert step["status"] == "completed"
+            assert step[expected_field] == response.json()[expected_field] == ["2330.TW"]
+            assert step["sentinel_symbol_count"] == 3
+            assert step["sentinel_missing_count"] == 1
+            assert step["sentinel_missing_reason_counts"] == {"daily_price_row_missing_for_data_date": 1}
+            report_json = json.dumps(report)
+            for symbol in private_pins:
+                assert symbol not in response.text
+                assert symbol not in report_json
+    finally:
+        _clear_daily_radar_api_overrides()
+
+    snapshots = {s.symbol: s for s in db.scalars(
+        select(Phase1AvwapSnapshot).where(Phase1AvwapSnapshot.data_date == day)
+    )}
+    assert snapshots["3035.TW"].freshness == "fresh"
+    assert [s for s, *_ in provider.calls].count("3035.TW") == 1
+    assert snapshots["6488.TWO"].missing_reason == "daily_price_row_missing_for_data_date"
+    assert snapshots["2303.TW"].missing_reason == "insufficient_listed_history"
+
+
+@pytest.mark.parametrize("endpoint", ["refresh-avwap", "run"])
+def test_avwap_only_reads_local_bars_for_extra_pins(monkeypatch, daily_radar_db_session, caplog, endpoint):
+    from ai_stock_sentinel.daily_radar.repository import get_latest_daily_radar_run
+    from ai_stock_sentinel.daily_radar.service import run_daily_radar
+
+    db = daily_radar_db_session
+    day = date(2026, 5, 29)
+    db.add(User(id=1, google_sub="user-1", email="user@example.com"))
+    db.flush()
+    db.add_all(UserWatchlist(user_id=1, symbol=s) for s in ("2330.TW", "6488.two"))
+    if endpoint == "refresh-avwap":
+        db.add(DailyRadarPreparedRun(run_date=day, market="TW", selected_symbols=["2330.TW"],
+                                     universe=[], symbol_count=1))
+    # Real scoring requires both markets for its turnover calendar. Keep the pin absent.
+    for i in range(60):
+        bar_day = day - timedelta(days=i + i // 5 * 2)
+        _persist_exploration_bar(db, "2330.TW", bar_day)
+        _persist_exploration_bar(db, "8299.TWO", bar_day)
+    raw = _persist_raw_data(db, record_date=day, technical=_technical_payload("2330.TW", day))
+    raw.institutional = {"institutional_flow": {
+        "three_party_net_shares": 1_000_000, "consecutive_positive_days": 3,
+        "flow_state": "buying", "net_flow_to_avg_volume": 0.5,
+    }, "data_dates": {"institutional_flow": str(day)}}
+    raw.fundamental = {"margin": {"margin_delta_pct": 1.0, "margin_to_volume": 0.1},
+                       "data_dates": {"margin": str(day)}}
+    db.commit()
+    fallback = FakePhase1AvwapDailyPriceProvider()
+    provider = ArchiveFirstDailyPriceProvider(db, fallback_provider=fallback, provider_mode="archive_first")
+    client = _api_client(monkeypatch, db, phase1_avwap_provider=provider,
+                         universe_provider=FakeUniverseProvider(same_day=[
+                             InstitutionalLeaderRow("2330.TW", 1, 91.0, actor="foreign", net_buy=1_000_000),
+                         ]),
+                         background_context_provider=BaselineZeroBackgroundChipContextProvider())
+    monkeypatch.setattr(run_router, "run_daily_radar", run_daily_radar)
+    try:
+        response = client.post(f"/internal/daily-radar/{endpoint}", json={"run_date": str(day), "market": "TW"},
+                               headers={"Authorization": "Bearer test-token"})
+    finally:
+        _clear_daily_radar_api_overrides()
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed", response.json().get("errors")
+    assert fallback.calls == []
+    snapshots = {s.symbol: s for s in db.scalars(select(Phase1AvwapSnapshot))}
+    assert snapshots["2330.TW"].freshness == "fresh"
+    assert snapshots["6488.TWO"].missing_reason == "daily_price_history_unavailable"
+    if endpoint == "refresh-avwap":
+        assert response.json()["missing_symbol_reasons"] == {}
+        assert "6488.TWO" not in response.text
+    else:
+        published = get_latest_daily_radar_run(db, market="TW")
+        assert published.run_date == day and published.id == response.json()["run_id"]
+        assert [candidate.symbol for candidate in published.candidates] == ["2330.TW"]
+        assert "missing_count=1" in caplog.text and "daily_price_history_unavailable" in caplog.text
+        assert "6488.TWO" not in caplog.text
+
+
+def test_avwap_pipeline_reports_counts_for_short_stale_and_unsupported_symbols(daily_radar_db_session, caplog):
+    db = daily_radar_db_session
+    day = date(2026, 6, 1)
+    db.add(User(id=1, google_sub="user-1", email="user@example.com"))
+    db.flush()
+    db.add_all(UserWatchlist(user_id=1, symbol=s) for s in ("6488.TWO", "2454.TW", "2317.TW"))
+    for i in range(60):
+        _persist_exploration_bar(db, "6488.TWO", day - timedelta(days=i + 1))
+        _persist_exploration_bar(db, "2317.TW", day - timedelta(days=i))
+        if i < 59:
+            _persist_exploration_bar(db, "2454.TW", day - timedelta(days=i))
+    db.commit()
+    fallback = FakePhase1AvwapDailyPriceProvider()
+    with caplog.at_level("INFO", logger=pipeline_support.__name__):
+        pipeline_support._refresh_phase1_avwap_for_daily_radar(
+            db, symbols=["AAPL"], run_date=day,
+            provider=ArchiveFirstDailyPriceProvider(db, fallback_provider=fallback, provider_mode="archive_first"))
+    assert fallback.calls == []
+    snapshots = {s.symbol: s for s in db.scalars(select(Phase1AvwapSnapshot))}
+    assert snapshots["2317.TW"].freshness == "fresh"
+    assert all(snapshots[s].missing_reason == "daily_price_history_unavailable" for s in ("6488.TWO", "2454.TW"))
+    assert "missing_count=2" in caplog.text and "'daily_price_history_unavailable': 2" in caplog.text
+    assert "skipped_count=1" in caplog.text and "'unsupported_phase1_avwap_market': 1" in caplog.text
+    assert not any(s in caplog.text for s in ("6488.TWO", "2454.TW", "2317.TW", "AAPL"))
+
+
+@pytest.mark.parametrize("stage", ["collect_phase1_avwap_refresh", "persist_phase1_avwap_refresh"])
+def test_optional_avwap_errors_do_not_log_pin_symbols(monkeypatch, daily_radar_db_session, caplog, stage):
+    def fail(*args):
+        raise RuntimeError("private symbol 6488.TWO")
+
+    monkeypatch.setattr(pipeline_support, stage, fail)
+    pipeline_support._refresh_phase1_avwap_for_daily_radar(
+        daily_radar_db_session, symbols=["6488.TWO"], run_date=date(2026, 6, 1),
+        provider=FakePhase1AvwapDailyPriceProvider())
+    assert "RuntimeError" in caplog.text and "6488.TWO" not in caplog.text
+
+
+@pytest.mark.parametrize("job", ["refresh-avwap", "repair-avwap-and-rescore"])
+def test_avwap_workflow_logs_reason_counts_without_pin_symbols(job):
+    import json
+    import subprocess
+    import yaml
+
+    workflow = yaml.safe_load((Path(__file__).parents[2] / ".github/workflows/daily-radar.yml").read_text())
+    script = next(step["run"] for step in workflow["jobs"][job]["steps"] if "run" in step)
+    avwap_script = script.split("/internal/daily-radar/refresh-avwap", 1)[-1]
+    jq_filter = avwap_script.split("jq -r '", 1)[1].split("'", 1)[0]
+    fixture = {
+        "missing_symbols": ["6488.TWO", "2454.TW"], "skipped_symbols": ["2317.TW"],
+        "missing_symbol_reasons": dict.fromkeys(["6488.TWO", "2454.TW"], "daily_price_history_unavailable"),
+        "skipped_symbol_reasons": {"2317.TW": "insufficient_listed_history"},
+        "detail": "6488.TWO",
+    }
+    output = subprocess.run(["jq", "-r", jq_filter], input=json.dumps(fixture),
+                            text=True, capture_output=True, check=True).stdout
+    assert not any(s in output for s in ("6488.TWO", "2454.TW", "2317.TW"))
+    assert 'missing_reason_counts: {"daily_price_history_unavailable":2}' in output
+    assert 'skipped_reason_counts: {"insufficient_listed_history":1}' in output
 
 
 def test_daily_radar_refresh_avwap_endpoint_reports_missing_symbol_reasons(

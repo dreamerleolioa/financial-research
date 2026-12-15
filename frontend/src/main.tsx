@@ -13,6 +13,7 @@ import { APP_BASE_URL, GOOGLE_CLIENT_ID } from "./lib/config.ts";
 const AnalyzePage = lazy(() => import("./pages/AnalyzePage.tsx"));
 const ActiveEtfPage = lazy(() => import("./pages/ActiveEtfPage.tsx"));
 const DailyRadarPage = lazy(() => import("./pages/DailyRadarPage.tsx"));
+const SentinelPage = lazy(() => import("./pages/SentinelPage.tsx"));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -74,6 +75,14 @@ createRoot(document.getElementById("root")!).render(
                   element={
                     <LazyRoute>
                       <DailyRadarPage />
+                    </LazyRoute>
+                  }
+                />
+                <Route
+                  path="/sentinel"
+                  element={
+                    <LazyRoute>
+                      <SentinelPage />
                     </LazyRoute>
                   }
                 />

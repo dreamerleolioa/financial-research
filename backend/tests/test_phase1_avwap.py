@@ -21,6 +21,7 @@ from ai_stock_sentinel.db.models import (
     DailyRadarCandidate,
     DailyRadarRun,
     Phase1AvwapSnapshot,
+    TaiwanDailyBar,
     User,
     UserPortfolio,
     UserWatchlist,
@@ -28,6 +29,7 @@ from ai_stock_sentinel.db.models import (
 from ai_stock_sentinel.db.session import Base
 from ai_stock_sentinel.phase1_avwap.calculator import DailyPriceBar, build_phase1_avwap_payload
 from ai_stock_sentinel.phase1_avwap.provider import (
+    ArchiveFirstDailyPriceProvider,
     DEFAULT_PHASE1_DATASET,
     DailyPriceHistoryResult,
     FINMIND_TAIWAN_STOCK_PRICE_DATASET,
@@ -46,7 +48,7 @@ from ai_stock_sentinel.phase1_avwap.service import (
     refresh_phase1_avwap_snapshots,
     refresh_phase1_avwap_snapshots_for_symbols,
 )
-from ai_stock_sentinel.phase1_avwap.universe import resolve_phase1_managed_universe
+from ai_stock_sentinel.phase1_avwap.universe import resolve_phase1_managed_universe, resolve_phase1_refresh_symbol_set
 
 
 @compiles(JSONB, "sqlite")
@@ -71,6 +73,7 @@ def db_session() -> Session:
             DailyRadarRun.__table__,
             DailyRadarCandidate.__table__,
             Phase1AvwapSnapshot.__table__,
+            TaiwanDailyBar.__table__,
         ],
     )
     with Session(engine) as session:
@@ -275,17 +278,56 @@ def test_build_phase1_avwap_payload_computes_daily_anchors_from_amount_over_volu
     assert payload["anchors"]["high_volume_60d"]["anchor_date"] == "2026-06-03"
 
 
-def test_resolve_phase1_managed_universe_uses_latest_daily_radar_only(
+def test_managed_universe_adds_only_own_active_pins_and_refresh_unions_active_users(
     db_session: Session,
 ) -> None:
     _seed_user_universe(db_session)
+    db_session.add_all([
+        User(id=2, google_sub="2", email="2@example.com"),
+        User(id=3, google_sub="3", email="3@example.com", is_active=False),
+        User(id=4, google_sub="4", email="4@example.com", deleted_at=datetime.now(timezone.utc)),
+    ])
+    db_session.flush()
+    db_session.add_all([
+        UserWatchlist(user_id=1, symbol="2330.TW"), UserWatchlist(user_id=1, symbol="AAPL"),
+        UserWatchlist(user_id=2, symbol="6488.two"), UserWatchlist(user_id=2, symbol="2454.TW"),
+        UserWatchlist(user_id=3, symbol="2303.TW"), UserWatchlist(user_id=4, symbol="3008.TW"),
+    ])
 
     universe = resolve_phase1_managed_universe(db_session, user_id=1, market="TW")
 
-    assert [item.symbol for item in universe] == ["2330.TW", "2317.TW"]
+    assert [item.symbol for item in universe] == ["2330.TW", "2317.TW", "2454.TW"]
     by_symbol = {item.symbol: item for item in universe}
-    assert by_symbol["2330.TW"].sources == ["daily_radar_candidate"]
+    assert by_symbol["2330.TW"].sources == ["daily_radar_candidate", "sentinel_watchlist"]
     assert by_symbol["2317.TW"].sources == ["daily_radar_candidate"]
+    assert by_symbol["2454.TW"].sources == ["sentinel_watchlist"]
+    assert resolve_phase1_managed_universe(db_session, user_id=1, market="US") == []
+    for user_id in (3, 4, 99, None):
+        assert [item.symbol for item in resolve_phase1_managed_universe(db_session, user_id=user_id)] == [
+            "2330.TW", "2317.TW"]
+    refresh = resolve_phase1_refresh_symbol_set(db_session, seed_symbols=["2330.tw", "MSFT"])
+    assert refresh.symbols == ["2330.TW", "2454.TW", "6488.TWO"]
+    assert refresh.sentinel_only_symbols == {"2454.TW", "6488.TWO"}
+    assert refresh.skipped_symbol_reasons == {"MSFT": "unsupported_phase1_avwap_market"}
+
+
+@pytest.mark.parametrize("mode", ["archive_first", "official_first", "remote_only", "yfinance_only"])
+def test_archive_only_scope_never_falls_back_or_leaks_to_selected_symbols(db_session, mode):
+    end = date(2026, 6, 5)
+    start = end - timedelta(days=120)
+    fallback = FakeDailyPriceProvider()
+    original = ArchiveFirstDailyPriceProvider(db_session, provider_mode=mode,
+        fallback_provider=fallback, archive_only_symbols=[" 2454.tw "])
+    scoped = original.for_archive_only_symbols([" 6488.two "])
+    scoped.prepare_fetch(["6488.TWO", "2454.TW", "2330.TW"], start_date=start, end_date=end)
+    for symbol in ("6488.TWO", "2454.TW"):
+        result = scoped.fetch_history_result(symbol, start_date=start, end_date=end)
+        assert (result.bars, result.source_provider, result.source_dataset) == (
+            [], "taiwan_daily_bars", "taiwan_market_daily_ohlcv")
+    assert fallback.calls == []
+    assert scoped.fetch_history("2330.TW", start_date=start, end_date=end) == _bars(end)
+    assert original.fetch_history("6488.TWO", start_date=start, end_date=end) == _bars(end)
+    assert fallback.calls == [("2330.TW", start, end), ("6488.TWO", start, end)]
 
 
 def test_refresh_phase1_avwap_snapshots_reuses_fresh_rows_before_fetching(
@@ -311,13 +353,17 @@ def test_refresh_phase1_avwap_snapshots_reuses_fresh_rows_before_fetching(
     )
 
     assert result.reused_symbols == ["2330.TW"]
-    assert result.fetched_symbols == ["2317.TW"]
+    assert result.fetched_symbols == ["2317.TW", "2454.TW"]
     assert result.missing_symbols == []
     assert provider.calls == [
         ("2317.TW", data_date - timedelta(days=30), data_date),
+        ("2454.TW", data_date - timedelta(days=30), data_date),
     ]
     rows = db_session.scalars(select(Phase1AvwapSnapshot).order_by(Phase1AvwapSnapshot.symbol)).all()
-    assert [row.symbol for row in rows] == ["2317.TW", "2330.TW"]
+    assert [row.symbol for row in rows] == ["2317.TW", "2330.TW", "2454.TW"]
+    assert read_phase1_observation_for_analyze(
+        db_session, user_id=1, symbol="2454.TW", data_date=data_date,
+    )["freshness"] == "fresh"
     assert rows[0].dataset == DEFAULT_PHASE1_DATASET
     assert rows[0].adjustment_mode == "unadjusted"
     assert rows[0].source_provider == "test"

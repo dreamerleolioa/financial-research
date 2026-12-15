@@ -17,6 +17,8 @@ def run(base_url, token, run_date, step):
     notify = step == "notify-discord"
     if notify and (webhook := os.getenv("DISCORD_WEBHOOK_URL", "").strip()):
         payload["webhook_url"] = webhook
+    if notify and (sentinel := os.getenv("DISCORD_SENTINEL_WEBHOOK_URL", "").strip()):
+        payload["sentinel_webhook_url"] = sentinel
     timeout = 30 if notify else 300
     try:
         with request_deadline(timeout):
@@ -30,6 +32,9 @@ def run(base_url, token, run_date, step):
     if notify:
         if status in ("sent", "already_sent"):
             print(f"Discord {run_date} {status}")
+            sentinel = result.get("sentinel")
+            if isinstance(sentinel, dict) and sentinel.get("status") == "failed":
+                print("::warning::Discord sentinel notification was not delivered.")
             return 0
         reason = result.get("reason")
         if status == "skipped" and reason in ("webhook_not_configured", "no_published_run", "delivery_in_progress"):

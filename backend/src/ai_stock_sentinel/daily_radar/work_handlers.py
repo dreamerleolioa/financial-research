@@ -406,16 +406,25 @@ class WorkHandlers:
         symbol = claim.scope['symbol']
         existing = get_phase1_avwap_snapshots(self.db, symbols=[symbol], data_date=claim.run_date).get(symbol)
         reusable = existing is not None and existing.freshness == 'fresh'
-        provider = ArchiveFirstDailyPriceProvider(self.db,
-            fallback_provider=TwseDailyPriceProvider(request_get=self.getter, month_fetch_workers=1))
+        archive_only = claim.scope.get('archive_only') is True
+        start_date = claim.run_date - timedelta(days=120)
         if not reusable:
-            provider.prepare_fetch([symbol], start_date=claim.run_date - timedelta(days=120), end_date=claim.run_date)
+            if archive_only:
+                provider = ArchiveFirstDailyPriceProvider(self.db, fallback_provider=None,
+                    provider_mode='official_only', archive_only_symbols=[symbol])
+            else:
+                provider = ArchiveFirstDailyPriceProvider(self.db,
+                    fallback_provider=TwseDailyPriceProvider(request_get=self.getter, month_fetch_workers=1))
+            provider.prepare_fetch([symbol], start_date=start_date, end_date=claim.run_date)
         self.db.rollback()
         history, terminal_error = None, None
-        if not reusable:
+        if not reusable and archive_only:
+            # Local evidence must neither reuse a remote snapshot nor reserve a provider gate.
+            history = provider.fetch_history_result(symbol, start_date=start_date, end_date=claim.run_date)
+        elif not reusable:
             def fetch():
                 try:
-                    result = provider.fetch_history_result(symbol, start_date=claim.run_date - timedelta(days=120), end_date=claim.run_date)
+                    result = provider.fetch_history_result(symbol, start_date=start_date, end_date=claim.run_date)
                 except InsufficientListedHistory as exc:
                     exc.local_budget_exhausted = True  # No host cooldown for proven local inapplicability.
                     raise
@@ -424,7 +433,7 @@ class WorkHandlers:
                 return value
             try:
                 value, _ = self.store.capture_operation(operation='avwap-history',
-                    params={'symbol': symbol, 'start_date': str(claim.run_date - timedelta(days=120)), 'end_date': str(claim.run_date)}, fetch=fetch)
+                    params={'symbol': symbol, 'start_date': str(start_date), 'end_date': str(claim.run_date)}, fetch=fetch)
                 history = DailyPriceHistoryResult(**(value | {'bars': [DailyPriceBar(**(bar | {'trade_date': date.fromisoformat(bar['trade_date'])})) for bar in value['bars']]}))
             except InsufficientListedHistory as exc:
                 terminal_error = exc
@@ -446,6 +455,8 @@ class WorkHandlers:
             update_daily_radar_prepared_step_status(db, row, step='refresh-avwap', status='failed' if missing_symbols else 'completed',
                 details={'required_for_scoring': False, 'missing_symbols': missing_symbols,
                          'not_applicable_symbols': not_applicable, 'symbol_count': len(row.selected_symbols)})
+            if archive_only and missing:
+                return {'state': 'terminal', 'reason': missing}
             return {'state': 'terminal' if terminal_error else 'waiting_provider' if missing else 'ready',
                     'reason': 'insufficient_listed_history' if terminal_error else missing}
         return Collected(apply)

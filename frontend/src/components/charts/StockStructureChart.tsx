@@ -18,13 +18,24 @@ interface Props {
 
 const light = {
   text: "#475569", grid: "#e2e8f0", up: "#dc2626", down: "#059669", close: "#2563eb",
-  ma20: "#0369a1", ma60: "#7c3aed", avwap: "#b45309", support: "#0f766e", stop: "#be123c", ceiling: "#c2410c",
+  ma20: "#0369a1", ma60: "#7c3aed", entryLow: "#0d9488", entryHigh: "#c026d3",
+  support: "#0d9488", avwap: "#d97706", stop: "#e11d48", ceiling: "#ea580c",
 };
 const dark: typeof light = {
   text: "#cbd5e1", grid: "#334155", up: "#fb7185", down: "#34d399", close: "#93c5fd",
-  ma20: "#38bdf8", ma60: "#c4b5fd", avwap: "#facc15", support: "#2dd4bf", stop: "#fda4af", ceiling: "#fdba74",
+  ma20: "#38bdf8", ma60: "#c4b5fd", entryLow: "#2dd4bf", entryHigh: "#e879f9",
+  support: "#2dd4bf", avwap: "#facc15", stop: "#fda4af", ceiling: "#fdba74",
 };
-type Level = { label: string; price: number; color: "avwap" | "support" | "stop" | "ceiling" };
+const linePriority = { avwap: 0, support: 1, entryLow: 2, entryHigh: 3, ceiling: 4, stop: 5 };
+type Level = { label: string; title: string; price: number; color: keyof typeof linePriority };
+const legendMarkers: Record<Level["color"], string> = {
+  entryLow: "h-2.5 w-2.5 rounded-full bg-teal-600 dark:bg-teal-400",
+  entryHigh: "h-2.5 w-2.5 rounded-sm rotate-45 bg-fuchsia-600 dark:bg-fuchsia-400",
+  support: "h-2 w-2 rounded-full bg-teal-600 dark:bg-teal-400",
+  avwap: "h-2 w-2 rounded-full bg-amber-600 dark:bg-yellow-400",
+  stop: "h-2 w-2 rounded-full bg-rose-600 dark:bg-rose-300",
+  ceiling: "h-2 w-2 rounded-full bg-orange-600 dark:bg-orange-300",
+};
 type Bar = {
   time: string;
   close: number;
@@ -66,13 +77,13 @@ function average(bars: Bar[], period: number) {
 
 function priceLevels({ plan, radarIndicators, symbol, observation, localAvwap }: Props) {
   const levels: Level[] = [];
-  function add(label: string, price: unknown, color: Level["color"]) {
-    if (positive(price)) levels.push({ label, price, color });
+  function add(label: string, price: unknown, color: Level["color"], title = label) {
+    if (positive(price)) levels.push({ label, title, price, color });
   }
-  add("觀察買區下緣", plan?.entry_low, "support");
-  add("觀察買區上緣", plan?.entry_high, "support");
+  add("觀察買區下緣", plan?.entry_low, "entryLow");
+  add("觀察買區上緣", plan?.entry_high, "entryHigh");
   add("硬性停損", plan?.stop_loss_price, "stop");
-  add("跳空勿追上限 +3.5%", plan?.chase_limit_price, "ceiling");
+  add("跳空勿追上限 +3.5%", plan?.chase_limit_price, "ceiling", "跳空勿追上限");
   add("支撐價", radarIndicators?.support_level, "support");
   add("壓力價", radarIndicators?.resistance_level, "ceiling");
 
@@ -88,6 +99,22 @@ function priceLevels({ plan, radarIndicators, symbol, observation, localAvwap }:
     if (anchor) add(`${label} AVWAP`, anchor.avwap, "avwap");
   }
   return levels;
+}
+
+function mergedPriceLines(levels: Level[]) {
+  // Keep legend order in the title, even when a later level sets the line style.
+  const lines = new Map<string, Level>();
+  for (const level of levels) {
+    const key = level.price.toFixed(2);
+    const previous = lines.get(key);
+    if (!previous) {
+      lines.set(key, level);
+      continue;
+    }
+    const priority = linePriority[level.color] > linePriority[previous.color] ? level : previous;
+    lines.set(key, { ...priority, title: `${previous.title} · ${level.title}` });
+  }
+  return [...lines.values()];
 }
 
 function buildChartData(props: Props) {
@@ -167,10 +194,11 @@ function PricePlot({ data }: { data: ChartData }) {
       series.setData(points);
       return { series, color };
     });
-    const lines = levels.map(({ price, color }) => ({
+    const lines = mergedPriceLines(levels).map(({ price, color, title }) => ({
       line: prices.createPriceLine({
-        price, lineWidth: 1, lineStyle: color === "avwap" ? LineStyle.Dotted : LineStyle.Dashed,
-        axisLabelVisible: false,
+        price, title, axisLabelVisible: true, lineWidth: 1,
+        lineStyle: color === "avwap" ? LineStyle.Dotted
+          : color === "entryHigh" ? LineStyle.LargeDashed : LineStyle.Dashed,
       }),
       color,
     }));
@@ -257,10 +285,7 @@ export const StockStructureChart = memo(function StockStructureChart(props: Prop
         ))}
         {levels.map(({ label, price, color }) => (
           <li key={label} className="flex max-w-full flex-wrap items-center gap-x-1.5 rounded-md bg-card-hover px-2 py-1">
-            <span className={`h-2 w-2 rounded-full ${{
-              avwap: "bg-amber-700 dark:bg-yellow-400", support: "bg-teal-700 dark:bg-teal-400",
-              stop: "bg-rose-700 dark:bg-rose-300", ceiling: "bg-orange-700 dark:bg-orange-300",
-            }[color]}`} />
+            <span className={legendMarkers[color]} />
             {label} <strong className="font-semibold text-text-primary">{price}</strong>
           </li>
         ))}

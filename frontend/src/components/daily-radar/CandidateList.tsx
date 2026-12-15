@@ -1,4 +1,5 @@
 import type { DailyRadarCandidate } from "../../lib/dailyRadarTypes";
+import { PinSentinelButton } from "../sentinel/PinSentinelButton";
 import {
   formatBucketLabel,
   type CandidateRiskBadge,
@@ -137,7 +138,7 @@ function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & 
     .map(reason => reason.replace(/。$/, "")).join(" · ");
   return (
     <article data-daily-radar-candidate={candidate.symbol}
-      className="grid min-w-0 gap-3 px-4 py-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_auto] lg:items-center">
+      className="grid min-w-0 gap-3 px-4 py-4 lg:grid-cols-[14rem_minmax(0,1fr)_13rem] lg:items-center">
       <div className="min-w-0">
         <button type="button" aria-haspopup="dialog" onClick={() => onSelectCandidate(candidate)}
           className="flex min-h-10 max-w-full flex-wrap items-baseline gap-x-2 text-left">
@@ -162,13 +163,16 @@ function CandidateRow({ candidate, rank, onSelectCandidate }: RankedCandidate & 
         <p className="mt-1.5 text-sm font-medium text-text-primary">{reasons || getBucketResearchThesis(candidate.primary_bucket)}</p>
         <p className="mt-1 text-xs leading-relaxed text-text-muted">{getCandidateTrackingSummary(candidate)}</p>
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 lg:max-w-44 lg:flex-col lg:items-end">
-        <div className="flex flex-wrap gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 lg:flex-col lg:items-end">
+        <div className="flex flex-wrap gap-1 lg:justify-end">
           {riskBadges.length ? riskBadges.map(risk => <RiskBadge key={risk.text} risk={risk} />)
             : <span className="text-xs text-text-faint">未觸發明確風險</span>}
         </div>
-        <button type="button" aria-haspopup="dialog" className="ui-button-secondary min-h-10 px-3 text-xs"
-          onClick={() => onSelectCandidate(candidate)}>查看細節</button>
+        <div className="flex min-w-0 flex-wrap items-start gap-2 lg:justify-end">
+          <PinSentinelButton symbol={candidate.symbol} compact />
+          <button type="button" aria-haspopup="dialog" className="ui-button-secondary min-h-10 px-3 text-xs"
+            onClick={() => onSelectCandidate(candidate)}>查看細節</button>
+        </div>
       </div>
     </article>
   );

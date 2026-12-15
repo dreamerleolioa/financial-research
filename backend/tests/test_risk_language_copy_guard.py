@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parents[2]
 PRIMARY_SURFACE_FILES = [
     ROOT / "frontend/src/pages/DailyRadarPage.tsx",
     ROOT / "frontend/src/pages/AnalyzePage.tsx",
+    ROOT / "frontend/src/pages/SentinelPage.tsx",
     *sorted((ROOT / "frontend/src/components/daily-radar").glob("*.tsx")),
+    *sorted((ROOT / "frontend/src/components/sentinel").glob("*.tsx")),
     ROOT / "frontend/src/components/charts/StockStructureChart.tsx",
     ROOT / "frontend/src/lib/redTeamPrompt.ts",
     ROOT / "frontend/src/features/daily-radar/presentation.ts",

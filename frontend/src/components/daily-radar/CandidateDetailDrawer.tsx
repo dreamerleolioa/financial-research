@@ -31,6 +31,7 @@ import {
 import { PriceMapBar } from "./PriceMapBar";
 import { StockStructureChart } from "../charts/StockStructureChart";
 import { CandidateResearchCard } from "./CandidateList";
+import { PinSentinelButton } from "../sentinel/PinSentinelButton";
 
 function TraceValueList({
   payload,
@@ -346,25 +347,25 @@ export function DailyRadarDetailDrawer({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="sticky top-0 z-10 border-b border-border-subtle bg-surface-raised px-5 py-4">
-          <div className="flex items-start justify-between gap-4">
-            <div className="min-w-0">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+            <div className="col-start-1 col-end-3 row-start-1 min-w-0 pr-12">
               <p className="text-xs font-semibold uppercase tracking-wide text-text-faint">候選追蹤細節</p>
               <h2 id={titleId} className="mt-1 text-xl font-semibold text-text-primary">
                 {getCandidateDisplayTitle(candidate)}
               </h2>
               <p className="mt-1 text-sm text-text-muted">追溯本次列入觀察清單的規則與資料輸入。</p>
-              <Link
-                to={`/analyze?symbol=${encodeURIComponent(candidate.symbol)}`}
-                className="ui-button-secondary mt-3 min-h-10 px-3 text-xs"
-              >
-                前往單股完整分析
-              </Link>
             </div>
+            <Link
+              to={`/analyze?symbol=${encodeURIComponent(candidate.symbol)}`}
+              className="ui-button-secondary col-start-1 row-start-2 justify-self-start px-3 text-xs"
+            >
+              前往單股完整分析
+            </Link>
             <button
               type="button"
               ref={closeButtonRef}
               onClick={onClose}
-              className="ui-icon-button shrink-0 border border-border bg-surface-raised"
+              className="ui-icon-button col-start-2 row-start-1 justify-self-end border border-border bg-surface-raised"
               aria-label="關閉候選追蹤細節"
             >
               <svg
@@ -381,6 +382,7 @@ export function DailyRadarDetailDrawer({
                 />
               </svg>
             </button>
+            <PinSentinelButton symbol={candidate.symbol} compact className="col-start-2 row-start-2 max-w-32" />
           </div>
         </div>
 

@@ -1,7 +1,7 @@
 # Daily Stock Radar MVP 規格
 
 > 類型：長期產品介面規格
-> 日期：2026-12-14
+> 日期：2026-12-15
 > 狀態：Draft v0.1
 > 定位：每日收盤後產生隔日觀察清單，協助使用者找到值得追蹤的技術與籌碼 setup，而不是給出交易建議。
 
@@ -134,7 +134,7 @@ flowchart TD
 | Legacy TWSE RWD institutional reports | `TWT38U` / `TWT44U` provider 與舊 `same_day_institutional` / `recent_accumulation` prepared payload 只保留相容讀取與測試，不再是 live `prepare-universe` 的資料源。 |
 | TWSE/TPEX institutional flow archive | `T86` 與 `3itrade_hedge` parser 必須驗證市場、交易日、欄位位置、官方宣告列數、重複代號與數字格式，成功後才可寫入 `completed` snapshot。相同市場／日期／dataset 重抓時以同一交易更新 snapshot 並重建 flow rows，避免官方更正後殘留舊列。17:30 workflow 同時要求 TW/TWO 成功；部分成功會保留可重用 snapshot 並回報 safe per-market error，但 `prepare-universe` 仍 fail closed。Live universe 只讀 completed archive，並在 repository 邊界再次驗證 snapshot metadata、子資料市場／日期／dataset／symbol 身份、實際 flow row count，以及依完整內容重算的 payload hash。手動 archive backfill 限制最多 11 個含首尾 calendar days、拒絕未來日期、逐日 commit；完整且通過 integrity check 的日期直接重用，損壞 snapshot 重抓修復，週末與官方休市日不呼叫法人報表 provider。 |
 | TWSE/TPEX official market bars | 台灣時間 17:45 以兩個 market-wide request 歸檔當日未還原 OHLCV；手動 backfill 最多 180 個 calendar days。未還原資料供 AVWAP 與基本面季末價格使用，不得直接取代 adjusted technical history。 |
-| Archive-first Phase 1 Daily AVWAP | 正式 `refresh-avwap` 使用本次 prepared selected symbols。獨立 `DAILY_RADAR_AVWAP_PROVIDER_MODE=archive_first` 先讀官方未還原歸檔；至少 60 根有效、無重複日期且同日 final 的日 K，並檢查最近已知歸檔交易日缺口。歸檔不足時 `.TW` 使用 TWSE `STOCK_DAY`，每個 symbol 最多 2 路月份請求；明確 403 停止當次 refresh 後續 TWSE 請求，以 FinMind 取得完整窗口，`.TWO` 原有 FinMind 路徑保留。每次 refresh 重設拒絕狀態，保存實際來源與 403 trace；估算成交額仍明確標示。來源不足或錯誤維持 missing；此 optional evidence 不阻擋 scoring。 |
+| Archive-first Phase 1 Daily AVWAP | 正式 `refresh-avwap` 使用本次 prepared selected symbols 與活躍帳號的台股釘選。獨立 `DAILY_RADAR_AVWAP_PROVIDER_MODE=archive_first` 先讀官方未還原歸檔；至少 60 根有效、無重複日期且同日 final 的日 K，並檢查最近已知歸檔交易日缺口。歸檔不足時 `.TW` 使用 TWSE `STOCK_DAY`，每個 symbol 最多 2 路月份請求；明確 403 停止當次 refresh 後續 TWSE 請求，以 FinMind 取得完整窗口，`.TWO` 原有 FinMind 路徑保留。每次 refresh 重設拒絕狀態，保存實際來源與 403 trace；估算成交額仍明確標示。來源不足或錯誤維持 missing；此 optional evidence 不阻擋 scoring。 |
 | adjusted selected-symbol technical OHLCV | 一般排程於 21:30 融資融券成功後執行，22:30 保留補跑。正常路徑使用 yfinance adjusted OHLCV；固定窗口與一次不指定 end 的補抓仍落後時，依每次 `run_date` 自動備援。僅對有同日 final 官方行情的標的，先以一次 `auto_adjust=False, repair=False, actions=True` 原始回應驗證 Yahoo 的 `Adj Close / Close` 因子，依據不足才嘗試一次 `repair=True`；歷史缺值核對共用同次原始回應：完整舊歷史還原價格必須一致，當日開盤價格單位必須與官方一致，因子須與前一筆及當日股利事件相容，且官方 OHLCV 必須有效，才以官方 final OHLC 乘上因子，搭配官方成交量追加當日資料。Yahoo 盤中最後成交不能代替正式收盤。僅追加 `run_date`，裁切未來資料、保留原歷史值並記錄 `technical.source_provenance` 的當日行情、歷史與還原因子來源；核對、重建或資料完整性檢查失敗仍不標為 final。官方未還原資料不直接混入 adjusted history。未來若新增 adjusted archive，仍須至少 60 根且最新日等於 `run_date` 才能切換。 |
 | managed final raw data | 在還原日線後補近期一般分析的 final raw rows，近 30 日去重最多 250 檔。晚間結算不以此步成功作為評分前提。 |
 | 市場指數與廣度 | yfinance 取得 `TAIEX` / `^TWII` 主基準，櫃買中心 `inx` 供應 `TPEX`。廣度直接查本地 `taiwan_daily_bars`，不逐檔發送外部請求。 |
@@ -563,6 +563,8 @@ React 前端 Daily Radar 頁定位為投資候選池，協助尋找與排序值�
 
 ### 11.2 互動原則
 
+Wave 2 在候選清單及明細抽屜提供一鍵釘選與移除。每人最多 20 檔，透過 `GET /sentinel`、`POST /sentinel`、`DELETE /sentinel/{symbol}` 同步。釘選不改變雷達排序。`/sentinel` 頁合併顯示每檔命中的全部風險警報，包括收盤低於 MA20、跌破當日新鮮的 60 日低點或大量 AVWAP、三大法人淨賣超達當日成交量 5% 及 Wave 1 個股排雷紅燈。排除 `breakout_20d` 錨點和大盤共通警示。
+
 主清單與抽屜研究卡合併 `risk_labels` 及 `score_breakdown.risk_penalties` 的已知排雷規則，按顯示文字去重。即使沒有一般風險標籤，本業虧損或營收重摔的扣分仍以紅色「本業或營收警訊」顯示。
 
 Wave 1 的 `StockStructureChart` 位於抽屜價位座標條下方。目前 `input_snapshot.replay_input.record.price_history` 只存日期與收盤價，抽屜依既有快照顯示歷史收盤折線。資料足夠時疊加 MA20／60、`phase1_avwap_context` 中新鮮可用的 AVWAP 與 `indicators` 的支撐壓力線。少於兩筆有效日線時保留關鍵價位文字。只有快照提供完整開高低收時才畫日 K，缺量的日期不補零。使用者可前往單股完整分析查看日 K 與量能。
@@ -590,11 +592,13 @@ Wave 1 的 `StockStructureChart` 位於抽屜價位座標條下方。目前 `inp
 3. Workflow 一般 step 先呼叫 `/internal/daily-radar/market-session`。週末、國定假日、颱風停市等明確 closed 結果會讓 scheduled pipeline 與一般手動 step skip；provider 異常或無法判斷時 fail closed。手動 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` 是 maintenance exceptions，可在目前 `run_date` 休市時依明確歷史日期執行；replay 的完整 JSON response 以 14 日 GitHub artifact 保存，即使 calibration gate 因資料不足失敗仍可下載診斷。
 4. 開市時 Action 才以分段 schedule 呼叫正式後端 internal endpoints，所有 step 都明確傳入同一個 intended `run_date`。排程為 17:30 `refresh-institutional-flows`、17:45 `refresh-market-bars`、18:00 `prepare-universe`、19:00 `refresh-avwap`、20:00 `refresh-lending`。21:30 `refresh-full-margin` 成功後由 `evening-close-and-publish` 接續 `refresh-ohlcv` → `refresh-managed-raw-data`（失敗仍繼續）→ `refresh-market-context` → `run-scoring` → 發布就緒檢查。另保留 22:30 `refresh-raw-data`、23:30 `refresh-market-context` 與隔日 00:30 `run-scoring` 作為補跑。
 5. 核心刷新步驟共用 `daily_radar_prepared_runs` 中的選股結果，不得重選。AVWAP 快照限支援的上市、上櫃股票，只保存市場證據。
+   - Wave 2 的 `phase1_avwap` 在 `refresh-avwap` 與佇列的 AVWAP 工作合併所有活躍、未刪除帳號的台股釘選。額外標的缺資料不阻擋雷達發布，也不擴大借券、融資融券或評分範圍。`/analyze` 僅額外讀取本人釘選的快照。
 6. `run-scoring` 只讀 DB cache/snapshot；若 institutional-flow archive、lending、full-margin、OHLCV、market context 任一步未完成，回 `409` 並拒絕發佈 candidate。AVWAP 是 optional evidence step，失敗時不阻塞 scoring，但 `phase1_avwap_context` 必須保留 `freshness = missing` 與具體 `missing_reason`。
 7. 台灣時間週二至週六 07:00 對前一個 intended trading date 依序補修 `refresh-full-margin`、`refresh-ohlcv`、`refresh-avwap`；full margin 與 OHLCV 完成後才呼叫 `run-scoring`。無論前段 HTTP、payload 或 scoring 是否成功，都繼續執行獨立的 `refresh-managed-raw-data`。任一步仍不完整時 repair monitor 維持失敗，不能以後續成功覆蓋前段錯誤；public read 透過同日期最新完成 run 看到補齊後版本。
    - `DAILY_RADAR_RELIABILITY_ENABLED=true` 時改用持久化佇列。`jobs.py` 的同日門檻為 21:15 `full-margin`、21:20 `ohlcv`、21:25 `managed-raw` 與 `market-context`、21:30 `scoring`。這些時間表示最早可執行時間，仍須符合資料依賴。每半小時可續跑已登記的工作。
    - 21:30、00:30、07:00 的發布流程及手動評分／補修可呼叫 `POST /internal/daily-radar/notify-discord`。07:00 的 `repair-avwap-and-rescore` 將 `stale_data` 視為評分步驟完成，只有評分回傳 `completed` 且交易日與台股市場相符時才嘗試通知。AVWAP 或 managed raw data 補修失敗時仍可通知，監控仍回報失敗。
    - Discord 僅推播指定市場、交易日的最新 `completed` 公開版本。若最新公開版本為 `stale_data`，不回退至舊版本。同日重跑即使產生新 `run_id`，摘要與上次送達的內容相同就不重發，除非指定 `force=true`。未設定 webhook 或推送失敗均不回滾發布。
+   - 公開摘要已送達後，另依 `DISCORD_SENTINEL_OWNER_USER_ID` 或 `DISCORD_SENTINEL_OWNER_EMAIL` 發送單一擁有者的哨兵摘要。專用 `DISCORD_SENTINEL_WEBHOOK_URL` 未設時會送往原頻道。兩則摘要獨立去重。
    - 台股退榜且缺少當日有效技術資料時，追蹤摘要可用本地已定稿、未還原日線補算。個股必須涵蓋含當日的最近 21 個市場交易日，收盤價與成交量有效，且相鄰收盤跳動均小於 25%。MA20 取最新 20 日，前高與平均量取當日以前 20 日，均量大於零才計算量比。歷史不足時仍可依當日行情及法人資料判斷收黑與轉賣。
    - 摘要包含市場狀態、可用廣度與當日入選 Top 5。優先列出 `new`、`upgraded`，再依分數由高到低、代號由小到大排序，附類別、收盤、MA20 或前低以及風險。另取前 5 個公開交易日各日按分數排名的 Top 10，按股票去重。初篩失效、跌破 MA20、法人轉賣達成交量 5% 或退榜走弱優先於帶量突破前高（量比至少 1.2）與評分升級，轉強／轉弱各最多 5 檔。
 8. 前端 `GET /daily-radar/latest` 顯示最新完成版本。
@@ -673,7 +677,7 @@ GET 會依市場、查詢日、樣本期間、回應版本及來源資料指紋�
 | Idempotency | 同一 `run_date` 重跑需覆寫或建立新版本，策略需明確 |
 | Observability | 保存 universe count、prefilter count、candidate count、錯誤摘要 |
 | Partial failure | 單一資料源失敗不得讓全流程無聲失敗，需標示 data gap |
-| Request budget | TWSE `T86` / TPEX `3itrade_hedge` 各用一次 market-level 查詢歸檔法人日報，live universe 只讀 archive 並建立四條分法人 tracks；selected symbols capped 250；AVWAP / lending / full margin 拆成不同小時；正式 AVWAP refresh 使用本次 prepared selected symbols；先讀有效官方未還原歸檔，不足時上市 `.TW` 走 TWSE `STOCK_DAY`（每檔最多 2 路月份請求），明確 403 會停止當次 refresh 後續 TWSE 請求並切至 FinMind 完整窗口；上櫃 `.TWO` 由 FinMind 補取，非支援 symbol 只記 skipped reason；lending / full-margin 只對 selected symbols refresh 並重用同日 fresh cache；yfinance 只對缺少 final row 或 candidate/replay 必要資料的 selected symbols 做一次 batch download，並回寫 prepared universe 技術面 tracks；台股大盤使用 `TAIEX` 及官方 `TPEX`，廣度讀本地歸檔；weekly major holders 由週頻背景 endpoint 更新 cache |
+| Request budget | TWSE `T86` / TPEX `3itrade_hedge` 各用一次 market-level 查詢歸檔法人日報，live universe 只讀 archive 並建立四條分法人 tracks；selected symbols capped 250；AVWAP / lending / full margin 拆成不同小時；正式 AVWAP refresh 使用本次 prepared selected symbols 與活躍帳號的台股釘選；先讀有效官方未還原歸檔，不足時上市 `.TW` 走 TWSE `STOCK_DAY`（每檔最多 2 路月份請求），明確 403 會停止當次 refresh 後續 TWSE 請求並切至 FinMind 完整窗口；上櫃 `.TWO` 由 FinMind 補取，非支援 symbol 只記 skipped reason；lending / full-margin 只對 selected symbols refresh 並重用同日 fresh cache；yfinance 只對缺少 final row 或 candidate/replay 必要資料的 selected symbols 做一次 batch download，並回寫 prepared universe 技術面 tracks；台股大盤使用 `TAIEX` 及官方 `TPEX`，廣度讀本地歸檔；weekly major holders 由週頻背景 endpoint 更新 cache |
 | Stale guard | 若核心資料日期過舊，run status 應標示 `stale_data` |
 | Required-step failure | Daily Radar 正式分段 pipeline 對 institutional-flow archive、lending、full margin、OHLCV、market context refresh step 採 fail-closed；任一步不是 `completed` 時 `run-scoring` 回 `409`，不持久化 candidates。AVWAP 是 optional evidence step，非 completed business status 會在 workflow log 顯示 missing symbols / missing reasons，candidate detail 以 missing caveat 呈現；獨立 chip-context workflow 對非 completed 業務狀態 fail job 以利監控 |
 | Background labels | `background_context_labels` 只描述背景脈絡與資料完整度，不作為 score driver、交易 action 或 portfolio recommendation |
