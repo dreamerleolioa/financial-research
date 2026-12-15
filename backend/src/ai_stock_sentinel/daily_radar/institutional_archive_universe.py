@@ -120,10 +120,18 @@ def build_segmented_institutional_tracks(
         trade_date: archive_window[trade_date]
         for trade_date in selected_dates
     }
+    # The recent tracks require at least two days and are rank-limited. Absence
+    # from them cannot prove a one-day streak. Use the previous report directly.
+    previous = {
+        row.symbol: row
+        for day, rows in rows_by_date.items() if day < run_date and _next_weekday(day) == run_date
+        for row in rows if row.row_origin == "reported"
+    }
     return {
         "foreign_same_day": tuple(
             _rank_same_day_actor(
                 rows_by_date[run_date],
+                previous=previous,
                 actor="foreign",
                 track="foreign_same_day",
             )
@@ -131,6 +139,7 @@ def build_segmented_institutional_tracks(
         "trust_same_day": tuple(
             _rank_same_day_actor(
                 rows_by_date[run_date],
+                previous=previous,
                 actor="trust",
                 track="trust_same_day",
             )
@@ -163,6 +172,7 @@ def build_segmented_institutional_tracks(
 def _rank_same_day_actor(
     rows: Sequence[InstitutionalFlowRow],
     *,
+    previous: Mapping[str, InstitutionalFlowRow],
     actor: str,
     track: SegmentedInstitutionalUniverseTrack,
 ) -> list[InstitutionalLeaderRow]:
@@ -172,6 +182,13 @@ def _rank_same_day_actor(
         if _actor_net_shares(row, actor) > 0
     ]
     scored.sort(key=lambda item: (-item[1], item[0].symbol))
+    # Check both actors before either track is truncated to its selection limit.
+    first_day = {
+        row.symbol for row, _ in scored
+        if (prior := previous.get(row.symbol)) is not None
+        and (row.foreign_net_shares <= 0 or prior.foreign_net_shares <= 0)
+        and (row.investment_trust_net_shares <= 0 or prior.investment_trust_net_shares <= 0)
+    }
     return [
         InstitutionalLeaderRow(
             symbol=row.symbol,
@@ -179,7 +196,11 @@ def _rank_same_day_actor(
             score=float(net_shares),
             actor=actor,
             net_buy=float(net_shares),
-            source_dates=(row.trade_date.isoformat(),),
+            consecutive_buy_days=1 if row.symbol in first_day else None,
+            source_dates=(
+                (previous[row.symbol].trade_date.isoformat(), row.trade_date.isoformat())
+                if row.symbol in first_day else (row.trade_date.isoformat(),)
+            ),
             flow_state="same_day_net_buy",
             bucket_hints=(track,),
         )

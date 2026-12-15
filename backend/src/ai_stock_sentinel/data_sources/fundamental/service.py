@@ -19,6 +19,7 @@ from ai_stock_sentinel.data_sources.fundamental.mops_provider import MopsHistori
 from ai_stock_sentinel.data_sources.fundamental.normalizers import (
     normalize_finmind_dividend_rows,
     normalize_finmind_statement_rows,
+    normalize_official_monthly_revenue_rows,
     normalize_official_statement_rows,
     normalize_tpex_ex_dividend_payload,
     normalize_twse_dividend_rows,
@@ -33,6 +34,7 @@ from ai_stock_sentinel.data_sources.fundamental.repository import (
     store_dividend_events,
     preview_fundamental_periods,
     store_fundamental_periods,
+    store_monthly_revenue,
 )
 from ai_stock_sentinel.data_sources.official_http import official_request_get
 from ai_stock_sentinel.db.models import (
@@ -46,6 +48,8 @@ from ai_stock_sentinel.db.models import (
 OFFICIAL_STATEMENT_SCHEMAS = ("basi", "bd", "ci", "fh", "ins", "mim")
 TWSE_STATEMENT_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_{schema}"
 TPEX_STATEMENT_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap06_O_{schema}"
+TWSE_MONTHLY_REVENUE_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+TPEX_MONTHLY_REVENUE_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
 TWSE_DIVIDEND_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap45_L"
 TPEX_EX_DIVIDEND_URL = "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ"
 
@@ -88,6 +92,8 @@ def refresh_official_fundamentals(
         datasets.append((f"TPEX_{schema}", TPEX_STATEMENT_URL.format(schema=schema), "TWO", schema))
     datasets.extend(
         [
+            ("TWSE_monthly_revenue", TWSE_MONTHLY_REVENUE_URL, "TW", None),
+            ("TPEX_monthly_revenue", TPEX_MONTHLY_REVENUE_URL, "TWO", None),
             ("TWSE_dividend", TWSE_DIVIDEND_URL, None, None),
             ("TPEX_ex_dividend", TPEX_EX_DIVIDEND_URL, None, None),
         ]
@@ -109,6 +115,7 @@ def refresh_official_fundamentals(
                 if market is not None and _is_official_statement_placeholder(
                     payload,
                     market=market,
+                    monthly_revenue=schema is None,
                 ):
                     skipped_datasets.append(name)
                     continue
@@ -389,9 +396,14 @@ def _store_official_dataset(
     schema: str | None,
     payload: Any,
 ) -> int:
-    if market is not None and schema is not None:
+    if market is not None:
         if not _is_row_sequence(payload):
             raise ValueError("response is not a row list")
+        if schema is None:
+            revenues = normalize_official_monthly_revenue_rows(payload, market=market, source_dataset=name)
+            if not revenues:
+                raise ValueError("normalized dataset is empty")
+            return store_monthly_revenue(session, revenues, observed_date=today_taipei())
         periods = normalize_official_statement_rows(
             payload,
             market=market,
@@ -420,20 +432,24 @@ def _is_row_sequence(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
 
 
-def _is_official_statement_placeholder(payload: Any, *, market: str) -> bool:
+def _is_official_statement_placeholder(payload: Any, *, market: str, monthly_revenue: bool = False) -> bool:
     if market not in {"TW", "TWO"} or not _is_row_sequence(payload) or not payload:
         return False
 
+    contracts = (
+        (({"出表日期", "資料年月", "公司代號"}, "出表日期"),)
+        if monthly_revenue else (
+            ({"出表日期", "年度", "季別", "公司代號"}, "出表日期"),
+            ({"Date", "Year", "Season", "SecuritiesCompanyCode"}, "Date"),
+        )
+    )
     for row in payload:
         if not isinstance(row, Mapping):
             return False
         contract = next(
             (
                 (required_fields, report_date_field)
-                for required_fields, report_date_field in (
-                    ({"出表日期", "年度", "季別", "公司代號"}, "出表日期"),
-                    ({"Date", "Year", "Season", "SecuritiesCompanyCode"}, "Date"),
-                )
+                for required_fields, report_date_field in contracts
                 if required_fields.issubset(row)
             ),
             None,

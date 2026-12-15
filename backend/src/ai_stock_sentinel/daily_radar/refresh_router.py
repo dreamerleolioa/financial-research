@@ -43,6 +43,7 @@ from ai_stock_sentinel.daily_radar.market_bar_service import refresh_taiwan_mark
 from ai_stock_sentinel.daily_radar.market_context import (
     MarketIndexContextProvider,
     market_context_refresh_error,
+    with_taiwan_market_breadth,
 )
 from ai_stock_sentinel.daily_radar.pipeline_support import (
     _capped_daily_radar_universe,
@@ -615,6 +616,9 @@ def persist_market_context(db, *, request, run_date, market_context, commit=True
     errors = [] if status == "completed" else [error]
     records_written = 0 if reused_existing_context else 1
     if not reused_existing_context:
+        market_context = with_taiwan_market_breadth(
+            db, market_context, run_date=run_date, market=request.market,
+        )
         update_daily_radar_prepared_market_context(
             db,
             prepared,

@@ -1,7 +1,7 @@
 # Daily Stock Radar MVP 規格
 
 > 類型：長期產品介面規格
-> 日期：2026-06-24
+> 日期：2026-12-14
 > 狀態：Draft v0.1
 > 定位：每日收盤後產生隔日觀察清單，協助使用者找到值得追蹤的技術與籌碼 setup，而不是給出交易建議。
 
@@ -18,7 +18,7 @@
 | 持久化 | 需要保存每日候選清單、歷史排名、冷卻狀態與解釋依據 |
 | API | 需要批次掃描、查詢清單、查詢單股雷達紀錄等端點 |
 | UI | 需要雷達頁、bucket 分類、風險標籤、重複出現提示與細節抽屜 |
-| 排程與運維 | 需要 GitHub Actions 於收盤後呼叫 Zeabur 內部端點 |
+| 排程與運維 | 需要 GitHub Actions 於收盤後呼叫 Cloud Run 內部端點 |
 
 本文件是 Daily Stock Radar MVP 的單一事實來源。若後續 API 或資料庫欄位落地，相關契約可再同步到 `backend-api-technical-spec.md`。
 
@@ -51,7 +51,7 @@ Daily Radar 的任務是找出「明天值得放進觀察清單的 setup」，�
 
 ### 2.3 週頻大戶持股資料
 
-TDCC 保持每週一次更新。v3.0 只比較截至 `run_date` 可見的最近兩個不同週報日期，保留兩期日期。最新一期超過 14 天或缺前期可比數值時，不以持股增減計分。
+TDCC 保持每週一次更新。v3.1 只比較截至 `run_date` 可見的最近兩個不同週報日期，保留兩期日期。最新一期超過 14 天或缺前期可比數值時，不以持股增減計分。
 
 ---
 
@@ -66,7 +66,7 @@ TDCC 保持每週一次更新。v3.0 只比較截至 `run_date` 可見的最近�
 | 法人買賣超 | TWSE `T86` / TPEX `3itrade_hedge` archive | 外資、投信分開判斷當日買超與近期連續累積；每條軌道保留 actor、rank、淨買超、來源日期與 streak trace |
 | 市場級法人日報歸檔 | TWSE `T86` / TPEX `3itrade_hedge` | 逐市場、逐交易日保存完整報表快照與外資／投信／自營商分列淨買賣超；17:30 refresh 必須先完成 TW/TWO，18:00 `prepare-universe` 才可從 archive 建立上市櫃共同 universe |
 | 融資融券 | Minimal margin summary / future full margin context | 散戶追價、融資風險、軋空或籌碼壓力觀察；目前 live run 不宣稱完整融資融券已取得 |
-| 大盤指數 | 加權指數或等價 market index OHLCV | 市場風險濾網與相對強弱基準 |
+| 大盤指數與廣度 | 加權指數、櫃買指數、全市場均線廣度與騰落比 | 指數與廣度背離濾網，相對強弱以 `TAIEX` 為基準 |
 | 本地選股資料 | 官方 EPS、主動式 ETF 相鄰持股快照、TDCC、借券、日頻 AVWAP、官方行情與產業分類 | 虧損排除、交叉確認及風險扣分，見第 5、7 節 |
 
 ### 3.2 明確延後
@@ -105,7 +105,7 @@ flowchart TD
     F --> S[批次讀取本地選股訊號並凍結評分輸入]
     S --> G{資料、流動性與基本面等資格通過？}
     G -->|否| H[完整資料的業務排除保留影子樣本；缺資料不評分]
-    G -->|是| I[按 v3.0 評分並保存可回放的證據]
+    G -->|是| I[按 v3.1 評分並保存可回放的證據]
     I --> J[依評分分配最多 100 檔；超額保留 comparable shadow]
     J --> K[顯示入選歷史、觀察強度與短期等待整理狀態]
     K --> L[維持 5／10／20 日結果累積]
@@ -120,11 +120,11 @@ flowchart TD
 | 階段 | 目的 | 動作 | 輸出 |
 | ---- | ---- | ---- | ---- |
 | Stage 1 broad cheap prefilter | 縮小候選池 | 合併法人、技術與市場探索軌道 | 最多 250 檔 |
-| Stage 2 detailed scoring | 排除不合格標的後評分 | 讀取本地資料、套用前置濾網與 v3.0 規則 | 最多 100 檔公開候選與非公開 shadow |
+| Stage 2 detailed scoring | 排除不合格標的後評分 | 讀取本地資料、套用前置濾網與 v3.1 規則 | 最多 100 檔公開候選與非公開 shadow |
 
 原則：Stage 1 不應對全市場逐檔打昂貴外部 API。GitHub Actions 以分段 internal endpoints 準備資料；正式 scoring 階段不得再打 FinMind、yfinance、TWSE 或 market index provider，只能讀已落庫的 cache/snapshot。若未來需要新增資料源，應新增具 bounded universe、聚合審計與明確認證的獨立 refresh step，不得把單股 request path 當成批次 ingestion。
 
-目前已落地的 live pipeline 是分段流程：workflow 先用 `market-session` 對 intended `run_date` 查詢 TWSE `MI_INDEX`，休市時 scheduled pipeline 與一般手動 step skip，但 provider 錯誤或無法判斷時 fail closed；明確日期範圍的 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` 是不受當日開市判斷阻擋的手動 maintenance steps。開市後 17:30 的 `refresh-institutional-flows` 先抓取並歸檔 TWSE/TPEX 完整法人日報；18:00 的 `prepare-universe` 必須確認同日 TW/TWO 都有 completed 法人 snapshot 及 final 行情歸檔，才從 archive 建立 `foreign_same_day`、`trust_same_day`、`foreign_recent_accumulation`、`trust_recent_accumulation` 四條法人軌道，加上既有技術軌道後保存 capped 250 selected symbols，並把 archive 來源與列數寫入 required step status。近期軌道最多讀最近 5 個同時具備 TW/TWO 完整 snapshot 的市場日，只有截至 `run_date` 仍連續買超至少 2 日且窗口累計淨買超為正才入選；已在當日轉賣超的舊 streak 不得入選，也不得跨越缺少 completed archive 的平日拼接 streak（週末可自然銜接）。17:45 的 `refresh-market-bars` 必須先把 TWSE/TPEX 官方整表 OHLCV 寫入 `taiwan_daily_bars`，行情歸檔缺少任一市場時以 `market_exploration_archive_incomplete` 阻擋 prepare，不用既有 raw pool 假裝完成全市場探索；prepare step 保存掃描、資格、發現與排除原因。相容單次 run 入口在歸檔可用時合併探索結果，無歸檔時維持舊有 provider universe；正式排程只用受 guard 保護的分段入口。其後 `refresh-avwap`、`refresh-lending`、`refresh-full-margin`、`refresh-ohlcv`、`refresh-managed-raw-data`；晚間串接中的 optional `refresh-managed-raw-data` 取 `run_date` 前 30 日內的 general 分析 cache，去重後 capped 250 symbols；它只補同日 final raw rows，不改 selected symbols、universe tracks 或 scoring membership，失敗也不列入 required refresh steps。API 與 workflow log 只揭露 target、active、recent、overlap、reused、written、missing、deferred 等聚合數量，不輸出近期分析 symbol。23:30 `refresh-market-context` 完成後，隔日 00:30 對同一 intended `run_date` 執行 `run-scoring`。`run-scoring` 只讀 DB cache/snapshot，且必須看到 institutional-flow archive、lending、full-margin、OHLCV、market context required steps 都是 `completed`，拒絕空 selected universe，並再次確認每個 selected symbol 的 final raw row 同時具備 scoring 與 replay 必要資料，才會執行 Stage 1/2 rule-based scoring，最後寫入 run log 與 candidates。AVWAP 是 optional evidence step，失敗時不阻塞 scoring，但 detail 必須保留 missing caveat。公開 Daily Radar 讀取端點與 response schema 不因這個後端流程改變。
+一般排程採分段流程：workflow 先用 `market-session` 對 intended `run_date` 查詢 TWSE `MI_INDEX`，休市時 scheduled pipeline 與一般手動 step skip，但 provider 錯誤或無法判斷時 fail closed；明確日期範圍的 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` 是不受當日開市判斷阻擋的手動 maintenance steps。開市後 17:30 的 `refresh-institutional-flows` 先抓取並歸檔 TWSE/TPEX 完整法人日報；18:00 的 `prepare-universe` 必須確認同日 TW/TWO 都有 completed 法人 snapshot 及 final 行情歸檔，才從 archive 建立 `foreign_same_day`、`trust_same_day`、`foreign_recent_accumulation`、`trust_recent_accumulation` 四條法人軌道，加上既有技術軌道後保存 capped 250 selected symbols，並把 archive 來源與列數寫入 required step status。近期軌道最多讀最近 5 個同時具備 TW/TWO 完整 snapshot 的市場日，只有截至 `run_date` 仍連續買超至少 2 日且窗口累計淨買超為正才入選；已在當日轉賣超的舊 streak 不得入選，也不得跨越缺少 completed archive 的平日拼接 streak（週末可自然銜接）。17:45 的 `refresh-market-bars` 必須先把 TWSE/TPEX 官方整表 OHLCV 寫入 `taiwan_daily_bars`，行情歸檔缺少任一市場時以 `market_exploration_archive_incomplete` 阻擋 prepare，不用既有 raw pool 假裝完成全市場探索；prepare step 保存掃描、資格、發現與排除原因。相容單次 run 入口在歸檔可用時合併探索結果，無歸檔時維持舊有 provider universe；正式排程會核對開市狀態與資料日期。其後 `refresh-avwap`、`refresh-lending`、`refresh-full-margin`、`refresh-ohlcv`、`refresh-managed-raw-data`；晚間串接中的 optional `refresh-managed-raw-data` 取 `run_date` 前 30 日內的 general 分析 cache，去重後 capped 250 symbols；它只補同日 final raw rows，不改 selected symbols、universe tracks 或 scoring membership，失敗也不列入 required refresh steps。API 與 workflow log 只揭露 target、active、recent、overlap、reused、written、missing、deferred 等聚合數量，不輸出近期分析 symbol。21:30 結算同輪接續 `refresh-market-context` 與 `run-scoring`，沿用相同 `run_date`。`run-scoring` 只讀 DB cache/snapshot，且必須看到 institutional-flow archive、lending、full-margin、OHLCV、market context required steps 都是 `completed`，拒絕空 selected universe，並再次確認每個 selected symbol 的 final raw row 同時具備 scoring 與 replay 必要資料，才會執行 Stage 1/2 rule-based scoring，最後寫入 run log 與 candidates。AVWAP 是 optional evidence step，失敗時不阻塞 scoring，但 detail 必須保留 missing caveat。公開 Daily Radar 讀取端點與 response schema 不因這個後端流程改變。
 
 ### 4.3 外部資料 request budget
 
@@ -133,15 +133,15 @@ flowchart TD
 | TWSE RWD `MI_INDEX` market session | 使用 `/rwd/zh/afterTrading/MI_INDEX` 的 `tables[*].data` payload，每次一般 workflow step 先以 intended `run_date` 查詢交易日狀態；明確無資料代表休市，scheduled pipeline 與一般手動 step skip。手動 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` maintenance steps 不依賴當日 `market_open`。HTTP、payload、日期或未知 status 異常都 fail closed，不當成休市。Legacy `/exchangeReport/MI_INDEX` 的 `data1…data9` shape 不得與 RWD parser 混用。 |
 | Legacy TWSE RWD institutional reports | `TWT38U` / `TWT44U` provider 與舊 `same_day_institutional` / `recent_accumulation` prepared payload 只保留相容讀取與測試，不再是 live `prepare-universe` 的資料源。 |
 | TWSE/TPEX institutional flow archive | `T86` 與 `3itrade_hedge` parser 必須驗證市場、交易日、欄位位置、官方宣告列數、重複代號與數字格式，成功後才可寫入 `completed` snapshot。相同市場／日期／dataset 重抓時以同一交易更新 snapshot 並重建 flow rows，避免官方更正後殘留舊列。17:30 workflow 同時要求 TW/TWO 成功；部分成功會保留可重用 snapshot 並回報 safe per-market error，但 `prepare-universe` 仍 fail closed。Live universe 只讀 completed archive，並在 repository 邊界再次驗證 snapshot metadata、子資料市場／日期／dataset／symbol 身份、實際 flow row count，以及依完整內容重算的 payload hash。手動 archive backfill 限制最多 11 個含首尾 calendar days、拒絕未來日期、逐日 commit；完整且通過 integrity check 的日期直接重用，損壞 snapshot 重抓修復，週末與官方休市日不呼叫法人報表 provider。 |
-| TWSE/TPEX official market bars | 台灣時間 18:30 以兩個 market-wide request 歸檔當日未還原 OHLCV；手動 backfill 最多 180 個 calendar days。未還原資料供 AVWAP 與基本面季末價格使用，不得直接取代 adjusted technical history。 |
+| TWSE/TPEX official market bars | 台灣時間 17:45 以兩個 market-wide request 歸檔當日未還原 OHLCV；手動 backfill 最多 180 個 calendar days。未還原資料供 AVWAP 與基本面季末價格使用，不得直接取代 adjusted technical history。 |
 | Archive-first Phase 1 Daily AVWAP | 正式 `refresh-avwap` 使用本次 prepared selected symbols。獨立 `DAILY_RADAR_AVWAP_PROVIDER_MODE=archive_first` 先讀官方未還原歸檔；至少 60 根有效、無重複日期且同日 final 的日 K，並檢查最近已知歸檔交易日缺口。歸檔不足時 `.TW` 使用 TWSE `STOCK_DAY`，每個 symbol 最多 2 路月份請求；明確 403 停止當次 refresh 後續 TWSE 請求，以 FinMind 取得完整窗口，`.TWO` 原有 FinMind 路徑保留。每次 refresh 重設拒絕狀態，保存實際來源與 403 trace；估算成交額仍明確標示。來源不足或錯誤維持 missing；此 optional evidence 不阻擋 scoring。 |
-| adjusted selected-symbol technical OHLCV | 正式排程台灣時間 22:30 執行。正常路徑使用 yfinance adjusted OHLCV；固定窗口與一次不指定 end 的補抓仍落後時，依每次 `run_date` 自動備援。僅對有同日 final 官方行情的標的，先以一次 `auto_adjust=False, repair=False, actions=True` 原始回應驗證 Yahoo 的 `Adj Close / Close` 因子，依據不足才嘗試一次 `repair=True`；歷史缺值核對共用同次原始回應：完整舊歷史還原價格必須一致，當日開盤價格單位必須與官方一致，因子須與前一筆及當日股利事件相容，且官方 OHLCV 必須有效，才以官方 final OHLC 乘上因子，搭配官方成交量追加當日資料。Yahoo 盤中最後成交不能代替正式收盤。僅追加 `run_date`，裁切未來資料、保留原歷史值並記錄 `technical.source_provenance` 的當日行情、歷史與還原因子來源；核對、重建或資料完整性檢查失敗仍不標為 final。官方未還原資料不直接混入 adjusted history。未來若新增 adjusted archive，仍須至少 60 根且最新日等於 `run_date` 才能切換。 |
-| managed final raw data | 正式排程台灣時間 22:40 執行，沿用同一個 bounded batch technical fetcher。Selector 只讀 `entry_date <= run_date` 的 active positions 與 `run_date - 30 days <= record_date <= run_date` 的 analysis cache，持倉優先、去重後總上限 250；若 active positions 本身超過 budget 則整步 fail closed，不靜默漏掉持倉。此 optional step 不是 scoring prerequisite。 |
-| yfinance market index OHLCV | 每次 run 只抓固定 market benchmark：TW 使用 `TAIEX` / `^TWII`，US 使用 `SPX` / `^GSPC`。用於 market regime 與 relative strength benchmark，不做全市場逐檔抓取。 |
+| adjusted selected-symbol technical OHLCV | 一般排程於 21:30 融資融券成功後執行，22:30 保留補跑。正常路徑使用 yfinance adjusted OHLCV；固定窗口與一次不指定 end 的補抓仍落後時，依每次 `run_date` 自動備援。僅對有同日 final 官方行情的標的，先以一次 `auto_adjust=False, repair=False, actions=True` 原始回應驗證 Yahoo 的 `Adj Close / Close` 因子，依據不足才嘗試一次 `repair=True`；歷史缺值核對共用同次原始回應：完整舊歷史還原價格必須一致，當日開盤價格單位必須與官方一致，因子須與前一筆及當日股利事件相容，且官方 OHLCV 必須有效，才以官方 final OHLC 乘上因子，搭配官方成交量追加當日資料。Yahoo 盤中最後成交不能代替正式收盤。僅追加 `run_date`，裁切未來資料、保留原歷史值並記錄 `technical.source_provenance` 的當日行情、歷史與還原因子來源；核對、重建或資料完整性檢查失敗仍不標為 final。官方未還原資料不直接混入 adjusted history。未來若新增 adjusted archive，仍須至少 60 根且最新日等於 `run_date` 才能切換。 |
+| managed final raw data | 在還原日線後補近期一般分析的 final raw rows，近 30 日去重最多 250 檔。晚間結算不以此步成功作為評分前提。 |
+| 市場指數與廣度 | yfinance 取得 `TAIEX` / `^TWII` 主基準，櫃買中心 `inx` 供應 `TPEX`。廣度直接查本地 `taiwan_daily_bars`，不逐檔發送外部請求。 |
 | Shared background context cache | `refresh-lending` 台灣時間 20:00 執行；`refresh-full-margin` 台灣時間 21:30 執行。`official_first` 使用 TWSE/TPEX market-wide 融資融券與 TWSE 借券資料，只有整個 dataset request/parser 失敗才退回 FinMind；合法的個股無資料不觸發 fallback。`finmind_only` 保留舊行為，`official_only` 不呼叫 FinMind。`weekly_major_holders` 維持週頻 TDCC 背景排程更新。 `finmind_only` 成功空回應另查官方當日信用資格或既有初上市／初上櫃證據；有效融資資料優先，只有可驗證不適用才記入 `not_applicable_symbols`，不將來源故障視為不適用。上市普通股仍待判定時，以同日完整 TWT92U 名單、TWT93U、全部 MI_MARGN 及 MI_INDEX 收盤行情交叉核對。只有確認上市、未列入可融資融券名單且兩張信用／餘額表均無該股時，才保存當日不適用證據；報表結構或總計不符時保留缺口。所有上市股票的不適用判定均須核對同日 MI_MARGN 全市場明細與融資、融券統計總計。有該股餘額列（含零）即排除豁免。證據記錄股票、交易日、查核時間與來源。台北時間隔日 00:10 前，證據最多重用十分鐘；跨過 00:10 後須重新查核一次。同一交易日已發布的歷史快照仍可讀取。 |
-| 評分前融資融券檢查 | 00:30 舊版排程與手動工作流先查發布就緒狀態，只在有缺口時呼叫融資融券更新，逐股沿用有效資料。持久化佇列只重新排入有缺口的股票。直接呼叫 `run-scoring` 使用資料庫內相同的驗證規則，缺少有效證據時回傳 HTTP 409 與股票代號、原因。評分及輸入快照採用此次驗證的融資融券資料。背景巡檢已發布紀錄時，若完整輸入指紋與發布快照相符，舊證明到期不會觸發重算。明確指定手動評分會重新驗證。 |
+| 評分前融資融券檢查 | 00:30 補跑排程與手動工作流先查發布就緒狀態，只在有缺口時呼叫融資融券更新，逐股沿用有效資料。持久化佇列只重新排入有缺口的股票。直接呼叫 `run-scoring` 使用資料庫內相同的驗證規則，缺少有效證據時回傳 HTTP 409 與股票代號、原因。評分及輸入快照採用此次驗證的融資融券資料。背景巡檢已發布紀錄時，若完整輸入指紋與發布快照相符，舊證明到期不會觸發重算。明確指定手動評分會重新驗證。 |
 
-目前 live 限制：raw row 回填仍只放入最小 margin `data_date`，避免技術與法人資料被誤判為 stale；技術面已保存 canonical `technical_profile` 的 layer impact、cap 後分數與 data-quality trace，raw `technical_indicators` 仍透過 Daily Radar compatibility `indicators` 支撐現行 bucket/cross scoring、modal detail 與 copy/export。Candidate raw row 的可重用契約同時要求必要 OHLCV / compatibility indicators、`technical_profile.version`、非空且日期不晚於 candidate `record_date` 的 `price_history`，以及 OHLCV、technical indicators、technical profile 三組資料日期；final flag 本身不足以證明完整。法人完整度依 canonical universe track 判定：same-day track 要求 actor / net buy，recent accumulation track 要求 cumulative net / positive days，來源無法提供的 volume ratio 不得跨 track 強制必填；未知 track 一律 fail closed。試驗版 Daily AVWAP 由 selected-symbol archive-first refresh 寫入 `phase1_avwap_snapshots`，供錨點確認與 detail trace 使用；完整融資融券與借券內容由 selected-symbol 日頻 shared context refresh 寫入 `shared_background_contexts`，再以 background labels/detail trace 呈現。只有 fresh full-margin context 會覆寫 raw row 的 margin；context refresh 降級或只回 missing/stale trace 時必須保留原本可用資料。Market context 已接上固定大盤指數來源並產生 basic regime；更完整的大盤濾網仍屬後續補強。Phase 2B 已將 weekly major holders、lending 與 full margin context 以 background labels/detail trace 接到 Daily Radar surface，顯示標籤本身不計分。TDCC weekly major holders 使用 `holder_level_schema_version = "tdcc-holder-level-v2"`：level 15 是千張大戶比例，levels 12-15 是 400 張以上大戶比例，levels 1-9 是 100 張以下散戶比例；v3.0 依兩期持股變化判斷集中或分散。Phase 2C/2D 已讓 `/analyze`、`/analyze/position`、portfolio diagnosis 與 lifecycle review 以 read/reference 方式使用 shared context；它只作 evidence、caveat 與資料品質 trace，不覆寫 deterministic action、portfolio action、verdict、classification 或 point-in-time lifecycle replay。
+目前 live 限制：raw row 回填仍只放入最小 margin `data_date`，避免技術與法人資料被誤判為 stale；技術面已保存 canonical `technical_profile` 的 layer impact、cap 後分數與 data-quality trace，raw `technical_indicators` 仍透過 Daily Radar compatibility `indicators` 支撐現行 bucket/cross scoring、modal detail 與 copy/export。Candidate raw row 的可重用契約同時要求必要 OHLCV / compatibility indicators、`technical_profile.version`、非空且日期不晚於 candidate `record_date` 的 `price_history`，以及 OHLCV、technical indicators、technical profile 三組資料日期；final flag 本身不足以證明完整。法人完整度依 canonical universe track 判定：same-day track 要求 actor / net buy，recent accumulation track 要求 cumulative net / positive days，來源無法提供的 volume ratio 不得跨 track 強制必填；未知 track 一律 fail closed。試驗版 Daily AVWAP 由 selected-symbol archive-first refresh 寫入 `phase1_avwap_snapshots`，供錨點確認與 detail trace 使用；完整融資融券與借券內容由 selected-symbol 日頻 shared context refresh 寫入 `shared_background_contexts`，再以 background labels/detail trace 呈現。只有 fresh full-margin context 會覆寫 raw row 的 margin；context refresh 降級或只回 missing/stale trace 時必須保留原本可用資料。市場背景已納入櫃買與廣度，依證據判斷背離與中小型股韌性。Phase 2B 已將 weekly major holders、lending 與 full margin context 以 background labels/detail trace 接到 Daily Radar surface，顯示標籤本身不計分。TDCC weekly major holders 使用 `holder_level_schema_version = "tdcc-holder-level-v2"`：level 15 是千張大戶比例，levels 12-15 是 400 張以上大戶比例，levels 1-9 是 100 張以下散戶比例；v3.1 依兩期持股變化判斷集中或分散。Phase 2C/2D 已讓 `/analyze`、`/analyze/position`、portfolio diagnosis 與 lifecycle review 以 read/reference 方式使用 shared context；它只作 evidence、caveat 與資料品質 trace，不覆寫 deterministic action、portfolio action、verdict、classification 或 point-in-time lifecycle replay。
 
 ---
 
@@ -189,12 +189,41 @@ Bucket 判定需可重現。同一標的若同時命中多個 bucket，primary b
 
 ## 7. 評分模型
 
-Stage 2 使用 `daily-radar-scoring-v3.0`、`daily-radar-rules-v3.0`、`daily-radar-scoring-config-v3` 與 `quality-selection-v2`。
+Stage 2 使用 `daily-radar-scoring-v3.1`、`daily-radar-rules-v3.1`、`daily-radar-scoring-config-v3` 與 `quality-selection-v2`。前瞻驗證依這四個版本分組，同一檔股票在 v3.0 與 v3.1 的首次入選分開統計。
 
 - 以 ATR% 或布林帶寬的 60 日低分位配合收盤回升與放量突破，另看 MACD 柱狀體及 MA20 斜率、有效 AVWAP 支撐。分位優先取 `technical_profile.temporal_evidence`，缺值時讀 `indicators`，兩者皆缺就不加分。
 - 交叉確認納入獲利成長、主動式 ETF 建倉共識，以及本地 20 日報酬相對同市場和產業的強弱。產業至少需 3 檔有效樣本，台股大盤相對強度基準仍為 `TAIEX`。高估且短線乖離擴大、ETF 同步撤出、大戶持股分散或借券壓力高且未突破壓力區會扣分。
 - 主動式 ETF 逐檔基金比較截至 `run_date` 可見的最新持股快照與前一筆快照。最新快照的資料日期距 `run_date` 最多 10 個日曆日（含第 10 天），前一筆可更早。缺少前一筆或最新快照過期時，該基金不計入共識。增減持排除 `likely_fund_scale_change`，避免把申贖造成的等比例變動算成共識。
 - 評分前一次載入截至 `run_date` 可見的本地 `selection_signals`，不新增外部 API 請求。啟用快照時，評分與 readiness 使用相同的 `RadarInputManifest` 輸入指紋。訊號改變就建立新版本，輸入相同且當前發布完整才重用。`input_snapshot.replay_input.record.selection_signals` 保留當次證據，回放無須查詢當前資料。
+
+#### 月營收與本業獲利
+
+`POST /internal/fundamentals/refresh` 取得 TWSE `t187ap05_L` 和 TPEX `mopsfin_t187ap05_O` 月營收整表。`shared_background_contexts` 以 `context_type="monthly_revenue"`、`applicable_consumers=["*"]` 儲存，`replay_key` 由 `monthly_revenue:{symbol}:{revenue_ym}:{payload_hash 前 12 碼}` 組成。`as_of_date` 採出表日與台北實際觀測日的較晚者，缺出表日就取觀測日。
+
+只讀當時可見的 `fresh` 版本，`as_of_date`、資料月份月底與 `data_dates` 均不可晚於 `run_date`。取最新月份的最新可見修訂。優先用中文 `industry_name` 建立同業群組，沒有月營收快照或產業名稱缺漏、空白、為 `-` 或 `--` 時，改查截至 `run_date` 可見的 `StockRawData.fundamental.industry`。距月底超過 75 天的營收標成 `stale`，沒有快照為 `unavailable`。
+
+- 當月營收年增加速（YoY > 0、MoM > 0 且 YoY > 累計 YoY），或年增率達 20% 以上且月增率不為負，才符合月營收動能條件。累計 YoY 缺值時，既有 `revenue_accelerating` 僅檢查 YoY 與 MoM 均為正。兩條路徑都需要有效的月增率。營收資料有效、無虧損標記且通過本業風險檢查時，`monthly_revenue_momentum` 可提供 3 分交叉確認。
+- 最新合格官方季報的 `raw_payload` 提供「營業利益（損失）」與「營業收入」。營收為正才計算 `operating_margin_pct`。金融類 `fh`、`basi`、`ins`、`bd` 標為 `not_applicable`。單季、累計或近四季 EPS 任一為正而營業利益 ≤ 0 時標記 `non_operating_earnings_reliance`。
+- 出現上述業外依賴，或可用月營收年增率 ≤ −20% 時，停用獲利成長及月營收動能加分，`risk_core_operating_loss_or_revenue_slump` 合併扣 6 分。
+
+`POST /analyze` 也使用 `build_local_selection_signals`，以快照截止日讀取基本面、主動式 ETF、籌碼、AVWAP 與同業強弱。回應欄位是 `local_signals`，沒有可用證據時為 `null`。雷達保留的欄位則是 `input_snapshot.selection_signals`。
+
+#### 指數與市場廣度
+
+`market.otc_market` 的 `TPEX` 取自櫃買中心 `indexInfo/inx`，按月查詢當月與前三個月，截至 `run_date` 至少需 60 根有效日線，計算 MA20、MA60、ATR14 與市場狀態。落後標為 `stale`，無法取得或歷史不足為 `missing`，保留原因，不阻斷有效的 `TAIEX`。前瞻驗證仍使用 `benchmark_symbol="TAIEX"`。
+
+`market.breadth` 由 `taiwan_daily_bars` 截至 `run_date` 的已定稿行情計算，不限候選池。單日漲跌家數、MA20、MA60 分別要求含當日的最近 2、20、60 個市場交易日資料齊全。各窗口獨立排除缺日、非正或非有限收盤價，以及相鄰收盤跳動達 25% 的樣本。`all`、`TW`、`TWO` 分別提供騰落比 `advance_decline_ratio` 及 `pct_above_ma20`、`pct_above_ma60`。均線比例以各自合格的股票為分母，收盤等於均線也計入。無樣本時比例為 `null`。
+
+| 條件（只採新鮮證據） | 預設評分效果 |
+| --- | --- |
+| `index_breadth_divergence`。加權站上 MA20 或為 `constructive`，但櫃買為 `risk_off`，或全市場／上櫃任一 MA20 廣度低於 35%。 | `risk_market_breadth_divergence` 扣 4 分。上市股若同市場 20 日超額報酬為正且市場百分位至少 70，可豁免。 |
+| `small_cap_resilient`。加權為 `neutral` 或 `risk_off`，櫃買為 `constructive` 且上櫃 MA20 廣度至少 55%。 | 上櫃股免除大盤弱勢扣分，也不套用市場支撐加分。 |
+
+#### 單日買超長上影線與規則治理
+
+法人當日淨買超為正、`consecutive_positive_days` 為 0 或 1，且有效日線同時滿足 `(高 − 低) / 收盤 ≥ 3.5%` 與 `(高 − max(開盤, 收盤)) / (高 − 低) ≥ 55%`，觸發 `institutional_single_day_upper_wick_risk`，法人籌碼規則原始權重為 −10。多日累計買超不能代替單日買超。
+
+月度報告提供逐規則與消融群組的超額報酬中位數 `median_excess_return_vs_benchmark_pct` 和最大不利變動（MAE）中位數 `median_max_adverse_excursion_pct`。只計樣本達 `min_sample_count` 的窗口。若至少兩個窗口平均超額報酬為負，或至少兩個窗口同時滿足超額報酬中位數為負且命中率低於 45%，則建議 `review_for_demotion_or_context_only`。兩種條件分開計數，MAE 供檢視，報告不自動修改線上規則。
 
 ### 7.1 Bucket specific scores
 
@@ -259,11 +288,11 @@ Canonical `technical_profile` 是 Daily Radar 技術面 replay trace 與後續 s
 
 Scoring 必須避免高度相關技術指標重複加分。`primary_score_inputs` 只放主要方向與可控性證據；`risk_overheat_filters` 只放過熱/高波動懲罰；`secondary_evidence` 只作輔助，不主導 primary score；`display_only` 完全不影響 score。任何需要多個數值運算元的 bucket rule，都必須先確認該次比較使用的所有欄位存在；缺值不得以 `0` 代入後產生正向或負向 matched rule。支撐壓力 primary scoring 必須用當前 bar 之前的 20 根已完成 bar 判斷 breakdown/near-support/near-resistance；raw `technical_indicators.high_20d` / `low_20d` 可作 display 數值並包含當前 bar，但不得直接拿來判斷當前 close 是否跌破支撐。ATR 必須切成 `atr_risk` 與 `atr_state`：前者只回答支撐/停損距離是否可控，後者才處理高波動懲罰，避免同一 ATR 事實重複計票。OHLC high/low 不完整時，支撐壓力 primary signal 不計分，並在 `data_quality`/caveat 中保留原因。
 
-Phase 1 Daily AVWAP context 可存於 `input_snapshot.phase1_avwap_context`，前端以「試驗版 AVWAP 脈絡」呈現，只作候選 detail trace 與資料品質輔助。它包含 AVWAP generic anchors、`freshness`、`missing_reason`、`source`、`data_quality` 與 `applicable_consumers`；不得包含任何使用者持股 entry date、avg cost 或 holding-specific entry anchor。missing/read failure 需保留 non-blocking missing state。v3.0 僅用 `selection_signals.avwap` 中新鮮可用的共用錨點評分，缺值不加分。
+Phase 1 Daily AVWAP context 可存於 `input_snapshot.phase1_avwap_context`，前端以「試驗版 AVWAP 脈絡」呈現，只作候選 detail trace 與資料品質輔助。它包含 AVWAP generic anchors、`freshness`、`missing_reason`、`source`、`data_quality` 與 `applicable_consumers`；不得包含任何使用者持股 entry date、avg cost 或 holding-specific entry anchor。missing/read failure 需保留 non-blocking missing state。v3.1 僅用 `selection_signals.avwap` 中新鮮可用的共用錨點評分，缺值不加分。
 
 完整融資融券刷新須先確認官方當日整表可用且個股於回看期間沒有明細，再取得以下任一官方證據，才保存 `applicability=not_applicable` 與 `eligibility`：截至 `run_date` 初次掛牌未滿六個月，或同日 TWSE `TWT93U`／TPEX `margin/sbl` 明列未取得信用交易資格。證據須保留股票、判定日與官方來源；初次掛牌證據另保留上市日與原始上市類型。上市股票優先採 TWSE 新上市資料的「第一上市」或「創新板第一上市」；若備註僅列「科技事業」等不足以證明初次上市的分類，須再以 TWSE 公開申購公告的「初上市」及實際上市日期驗證，不直接擴大新上市備註白名單。上櫃股票採同一公開申購公告的「初上櫃」及實際上櫃日期。申購證據須符合股票所屬市場與公告年份，取消公告不採用，年初一併查前一年，滿六個月當日起不再適用初次掛牌豁免。上市股票如仍無融資明細，可另以同日 `TWT93U` 的 `Y`（未取得信用交易資格）判定不適用；須驗證官方報表日期等於 `run_date`、欄位與符號說明、唯一且符合股票的資料列，僅接受明確的 `Y` 註記，保存 `credit_status`、`report_date`、`evaluated_for` 及官方來源。停券 `X`、空白、未知註記或缺列均不證明不適用，亦不將此上市資料套用至上櫃股票。上櫃股票另採同日 TPEX `margin/sbl`「信用額度總量管制餘額表」的明確 `Y` 註記，嚴格驗證報表日期、唯一表格、股票代號／名稱／備註欄位、完整且唯一的股票列；保存同樣的資格證據與櫃買來源，不以融券或借券數值推定資格。櫃買 JSON 沒有符號說明，其 `Y` 定義依官方報表頁；`X`、混合或未知註記、過期或錯誤日期、缺列及來源失敗仍保留缺資料。既有融資明細優先於資格證據。這是資格證據的 `fresh` 狀態，不代表存在融資數值；`missing_reason` 留空，API 與 prepared step 以 `not_applicable_symbols` 另列。資格不明、轉上市、滿六個月且無同日明確不具資格證據，或來源故障仍維持原有缺資料判定，不推定已取得或不具資格。不適用證據須綁定股票與資料日期，raw/cache/replay/AI 匯出保留證據，僅豁免融資必填數值，不豁免其他資料門檻，也不補零或產生融資相關加分。部署此修正後，既有失敗日期須依序重跑 `refresh-full-margin`、`refresh-ohlcv`（更新 raw 投影）、`run-scoring`；不得直接修改 prepared step 為 completed。
 
-Phase 2A 已新增 shared background context cache foundation。`shared_background_contexts` 保存 `symbol`、`context_type`、`applicable_consumers`、`source`、`as_of_date`、`freshness`、`payload`、`missing_reason` 與 `replay_key`。同一 `symbol` / `context_type` / `replay_key` 可 upsert 更新；不同 `replay_key` 會保留歷史 trace，讓 point-in-time consumer 可回放 `as_of_date <= reference_date` 的最近 context。Phase 2B 起，Daily Radar 是第一個 label/detail consumer：selected symbols 會批次讀 cache，將 raw trace 放入 `input_snapshot.background_context`，並以 `background_context_labels` 顯示大戶持股集中背景、借券空方壓力背景與完整融資融券背景。Missing/stale context 必須保留 freshness 與 missing reason；背景 labels 不改 candidate ranking、bucket、risk labels 或 `observation_score`。`weekly_major_holders` 未指定標的時，合併最新入選標的與本地 20 日平均成交金額達 3,000 萬元的合格普通股，沿用每週一次下載。shared cache payload 不得保存使用者持股數量、成本、user id 或 watchlist ownership。Phase 2C/2D 起，`/analyze`、`/analyze/position`、portfolio diagnosis 與 lifecycle review 也讀取相同 shared context vocabulary；read path 會尊重 `applicable_consumers`，lifecycle review 以事件日期做 point-in-time filter，遇到沒有可用歷史 context 且只有未來 context 時只能保留 missing/future-excluded caveat。
+Phase 2A 已新增 shared background context cache foundation。`shared_background_contexts` 保存 `symbol`、`context_type`、`applicable_consumers`、`source`、`as_of_date`、`freshness`、`payload`、`missing_reason` 與 `replay_key`。同一 `symbol` / `context_type` / `replay_key` 可 upsert 更新；不同 `replay_key` 會保留歷史 trace，讓 point-in-time consumer 可回放 `as_of_date <= reference_date` 的最近 context。Phase 2B 起，Daily Radar 是第一個 label/detail consumer：selected symbols 會批次讀 cache，將 raw trace 放入 `input_snapshot.background_context`，並以 `background_context_labels` 顯示大戶持股集中背景、借券空方壓力背景與完整融資融券背景。Missing/stale context 必須保留 freshness 與 missing reason；背景 labels 不改 candidate ranking、bucket、risk labels 或 `observation_score`。`weekly_major_holders` 未指定標的時，合併最新入選標的與本地 20 日平均成交金額達 3,000 萬元的合格普通股，沿用每週一次下載。shared cache payload 不得保存使用者持股數量、成本、user id 或 watchlist ownership。`/analyze` 依資料適用對象與快照日期讀取背景證據，不可引用截止日之後才取得的資料。
 
 ### 7.5 Relative strength 與 calibration
 
@@ -412,12 +441,13 @@ Daily Radar 以現有 FastAPI 為後端基礎，並與既有端點共存。
 | `POST` | `/internal/daily-radar/prepare-universe` | 由 GitHub Actions 呼叫的 selected universe 準備端點，正式排程 capped 250 symbols |
 | `POST` | `/internal/daily-radar/refresh-market-bars` | 由 GitHub Actions 歸檔 TWSE/TPEX 全市場未還原 OHLCV，亦支援明確日期範圍的手動 maintenance/backfill |
 | `POST` | `/internal/daily-radar/refresh-avwap` | 由 GitHub Actions 呼叫的試驗版 Daily AVWAP refresh 端點 |
-| `POST` | `/internal/daily-radar/refresh-managed-raw-data` | 以 active positions 優先，再合併近 30 日分析 cache，補齊同日 final raw rows；只回傳 privacy-safe aggregate counts，不改 Daily Radar scoring membership |
+| `POST` | `/internal/daily-radar/refresh-managed-raw-data` | 補近 30 日一般分析的同日 final raw rows，只回傳彙總數量，不改候選池 |
 | `POST` | `/internal/daily-radar/refresh-lending` | 由 GitHub Actions 呼叫的 lending refresh 端點 |
 | `POST` | `/internal/daily-radar/refresh-full-margin` | 由 GitHub Actions 呼叫的 full margin refresh 端點 |
 | `POST` | `/internal/daily-radar/refresh-ohlcv` | 由 GitHub Actions 呼叫的 selected-symbol OHLCV refresh 端點 |
 | `POST` | `/internal/daily-radar/refresh-market-context` | 由 GitHub Actions 呼叫的 market context refresh 端點 |
 | `POST` | `/internal/daily-radar/run-scoring` | 由 GitHub Actions 呼叫的純 scoring / persistence 端點，不打外部資料源 |
+| `POST` | `/internal/daily-radar/notify-discord` | 以內部 token 觸發指定公開版本的 Discord 摘要，詳見[通知契約](backend-api-technical-spec.md#post-internaldaily-radarnotify-discord) |
 | `POST` | `/internal/daily-radar/run` | 一鍵手動相容入口；正式排程不使用 |
 | `POST` | `/internal/daily-radar/name-backfill` | 由正式 backend 修復既有 Daily Radar 中文名稱，需 internal token |
 | `GET` | `/daily-radar/latest` | 查詢最新雷達清單 |
@@ -440,8 +470,8 @@ Daily Radar 以現有 FastAPI 為後端基礎，並與既有端點共存。
       "risk_labels": ["market_weakness"],
       "repeat_status": "new",
       "explanation": "量價轉強觀察...",
-      "scoring_version": "daily-radar-scoring-v3.0",
-      "rule_version": "daily-radar-rules-v3.0",
+      "scoring_version": "daily-radar-scoring-v3.1",
+      "rule_version": "daily-radar-rules-v3.1",
       "bucket_scores": {},
       "score_breakdown": {
         "relative_strength": {
@@ -543,19 +573,24 @@ React 前端 Daily Radar 頁定位為投資候選池，協助尋找與排序值�
 
 ## 12. 排程與運維
 
-### 12.1 GitHub Actions 到 Zeabur
+### 12.1 GitHub Actions 到 Cloud Run
 
-生產環境目標為 Zeabur，不假設 Render。
+`ZEABUR_BACKEND_URL` 沿用原有 secret 名稱，正式入口指向 GCP Cloud Run。
 
-建議流程：
+一般排程依下列順序執行，時間均為台北時間。
 
 1. 台股收盤且資料源更新後，GitHub Actions 以 cron 觸發。
 2. Scheduled run 用 Actions run API 的原始 `created_at` 回推 `github.event.schedule` 對應的 UTC cron slot，得到不受啟動延遲或 Re-run 時間影響的 immutable `run_date`。手動執行可指定 `run_date`，未指定時則使用原始 `created_at` 對應的台北日期，保證 Re-run 不改日。
 3. Workflow 一般 step 先呼叫 `/internal/daily-radar/market-session`。週末、國定假日、颱風停市等明確 closed 結果會讓 scheduled pipeline 與一般手動 step skip；provider 異常或無法判斷時 fail closed。手動 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` 是 maintenance exceptions，可在目前 `run_date` 休市時依明確歷史日期執行；replay 的完整 JSON response 以 14 日 GitHub artifact 保存，即使 calibration gate 因資料不足失敗仍可下載診斷。
-4. 開市時 Action 才以分段 schedule 呼叫正式後端 internal endpoints，所有 step 都明確傳入同一個 intended `run_date`。排程為 17:30 `refresh-institutional-flows`、17:45 `refresh-market-bars`、18:00 `prepare-universe`、19:00 `refresh-avwap`、20:00 `refresh-lending`、21:30 `refresh-full-margin`；22:30 的 `refresh-raw-data` 依序執行 `refresh-ohlcv` → `refresh-managed-raw-data`，接著 23:30 `refresh-market-context`，以及隔日 00:30 `run-scoring`。07:00 repair 保留必要資料補修與重評分，不再執行 AI evidence。
-5. 核心 refresh step 都讀同一筆 `daily_radar_prepared_runs` 的 selected symbols；不得重選 universe。`refresh-avwap` 另會合併 active holdings 與 watchlist symbols 刷新 shared market snapshot，但只支援 `.TW` / `.TWO`，其他 symbol 以 skipped reason 記錄；不得把使用者 entry date、avg cost 或 holding-specific anchor 寫入 cache。
+4. 開市時 Action 才以分段 schedule 呼叫正式後端 internal endpoints，所有 step 都明確傳入同一個 intended `run_date`。排程為 17:30 `refresh-institutional-flows`、17:45 `refresh-market-bars`、18:00 `prepare-universe`、19:00 `refresh-avwap`、20:00 `refresh-lending`。21:30 `refresh-full-margin` 成功後由 `evening-close-and-publish` 接續 `refresh-ohlcv` → `refresh-managed-raw-data`（失敗仍繼續）→ `refresh-market-context` → `run-scoring` → 發布就緒檢查。另保留 22:30 `refresh-raw-data`、23:30 `refresh-market-context` 與隔日 00:30 `run-scoring` 作為補跑。
+5. 核心刷新步驟共用 `daily_radar_prepared_runs` 中的選股結果，不得重選。AVWAP 快照限支援的上市、上櫃股票，只保存市場證據。
 6. `run-scoring` 只讀 DB cache/snapshot；若 institutional-flow archive、lending、full-margin、OHLCV、market context 任一步未完成，回 `409` 並拒絕發佈 candidate。AVWAP 是 optional evidence step，失敗時不阻塞 scoring，但 `phase1_avwap_context` 必須保留 `freshness = missing` 與具體 `missing_reason`。
 7. 台灣時間週二至週六 07:00 對前一個 intended trading date 依序補修 `refresh-full-margin`、`refresh-ohlcv`、`refresh-avwap`；full margin 與 OHLCV 完成後才呼叫 `run-scoring`。無論前段 HTTP、payload 或 scoring 是否成功，都繼續執行獨立的 `refresh-managed-raw-data`。任一步仍不完整時 repair monitor 維持失敗，不能以後續成功覆蓋前段錯誤；public read 透過同日期最新完成 run 看到補齊後版本。
+   - `DAILY_RADAR_RELIABILITY_ENABLED=true` 時改用持久化佇列。`jobs.py` 的同日門檻為 21:15 `full-margin`、21:20 `ohlcv`、21:25 `managed-raw` 與 `market-context`、21:30 `scoring`。這些時間表示最早可執行時間，仍須符合資料依賴。每半小時可續跑已登記的工作。
+   - 21:30、00:30、07:00 的發布流程及手動評分／補修可呼叫 `POST /internal/daily-radar/notify-discord`。07:00 的 `repair-avwap-and-rescore` 將 `stale_data` 視為評分步驟完成，只有評分回傳 `completed` 且交易日與台股市場相符時才嘗試通知。AVWAP 或 managed raw data 補修失敗時仍可通知，監控仍回報失敗。
+   - Discord 僅推播指定市場、交易日的最新 `completed` 公開版本。若最新公開版本為 `stale_data`，不回退至舊版本。同日重跑即使產生新 `run_id`，摘要與上次送達的內容相同就不重發，除非指定 `force=true`。未設定 webhook 或推送失敗均不回滾發布。
+   - 台股退榜且缺少當日有效技術資料時，追蹤摘要可用本地已定稿、未還原日線補算。個股必須涵蓋含當日的最近 21 個市場交易日，收盤價與成交量有效，且相鄰收盤跳動均小於 25%。MA20 取最新 20 日，前高與平均量取當日以前 20 日，均量大於零才計算量比。歷史不足時仍可依當日行情及法人資料判斷收黑與轉賣。
+   - 摘要包含市場狀態、可用廣度與當日入選 Top 5。優先列出 `new`、`upgraded`，再依分數由高到低、代號由小到大排序，附類別、收盤、MA20 或前低以及風險。另取前 5 個公開交易日各日按分數排名的 Top 10，按股票去重。初篩失效、跌破 MA20、法人轉賣達成交量 5% 或退榜走弱優先於帶量突破前高（量比至少 1.2）與評分升級，轉強／轉弱各最多 5 檔。
 8. 前端 `GET /daily-radar/latest` 顯示最新完成版本。
 9. `.github/workflows/daily-radar-validation.yml` 在台北時間週二至週六 02:15 執行前一交易日期的 5 / 10 / 20 / 40 / 60 交易日窗口驗證，06:45 補修。durable 續跑保留原工作 ID、來源退避和 cursor，發布與驗證各自領取到期工作。它不參與 publish transaction；失敗不回滾已發布結果，但 workflow 必須失敗以暴露資料缺口。
 10. 同一市場與 `run_date` 有多次公開 run 時，forward validation 與月報只採最新 run，避免 rerun 被誤當獨立樣本。
@@ -572,7 +607,7 @@ React 前端 Daily Radar 頁定位為投資候選池，協助尋找與排序值�
 21. Candidate config 的 holdout gate 必須分別檢查 5 / 10 / 20 日 excess return 與 downside 非劣性；任一 horizon 缺樣本或退化即不得標記 eligible。報告仍只提供建議，production scoring/ranking 的版本變更必須人工核准。
 22. 同一 bucket 內屬於相同訊號家族的正向規則必須套用 family cap，避免 MACD／KD／RSI／乖離或量能／OBV／MFI 等高度相關證據重複堆高分數；負向規則維持完整扣分。Score breakdown 與 matched rules 必須同時保留 family、raw adjustment、effective adjustment 與 capped points，讓 replay 與人工 review 可重建實際分數。
 
-內部端點需使用 internal token 驗證。token 放在 GitHub Actions secrets 與 Zeabur environment variables，不寫入 repo。
+內部端點需使用 internal token 驗證。token 放在 GitHub Actions secrets 與 Cloud Run 的 Secret Manager 設定，不寫入 repo。
 
 Phase 2A 另有獨立 workflow `.github/workflows/daily-radar-chip-context.yml`，可呼叫 `POST /internal/daily-radar/chip-context/update`。每日正式 Daily Radar pipeline 已把 `lending` / `full_margin` 拆成不同小時的 refresh endpoints，確保 FinMind 免費 token quota 不會被同一小時集中消耗；獨立 workflow 仍保留為 shared context 維護與週頻 `weekly_major_holders` 更新路徑。本機 script 只能作為除錯輔助，不是正式更新路徑。週頻 `weekly_major_holders` 在台灣時間週日 07:30 排程更新。
 
@@ -632,7 +667,7 @@ GET 會依市場、查詢日、樣本期間、回應版本及來源資料指紋�
 | Idempotency | 同一 `run_date` 重跑需覆寫或建立新版本，策略需明確 |
 | Observability | 保存 universe count、prefilter count、candidate count、錯誤摘要 |
 | Partial failure | 單一資料源失敗不得讓全流程無聲失敗，需標示 data gap |
-| Request budget | TWSE `T86` / TPEX `3itrade_hedge` 各用一次 market-level 查詢歸檔法人日報，live universe 只讀 archive 並建立四條分法人 tracks；selected symbols capped 250；AVWAP / lending / full margin 拆成不同小時；正式 AVWAP refresh 使用本次 prepared selected symbols；先讀有效官方未還原歸檔，不足時上市 `.TW` 走 TWSE `STOCK_DAY`（每檔最多 2 路月份請求），明確 403 會停止當次 refresh 後續 TWSE 請求並切至 FinMind 完整窗口；上櫃 `.TWO` 由 FinMind 補取，非支援 symbol 只記 skipped reason；lending / full-margin 只對 selected symbols refresh 並重用同日 fresh cache；yfinance 只對缺少 final row 或 candidate/replay 必要資料的 selected symbols 做一次 batch download，並回寫 prepared universe 技術面 tracks；market index 只抓固定 benchmark；weekly major holders 由週頻背景 endpoint 更新 cache |
+| Request budget | TWSE `T86` / TPEX `3itrade_hedge` 各用一次 market-level 查詢歸檔法人日報，live universe 只讀 archive 並建立四條分法人 tracks；selected symbols capped 250；AVWAP / lending / full margin 拆成不同小時；正式 AVWAP refresh 使用本次 prepared selected symbols；先讀有效官方未還原歸檔，不足時上市 `.TW` 走 TWSE `STOCK_DAY`（每檔最多 2 路月份請求），明確 403 會停止當次 refresh 後續 TWSE 請求並切至 FinMind 完整窗口；上櫃 `.TWO` 由 FinMind 補取，非支援 symbol 只記 skipped reason；lending / full-margin 只對 selected symbols refresh 並重用同日 fresh cache；yfinance 只對缺少 final row 或 candidate/replay 必要資料的 selected symbols 做一次 batch download，並回寫 prepared universe 技術面 tracks；台股大盤使用 `TAIEX` 及官方 `TPEX`，廣度讀本地歸檔；weekly major holders 由週頻背景 endpoint 更新 cache |
 | Stale guard | 若核心資料日期過舊，run status 應標示 `stale_data` |
 | Required-step failure | Daily Radar 正式分段 pipeline 對 institutional-flow archive、lending、full margin、OHLCV、market context refresh step 採 fail-closed；任一步不是 `completed` 時 `run-scoring` 回 `409`，不持久化 candidates。AVWAP 是 optional evidence step，非 completed business status 會在 workflow log 顯示 missing symbols / missing reasons，candidate detail 以 missing caveat 呈現；獨立 chip-context workflow 對非 completed 業務狀態 fail job 以利監控 |
 | Background labels | `background_context_labels` 只描述背景脈絡與資料完整度，不作為 score driver、交易 action 或 portfolio recommendation |
@@ -724,7 +759,7 @@ MVP 不做以下事項：
 
 ## 16. MVP Definition of Done
 
-1. GitHub Actions 可呼叫 Zeabur 內部端點完成每日 run。
+1. GitHub Actions 可呼叫 Cloud Run 內部端點完成每日 run。
 2. 後端可用 deterministic rule-based pipeline 產出候選清單。
 3. 每筆候選都有 bucket、觀察等級或內部排序分數、風險標籤、規則解釋、market regime、relative strength trace 或缺資料原因、版本資訊與資料日期。
 4. 結果可持久化並依日期、symbol 查詢。

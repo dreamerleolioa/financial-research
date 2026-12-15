@@ -1,4 +1,4 @@
-import type { AnalyzeMarketContext, InstitutionalFlow, RecentBar } from "./analysisSchemas";
+import type { AnalyzeMarketContext, InstitutionalFlow, LocalSignals, RecentBar } from "./analysisSchemas";
 import type { SharedContextReadPayload } from "./sharedContextTypes";
 
 export interface AnalysisErrorDetail {
@@ -263,6 +263,7 @@ export interface AnalyzeResponse {
   command_language_deprecated?: Record<string, unknown>;
   institutional_flow?: InstitutionalFlow | null;
   market_context?: AnalyzeMarketContext | null;
+  local_signals?: LocalSignals | null;
   institutional_flow_label: string | null;
   data_confidence: number | null;
   is_final: boolean;

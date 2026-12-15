@@ -82,6 +82,60 @@ const marketContextSchema = z.object({
   market_risk_flags: z.array(z.string()).nullable().optional(),
 }).loose();
 
+const localAnchorSchema = z.object({
+  available: z.boolean().nullable().optional(),
+  avwap: nullableNumber.optional(),
+  distance_to_avwap_pct: nullableNumber.optional(),
+}).loose();
+
+const localSignalsSchema = z.object({
+  as_of_date: nullableString.optional(),
+  fundamental: z.object({
+    revenue_status: nullableString.optional(),
+    revenue_ym: nullableString.optional(),
+    revenue_yoy_pct: nullableNumber.optional(),
+    revenue_mom_pct: nullableNumber.optional(),
+    revenue_accelerating: z.boolean().nullable().optional(),
+    operating_profit_applicability: nullableString.optional(),
+    operating_margin_pct: nullableNumber.optional(),
+    non_operating_earnings_reliance: z.boolean().nullable().optional(),
+    ttm_eps: nullableNumber.optional(),
+    pe_current: nullableNumber.optional(),
+    pe_band: nullableString.optional(),
+    pe_percentile: nullableNumber.optional(),
+  }).loose().nullable().optional(),
+  active_etf: z.object({
+    freshness: nullableString.optional(),
+    as_of_date: nullableString.optional(),
+    active_buy_fund_count: nullableNumber.optional(),
+    active_sell_fund_count: nullableNumber.optional(),
+    direction: nullableString.optional(),
+  }).loose().nullable().optional(),
+  chip: z.object({
+    major_holders_freshness: nullableString.optional(),
+    major_holders_as_of_date: nullableString.optional(),
+    thousand_lot_delta_pct_pts: nullableNumber.optional(),
+    large_holder_400_delta_pct_pts: nullableNumber.optional(),
+    retail_delta_pct_pts: nullableNumber.optional(),
+    lending_pressure: nullableString.optional(),
+    lending_as_of_date: nullableString.optional(),
+  }).loose().nullable().optional(),
+  peer_strength: z.object({
+    industry_name: nullableString.optional(),
+    market_excess_return_20d: nullableNumber.optional(),
+    market_return_percentile: nullableNumber.optional(),
+    industry_excess_return_20d: nullableNumber.optional(),
+    industry_return_percentile: nullableNumber.optional(),
+    industry_rank_percentile: nullableNumber.optional(),
+  }).loose().nullable().optional(),
+  avwap: z.object({
+    freshness: nullableString.optional(),
+    data_date: nullableString.optional(),
+    anchors: z.record(z.string(), localAnchorSchema.nullable()).nullable().optional(),
+  }).loose().nullable().optional(),
+}).loose();
+
+export type LocalSignals = z.infer<typeof localSignalsSchema>;
 export type RecentBar = z.infer<typeof recentBarSchema>;
 export type InstitutionalFlow = z.infer<typeof institutionalFlowSchema>;
 export type AnalyzeMarketContext = z.infer<typeof marketContextSchema>;
@@ -265,6 +319,7 @@ export const analyzeResponseSchema = z
     command_language_deprecated: recordSchema.optional(),
     institutional_flow: institutionalFlowSchema.nullable().optional(),
     market_context: marketContextSchema.nullable().optional(),
+    local_signals: localSignalsSchema.nullable().optional(),
     institutional_flow_label: nullableString,
     data_confidence: nullableNumber,
     is_final: z.boolean(),

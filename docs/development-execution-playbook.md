@@ -21,11 +21,11 @@
 | 自動化 review 與歷史資料 | `docs/specs/ai-stock-sentinel-automation-review-spec.md` | 每日紀錄、cache、history loader、analysis log 行為改變時 |
 | Roadmap / release 決策 | `docs/specs/ai-stock-sentinel-execution-roadmap-spec.md` | 階段性需求、release gate、否決決策改變時 |
 | 專案入口 | `README.md` | 啟動方式、部署、環境變數、主要功能入口改變時 |
-| 後端自學導覽 | `docs/backend-self-study-guide.md` | 後端技術棧、模組讀法、需求實作對照或學習路線改變時 |
+| 主動式 ETF 區間觀察 | `docs/specs/active-etf-period-observation.md` | 區間比較、持股差異與共識口徑改變時 |
 
 維護原則：
 
-- 不再把 `docs/plans/` 視為長期架構事實來源。
+- 長期決策回寫對應規格，臨時計畫只記錄執行進度。
 - API 欄位的唯一正式 contract 是 `backend-api-technical-spec.md`；其他文件描述語意與邊界，避免複製完整 schema 後漂移。
 - Daily Radar 是 deterministic backend workflow，不得在文件中描述成 LLM 選股。
 - `shared_background_contexts` 是 evidence/cache，不是 action、ranking、verdict 或 classification 的覆寫來源。
@@ -36,11 +36,10 @@
 
 | 表面 | 入口 | 開發時必守邊界 |
 | ---- | ---- | -------------- |
-| 新倉分析 | `/analyze`, frontend `/analyze` | 用於研究 setup 與觀察條件；Python rule-based code 產生技術指標、風險語言與 trace；LLM 不估算數值、不覆寫 deterministic 欄位 |
-| 持股診斷 | `/analyze/position`, frontend `/portfolio` | 用於既有部位風險、續抱、減碼、出場檢查；不得回流成新倉建議 |
-| 持股紀律與復盤 | `/portfolio/*` | 以 `position_group_id` 串起持股、加碼、結案、事件 ledger、entry context、lifecycle plan、review |
+| 個股分析 | `POST /analyze`、前端 `/analyze` | `local_signals` 僅讀取截至快照日的本地證據，核對畫面與客觀資料包。 |
+| 主動式 ETF | `/active-etf` | 分開驗證單日及區間共識，缺少快照時保留缺口。 |
 | Daily Radar | `/internal/daily-radar/*`, `GET /daily-radar/*`, frontend `/daily-radar` | 收盤後產生隔日觀察清單；`observation_score` 用於排序、校準與 trace，不是勝率或交易建議 |
-| Shared Context | `shared_background_contexts`, `shared_context.py` | 只作 evidence、caveat、data quality trace；missing/stale/not-applicable 不阻斷主要 workflow |
+| Shared Context | `shared_background_contexts` | 按用途與日期篩選。月營收缺漏不補零，雷達必要的借券與融資融券須通過發布檢查。 |
 
 ---
 
@@ -149,7 +148,7 @@ git diff --check -- README.md docs/specs docs/development-execution-playbook.md
 rg -n 'requirements[.]txt|Rende[r]|Python 3[.]10|Node[.]js 20|docs/plans/202[6]|monthly-rule[-]review' README.md docs/specs
 ```
 
-`docs/plans/` 字串本身可在 specs 維護規則中出現，但不得再指向已刪除的舊日期 plan 作為正式依據。
+維護規格時一併核對 README、文件地圖與相對連結，避免引用已清除的臨時計畫。
 
 ---
 

@@ -861,8 +861,10 @@ def _normalize_technical_payload(symbol: str, payload: Mapping[str, Any]) -> dic
     return technical
 
 
-def _build_technical_payload(symbol: str, frame: Any, *, run_date: date, name: str | None = None) -> dict[str, Any] | None:
-    if not _has_required_ohlcv_data(frame):
+def _build_technical_payload(
+    symbol: str, frame: Any, *, run_date: date, name: str | None = None, require_volume: bool = True,
+) -> dict[str, Any] | None:
+    if not _has_required_ohlcv_data(frame, require_volume=require_volume):
         return None
 
     closes = _series_numbers(frame, "Close")
@@ -875,8 +877,9 @@ def _build_technical_payload(symbol: str, frame: Any, *, run_date: date, name: s
     open_price = _last(opens)
     high = _last(highs)
     low = _last(lows)
-    volume = int(_last(volumes))
-    avg_volume_20 = _mean(volumes[-20:])
+    # Price-only index series (TPEX inx) have no reported volume.
+    volume = int(_last(volumes)) if volumes else None
+    avg_volume_20 = _mean(volumes[-20:]) if volumes else None
     data_date = _last_index_date(frame) or run_date.isoformat()
     profile_payload = build_technical_profile_payload(
         closes=closes,
@@ -1081,10 +1084,13 @@ def _trim_trailing_incomplete_ohlcv_rows(frame: Any) -> Any:
     return frame.iloc[0:0]
 
 
-def _has_required_ohlcv_data(frame: Any) -> bool:
+def _has_required_ohlcv_data(frame: Any, *, require_volume: bool = True) -> bool:
     if getattr(frame, "empty", False):
         return False
-    return all(_series_numbers(frame, field_name) for field_name in ("Open", "High", "Low", "Close", "Volume"))
+    fields = ("Open", "High", "Low", "Close")
+    if require_volume:
+        fields += ("Volume",)
+    return all(_series_numbers(frame, field_name) for field_name in fields)
 
 
 def _series_numbers(frame: Any, field_name: str) -> list[float]:

@@ -465,6 +465,36 @@ def test_daily_radar_missing_scoring_inputs_are_rejected_and_never_add_positive_
     assert result["observation_score"] == 0
 
 
+@pytest.mark.parametrize("prices, flow, penalty", [
+    ({}, {}, 10),
+    ({}, {"consecutive_positive_days": 0, "same_day_net_buy": 100}, 10),
+    ({"high": 101.925, "low": 98.425}, {}, 10),  # 3.5% range, 55% upper wick
+    ({"high": 102, "low": 99}, {}, 0),
+    ({"high": 102, "low": 98}, {}, 0),
+    ({"open": 102}, {}, 0),
+    ({"high": None}, {}, 0),
+    ({"low": float("nan")}, {}, 0),
+    ({"close": 0}, {}, 0),
+    ({}, {"consecutive_positive_days": 2}, 0),
+    ({}, {"consecutive_positive_days": None}, 0),
+    ({}, {"consecutive_positive_days": float("inf")}, 0),
+    ({}, {"three_party_net_shares": None}, 0),
+    ({}, {"three_party_net_shares": -1}, 0),
+    ({}, {"same_day_net_buy": 0}, 0),
+    ({}, {"cumulative_net_buy": 6350}, 0),
+])
+def test_single_day_upper_wick_penalty_is_ablated_only_with_complete_evidence(prices, flow, penalty):
+    record = deepcopy(_joined_records_by_symbol()["2330.TW"])
+    record["ohlcv"].update({"open": 100, "close": 100, "low": 98, "high": 103, **prices})
+    record["institutional_flow"].update({"consecutive_positive_days": 1, **flow})
+    code = "institutional_single_day_upper_wick_risk"
+    scored = score_daily_radar_record(record)
+    excluded = score_daily_radar_record(record, excluded_rule_codes={code})
+    bucket = "institutional_accumulation"
+    assert excluded["bucket_scores"][bucket] - scored["bucket_scores"][bucket] == penalty
+    assert (code in scored["score_breakdown"]["selection_rule_codes"]) == bool(penalty)
+
+
 def test_daily_radar_scores_same_day_only_institutional_net_buy_signal() -> None:
     record = deepcopy(_joined_records_by_symbol()["2330.TW"])
     record["institutional_flow"] = {
@@ -656,10 +686,10 @@ def test_daily_radar_scoring_preserves_traceable_bucket_rules_and_breakdown() ->
     assert breakdown["risk_penalties"] == []
     assert result["data_dates"]["market_index"] == "2026-05-29"
     assert result["input_snapshot"]["market_context"]["regime"] == "constructive"
-    assert result["scoring_version"] == "daily-radar-scoring-v3.0"
-    assert result["rule_version"] == "daily-radar-rules-v3.0"
-    assert breakdown["scoring_version"] == "daily-radar-scoring-v3.0"
-    assert breakdown["rule_version"] == "daily-radar-rules-v3.0"
+    assert result["scoring_version"] == "daily-radar-scoring-v3.1"
+    assert result["rule_version"] == "daily-radar-rules-v3.1"
+    assert breakdown["scoring_version"] == "daily-radar-scoring-v3.1"
+    assert breakdown["rule_version"] == "daily-radar-rules-v3.1"
 
 
 def test_daily_radar_counterfactual_exclusion_uses_same_input_without_mutating_default_score() -> None:
@@ -759,8 +789,8 @@ def test_daily_radar_scoring_applies_relative_strength_component_and_replayable_
     assert result["data_dates"]["relative_strength"] == "2026-05-29"
     assert result["input_snapshot"]["relative_strength"] == relative_strength
     assert result["input_snapshot"]["versions"] == {
-        "scoring_version": "daily-radar-scoring-v3.0",
-        "rule_version": "daily-radar-rules-v3.0",
+        "scoring_version": "daily-radar-scoring-v3.1",
+        "rule_version": "daily-radar-rules-v3.1",
         "config_version": "daily-radar-scoring-config-v3",
     }
     assert result["input_snapshot"]["replay_input"]["schema_version"] == "daily-radar-replay-input-v2"
@@ -878,6 +908,48 @@ def test_daily_radar_scoring_applies_flow_conflict_and_market_weakness_penalties
         and penalty["details"]["market"]["market_risk_flags"] == ["market_weakness"]
         for penalty in weak_market["score_breakdown"]["risk_penalties"]
     )
+
+
+@pytest.mark.parametrize(("symbol", "peer", "penalized"), [
+    ("2330.TW", {}, True),
+    ("2330.TW", {"industry_rank_percentile": 90, "industry_excess_return_20d": 0.05}, True),
+    ("2330.TW", {"market_excess_return_20d": 0.05, "market_return_percentile": 80}, False),
+    ("6488.TWO", {"market_excess_return_20d": 0.05, "market_return_percentile": 80}, True),
+])
+def test_divergence_removes_tailwind_and_penalizes_unconfirmed_or_otc_stocks(symbol, peer, penalized):
+    record = _joined_records_by_symbol()["2330.TW"] | {
+        "symbol": symbol, "selection_signals": {"peer_strength": peer},
+    }
+    context = _market_context()
+    baseline = score_daily_radar_record(record, market_context=context)
+    context["market"].update(index_breadth_divergence=True, market_risk_flags=["index_breadth_divergence"])
+    result = score_daily_radar_record(record, market_context=context)
+    breakdown = result["score_breakdown"]
+    rule = "risk_market_breadth_divergence"
+    assert (rule in breakdown["selection_rule_codes"]) is penalized
+    assert breakdown["market_context"]["score"] == (0 if penalized else 4)
+    assert result["observation_score"] == baseline["observation_score"] - (8 if penalized else 0)
+    excluded = score_daily_radar_record(record, market_context=context, excluded_rule_codes={rule})
+    assert excluded["observation_score"] == baseline["observation_score"]
+
+
+@pytest.mark.parametrize("symbol", ["2330.TW", "6488.TWO"])
+def test_resilient_otc_only_neutralizes_weak_market_for_otc_candidates(symbol):
+    record = _joined_records_by_symbol()["2330.TW"] | {"symbol": symbol}
+    context = _weak_market_context()
+    context["market"].update(regime="risk_off", small_cap_resilient=True)
+    result = score_daily_radar_record(record, market_context=context)
+    assert ("market_weakness" in result["risk_labels"]) is symbol.endswith(".TW")
+    assert result["score_breakdown"]["market_context"]["score"] == (0 if symbol.endswith(".TWO") else -4)
+    assert result["score_breakdown"]["risk_adjustment"] == (0 if symbol.endswith(".TWO") else -12)
+
+
+def test_legacy_market_fixture_preserves_all_scores_without_breadth():
+    scores = score_daily_radar_records(_joined_records_by_symbol().values(), market_context=_market_context())
+    assert {item["symbol"]: item["observation_score"] for item in scores} == {
+        "2330.TW": 82, "2454.TW": 85, "3034.TW": 96, "2303.TW": 92,
+        "1101.TW": 39, "2603.TW": 0, "3661.TW": 40, "1605.TW": 7,
+    }
 
 
 def test_daily_radar_scoring_keeps_missing_market_context_neutral_without_faking_signal() -> None:
@@ -1070,6 +1142,78 @@ def test_v3_cross_confirmation_cap_and_independent_ablation() -> None:
         changed = deepcopy(record)
         changed["selection_signals"]["fundamental"][field] = value
         assert "fundamental_growth" not in score_daily_radar_record(changed)["score_breakdown"]["cross_confirmation"]["components"]
+
+
+@pytest.mark.parametrize(("fields", "points"), [
+    ({"revenue_accelerating": True, "revenue_yoy_pct": 9}, 3),
+    ({"revenue_yoy_pct": 20, "revenue_mom_pct": None}, 0),
+    ({"revenue_yoy_pct": 30}, 0),
+    ({"revenue_yoy_pct": 30, "revenue_mom_pct": float("nan")}, 0),
+    ({"revenue_yoy_pct": 20, "revenue_mom_pct": 0}, 3),
+    ({"revenue_yoy_pct": 20, "revenue_mom_pct": -0.1}, 0),
+    ({"revenue_yoy_pct": 19.99}, 0),
+    ({"revenue_yoy_pct": float("inf")}, 0),
+    ({"revenue_yoy_pct": 30, "revenue_status": "stale"}, 0),
+    ({"revenue_accelerating": True, "is_loss_making": True}, 0),
+])
+def test_monthly_revenue_confirmation_is_bounded_and_independently_ablated(fields, points):
+    record = _selection_record()
+    f = {"is_loss_making": False, "revenue_status": "available", **fields}
+    record["selection_signals"] = {"fundamental": f}
+    code = "cross_confirmation_monthly_revenue_momentum"
+    result = score_daily_radar_record(record)
+    baseline = score_daily_radar_record(record, excluded_rule_codes={code})
+    assert result["observation_score"] == baseline["observation_score"] + points
+    assert (code in result["score_breakdown"]["selection_rule_codes"]) == bool(points)
+    assert code not in baseline["score_breakdown"]["selection_rule_codes"]
+    if points:
+        capped = _selection_record()
+        capped["selection_signals"]["fundamental"].update(f)
+        cross = score_daily_radar_record(capped)["score_breakdown"]["cross_confirmation"]
+        assert "monthly_revenue_momentum" in cross["components"] and cross["score"] == 14
+
+
+@pytest.mark.parametrize(("reliance", "slump"), [(True, False), (False, True), (True, True)])
+def test_core_operating_loss_or_revenue_slump_withdraws_growth_and_penalizes_once(reliance, slump):
+    record = _selection_record()
+    f = record["selection_signals"]["fundamental"]
+    f.update(non_operating_earnings_reliance=reliance, operating_income=-5 if reliance else 15,
+             revenue_status="available", revenue_contracting=slump, revenue_accelerating=not slump,
+             revenue_yoy_pct=-20 if slump else 30, revenue_mom_pct=4)
+    code = "risk_core_operating_loss_or_revenue_slump"
+    result = score_daily_radar_record(record)
+    _assert_score_contract(result)
+    breakdown = result["score_breakdown"]
+    assert not {"fundamental_growth", "monthly_revenue_momentum"} & set(breakdown["cross_confirmation"]["components"])
+    assert code in breakdown["selection_rule_codes"]
+    penalty, = breakdown["risk_penalties"]
+    assert penalty["rule_code"] == code and penalty["score_adjustment"] == -6
+    if reliance:
+        assert "本業" in penalty["reason"]
+    if slump:
+        assert "營收" in penalty["reason"]
+    ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+    assert ablated["observation_score"] == result["observation_score"] + 6
+    assert ablated["score_breakdown"]["risk_penalties"] == []
+
+
+@pytest.mark.parametrize("with_selection", [False, True])
+def test_legacy_replay_ranking_and_scores_are_unchanged_without_new_evidence(with_selection):
+    records = _joined_records_by_symbol()
+    if with_selection:
+        records["2330.TW"] = _selection_record()
+
+    def ranking():
+        scores = score_daily_radar_records(records.values(), market_context=_market_context())
+        return sorted((-row["observation_score"], row["symbol"], row["primary_bucket"]) for row in scores)
+
+    before = ranking()
+    for record in records.values():
+        f = record.setdefault("selection_signals", {}).setdefault("fundamental", {})
+        f.update(revenue_status="unavailable", operating_profit_applicability="unavailable",
+                 operating_income=None, non_operating_earnings_reliance=False,
+                 revenue_yoy_pct=None, revenue_accelerating=False, revenue_contracting=False)
+    assert ranking() == before
 
 
 @pytest.mark.parametrize(("market_excess", "market_rank", "industry_rank", "industry_excess", "expected"), [

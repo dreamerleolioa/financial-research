@@ -6,11 +6,45 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from math import isfinite
 import re
 from typing import Any
 
+from ai_stock_sentinel.daily_radar.universe import is_daily_radar_supported_symbol
+
 
 _MOPS_MISSING_EPS_TOKENS = frozenset({"", "-", "--"})
+_MONTHLY_REVENUE_FIELDS = {
+    "current_month_revenue": "營業收入-當月營收",
+    "prior_month_revenue": "營業收入-上月營收",
+    "prior_year_month_revenue": "營業收入-去年當月營收",
+    "mom_pct": "營業收入-上月比較增減(%)",
+    "yoy_pct": "營業收入-去年同月增減(%)",
+    "cumulative_revenue": "累計營業收入-當月累計營收",
+    "prior_year_cumulative_revenue": "累計營業收入-去年累計營收",
+    "cumulative_yoy_pct": "累計營業收入-前期比較增減(%)",
+}
+
+
+@dataclass(frozen=True)
+class NormalizedMonthlyRevenue:
+    symbol: str
+    market: str
+    source_dataset: str
+    source_report_date: date | None
+    payload_hash: str
+    revenue_year: int
+    revenue_month: int
+    revenue_ym: str
+    industry_name: str | None
+    current_month_revenue: float | None
+    prior_month_revenue: float | None
+    prior_year_month_revenue: float | None
+    mom_pct: float | None
+    yoy_pct: float | None
+    cumulative_revenue: float | None
+    prior_year_cumulative_revenue: float | None
+    cumulative_yoy_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -54,6 +88,57 @@ class NormalizedDividendEvent:
     event_key: str
     payload_hash: str
     raw_payload: dict[str, Any]
+
+
+def official_financial_number(value: Any) -> float | None:
+    """Parse a reported amount or percentage without synthesizing zeroes."""
+    if isinstance(value, str):
+        if "_" in value or ("," in value and not re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+(\.\d+)?", value.strip())):
+            return None
+    parsed = _decimal(value)
+    if parsed is None or not parsed.is_finite():
+        return None
+    number = float(parsed)
+    return number if isfinite(number) else None
+
+
+def normalize_official_monthly_revenue_rows(
+    rows: Iterable[Mapping[str, Any]], *, market: str, source_dataset: str,
+) -> list[NormalizedMonthlyRevenue]:
+    if market not in {"TW", "TWO"}:
+        raise ValueError("unsupported monthly revenue market")
+    normalized = []
+    for row in rows:
+        if not isinstance(row, Mapping) or "公司代號" not in row:
+            raise ValueError("invalid monthly revenue row")
+        stock_id = _first_text(row, "公司代號")
+        if not stock_id:
+            raise ValueError("missing monthly revenue company code")
+        symbol = f"{stock_id}.{market}"
+        if not re.fullmatch(r"[1-9]\d{3}", stock_id) or not is_daily_radar_supported_symbol(symbol):
+            continue
+        ym = _first_text(row, "資料年月") or ""
+        if not re.fullmatch(r"\d{3}(0[1-9]|1[0-2])", ym) or int(ym[:3]) == 0:
+            raise ValueError("invalid monthly revenue period")
+        if not any(field in row for field in _MONTHLY_REVENUE_FIELDS.values()):
+            raise ValueError("missing monthly revenue fields")
+        report = _first_text(row, "出表日期")
+        if report and not re.fullmatch(r"\d{7,8}", report):
+            raise ValueError("invalid monthly revenue report date")
+        report_date = _required_date(report) if report else None
+        year, month = _calendar_year(ym[:3]), int(ym[3:])
+        industry = _first_text(row, "產業別")
+        if industry in {"-", "--"}:
+            industry = None
+        values = {key: official_financial_number(row.get(field)) for key, field in _MONTHLY_REVENUE_FIELDS.items()}
+        # A new export date alone is not a revision of the monthly figures.
+        payload_hash = _payload_hash({"symbol": symbol, "ym": ym, "industry_name": industry, **values})
+        normalized.append(NormalizedMonthlyRevenue(
+            symbol=symbol, market=market, source_dataset=source_dataset, source_report_date=report_date,
+            payload_hash=payload_hash, revenue_year=year, revenue_month=month,
+            revenue_ym=f"{year:04d}-{month:02d}", industry_name=industry, **values,
+        ))
+    return normalized
 
 
 def normalize_official_statement_rows(
@@ -548,10 +633,13 @@ def _normalize_field(value: str) -> str:
 __all__ = [
     "NormalizedDividendEvent",
     "NormalizedFundamentalPeriod",
+    "NormalizedMonthlyRevenue",
     "normalize_finmind_dividend_rows",
     "normalize_finmind_statement_rows",
     "normalize_mops_historical_eps_payload",
+    "normalize_official_monthly_revenue_rows",
     "normalize_official_statement_rows",
     "normalize_tpex_ex_dividend_payload",
     "normalize_twse_dividend_rows",
+    "official_financial_number",
 ]

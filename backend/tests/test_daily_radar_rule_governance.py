@@ -65,10 +65,16 @@ def _compile_jsonb_for_sqlite(type_, compiler, **kw):
 
 ROOT = Path(__file__).parents[1]
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "daily_radar"
+NEW_V31_RULES = {
+    "cross_confirmation_monthly_revenue_momentum", "risk_core_operating_loss_or_revenue_slump",
+    "risk_market_breadth_divergence", "institutional_single_day_upper_wick_risk",
+}
 
 
 def test_rule_registry_covers_every_scoring_rule_and_active_score_driver() -> None:
     registry = get_rule_registry()
+    assert {code for code, entry in registry.items()
+            if entry.first_version == "daily-radar-rules-v3.1"} == NEW_V31_RULES
     scoring_source = (ROOT / "src" / "ai_stock_sentinel" / "daily_radar" / "scoring.py").read_text(
         encoding="utf-8"
     )
@@ -106,6 +112,45 @@ def test_context_only_rules_are_governed_out_of_live_scoring() -> None:
         assert f'_rule("{code}"' not in scoring_source
         with pytest.raises(ValueError):
             assert_rule_can_affect_score(code)
+
+
+def test_governance_flags_outlier_supported_means_and_reports_group_medians():
+    code = "institutional_net_positive"
+    rows = [
+        {"window_days": days, "candidate_snapshot": {"matched_rule_codes": [code]},
+         "outcome": {"excess_return_vs_benchmark_pct": excess, "hit_above_threshold": excess > 0,
+                     "max_adverse_excursion_pct": mae}}
+        for days in (5, 10)
+        for excess, mae in [(-4, -6), (-3, -4), (-1, None), (60, -1)]
+    ]
+    recommendations = rule_governance_module._rule_recommendations(rows, min_sample_count=4)
+    rule = next(r for r in recommendations if r["rule_code"] == code)
+    metrics = rule["metrics_by_window"]["5"]
+    assert metrics["average_excess_return_vs_benchmark_pct"] == 13
+    assert metrics["median_excess_return_vs_benchmark_pct"] == -2
+    assert metrics["median_max_adverse_excursion_pct"] == -4
+    assert rule["automated_recommendation"] == "review_for_demotion_or_context_only"
+    group = rule_governance_module._ablation_group_row("institutional_flow", 5, rows, min_sample_count=4)
+    assert group["median_excess_return_vs_benchmark_pct_with_group"] == -2
+    assert group["median_max_adverse_excursion_pct_with_group"] == -4
+    assert group["median_excess_return_vs_benchmark_pct_without_group"] is None
+    report = rule_governance_module.render_rule_review_markdown({"rule_recommendations": [rule]})
+    assert "| institutional_net_positive | 5 | 4 | 13 | -2 | -4 | 0.25 |" in report
+
+
+@pytest.mark.parametrize("second_count, mean, hit_rate, review", [
+    (19, 1, .2, False), (19, -1, .5, False), (20, 1, .45, False),
+    (20, 1, .44, True), (20, -1, .6, True), (20, 1, None, False),
+])
+def test_rule_demotion_requires_two_mature_windows_with_same_failure(second_count, mean, hit_rate, review):
+    metrics = {"sample_count": 20, "average_excess_return_vs_benchmark_pct": mean,
+               "median_excess_return_vs_benchmark_pct": -1, "hit_rate_above_threshold": hit_rate}
+    windows = {"5": metrics, "10": dict(metrics, sample_count=second_count)}
+    recommend = rule_governance_module._rule_recommendation
+    registry = get_rule_registry()
+    result = recommend(registry["institutional_net_positive"], windows, 20, 20)
+    assert result == ("review_for_demotion_or_context_only" if review else "retain_pending_human_review")
+    assert recommend(registry["news_sentiment_context"], windows, 20, 20) == "keep_out_of_live_score"
 
 
 def test_ablation_report_fixture_is_deterministic_and_marks_low_samples() -> None:
@@ -480,6 +525,9 @@ def test_bucket_counterfactual_uses_stable_baseline_bucket_cohort() -> None:
     bottoming = impacts["bottoming_reversal"]
 
     assert bottoming["cohort"] == "baseline_primary_bucket_anchor"
+    assert bottoming["median_excess_return_vs_benchmark_pct_baseline"] == 1
+    assert bottoming["median_excess_return_vs_benchmark_pct_ablated"] == 3
+    assert bottoming["median_max_adverse_excursion_pct_ablated"] == -1
     assert bottoming["intervention_scope"] == "bucket_local_owned_rules_removal"
     assert bottoming["excluded_rule_codes"] == ["bottoming_macd_improving"]
     assert bottoming["selection_membership_changed_count"] == 2
@@ -1369,9 +1417,14 @@ def test_v3_monthly_replay_attributes_selection_rules_and_ablates_all_groups() -
         rows = [r for r in report["ablation_summary"] if r["group"] == group]
         assert rows and all(r["method"] == "same_input_counterfactual_replay" for r in rows)
         assert all(code in r["excluded_rule_codes"] for r in rows)
+        if group == "fundamental_signals":
+            for new_code in ("cross_confirmation_monthly_revenue_momentum", "risk_core_operating_loss_or_revenue_slump"):
+                assert all(new_code in r["excluded_rule_codes"] for r in rows)
+                assert registry[new_code].last_reviewed_version == RULE_VERSION
         assert counts[code] == 1
         for excluded in rows[0]["excluded_rule_codes"]:
-            assert registry[excluded].first_version == "daily-radar-rules-v3.0"
+            expected = "daily-radar-rules-v3.1" if excluded in NEW_V31_RULES else "daily-radar-rules-v3.0"
+            assert registry[excluded].first_version == expected
             assert registry[excluded].ablation_group == group
             if excluded.startswith("risk_"):
                 assert registry[excluded].tier == "risk_modifier"

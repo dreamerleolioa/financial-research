@@ -15,14 +15,13 @@ POLICY = 'radar-durable-v1'
 LANES = ('publication', 'signal_close', 'next_open', 'auxiliary')
 OWNER_LANES = {'radar': ('publication', 'auxiliary'), 'validation': ('signal_close', 'next_open')}
 TIMES = {'market-session': (17, 30), 'institutional': (17, 30), 'market-bars': (17, 45),
- 'prepare': (18, 0), 'avwap': (19, 0), 'lending': (20, 0), 'full-margin': (21, 30),
- 'ohlcv': (22, 30), 'managed-raw': (22, 30), 'market-context': (23, 30),
- 'calendar': (23, 50), 'window': (23, 50), 'scoring': (0, 30)}
+ 'prepare': (18, 0), 'avwap': (19, 0), 'lending': (20, 0), 'full-margin': (21, 15),
+ 'ohlcv': (21, 20), 'managed-raw': (21, 25), 'market-context': (21, 25),
+ 'calendar': (23, 50), 'window': (23, 50), 'scoring': (21, 30)}
 
 
 def stage_time(run_date, stage):
-    day = run_date + timedelta(days=1) if stage == 'scoring' else run_date
-    return datetime.combine(day, time(*TIMES[stage]), ZoneInfo('Asia/Taipei')).astimezone(timezone.utc)
+    return datetime.combine(run_date, time(*TIMES[stage]), ZoneInfo('Asia/Taipei')).astimezone(timezone.utc)
 
 
 def prepared_generation(prepared):

@@ -1,0 +1,436 @@
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ai_stock_sentinel.daily_radar.router import router
+from ai_stock_sentinel.db.models import (
+    DailyRadarCandidate, DailyRadarRun, SharedBackgroundContext, StockRawData, TaiwanDailyBar,
+    TaiwanInstitutionalFlow, TaiwanInstitutionalReportSnapshot,
+)
+from ai_stock_sentinel.db.session import get_db
+from test_radar_jobs import db
+
+
+DAY = date(2026, 12, 14)
+URL = "https://discord.com/api/webhooks/123/private-token"
+PATH = "/internal/daily-radar/notify-discord"
+BODY = {"run_date": DAY.isoformat()}
+
+
+@pytest.fixture
+def client(db, monkeypatch):
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "internal")
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = lambda: db
+    return TestClient(app, headers={"Authorization": "Bearer internal"})
+
+
+def candidate(code, score=70, *, repeat="repeat", close=100, indicators=None, shadow=False, **kwargs):
+    return DailyRadarCandidate(
+        symbol=f"{code}.TW", name=f"公司{code}", observation_score=score, repeat_status=repeat,
+        primary_bucket="support_retest", explanation="", selection_status="shadow" if shadow else "selected",
+        shadow_cohort="comparable" if shadow else None,
+        input_snapshot={"ohlcv": {"close": close, "previous_close": 99}, "indicators": indicators or {},
+                        "market_context": {"regime": "constructive", "pct_above_ma20": 62.5}},
+        **kwargs,
+    )
+
+
+def publish(db, *rows, day=DAY, status="completed", market="TW", errors=None):
+    run = DailyRadarRun(run_date=day, market=market, status=status, candidates=list(rows), errors=errors,
+                        candidate_count=sum(c.selection_status == "selected" for c in rows))
+    db.add(run)
+    db.commit()
+    return run
+
+
+def test_focus_prioritizes_new_and_upgraded_and_limits_each_section(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    publish(db, *(candidate(i) for i in range(1000, 1010)), day=DAY - timedelta(days=3))
+    rows = [candidate(i, 100-i+1000, indicators={"ma20": 98}) for i in range(1000, 1006)]
+    rows += [candidate(1006, 20, repeat="new", indicators={"support_level": 95}, risk_labels=["overextended"]),
+             candidate(1007, 30, repeat="upgraded"), candidate(1008, 101, shadow=True)]
+    result = build_digest(db, publish(db, *rows))
+    focus = result.split("近期焦點")[0]
+    assert str(DAY) in focus and "趨勢偏強" in focus and "入選 8" in focus and "62.5%" in focus
+    assert focus.count("公司") == 5
+    assert focus.index("1007") < focus.index("1006") < focus.index("1000")
+    assert "1003" not in focus and "1008" not in focus
+    assert all(word in focus for word in ["支撐回測", "收盤 100", "MA20 98", "前低 95", "短線過熱"])
+    assert "1007" in result.split("近期焦點")[1] and "升級" in result
+
+
+@pytest.mark.parametrize("ratio, expected", [(0.314, "31.4%"), (0, "0%"), (None, "62.5%")])
+def test_digest_reads_nested_market_breadth_before_legacy_percent(db, ratio, expected):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    row = candidate(1000)
+    row.input_snapshot["market_context"].update(
+        breadth={"freshness": "fresh", "all": {"pct_above_ma20": ratio}},
+        otc_market={"freshness": "fresh", "regime": "risk_off"},
+        index_breadth_divergence=True,
+    )
+    digest = build_digest(db, publish(db, row))
+    assert f"站上 MA20 {expected}" in digest
+    assert "櫃買 風險偏高" in digest and "指數與廣度背離" in digest
+
+
+def test_tracking_uses_prior_five_public_dates_latest_revision_top_ten_and_today_only(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    for days in (3, 4, 5, 6):
+        publish(db, day=DAY - timedelta(days=days))
+    publish(db, candidate(1011), day=DAY - timedelta(days=7))
+    publish(db, *(candidate(i, 90 - i + 1000) for i in range(1000, 1011)),
+            candidate(1012, 100, shadow=True), day=DAY - timedelta(days=7))
+    publish(db, candidate(1013), day=DAY - timedelta(days=8))
+    publish(db, candidate(1014), market="US", day=DAY - timedelta(days=1))
+    publish(db, candidate(1015), day=DAY - timedelta(days=2))
+    publish(db, day=DAY - timedelta(days=2), status="invalidated")
+    publish(db, candidate(1016), day=DAY + timedelta(days=1))
+    db.add(StockRawData(symbol="1004.TW", record_date=DAY, raw_data_is_final=True, technical={
+        "ohlcv": {"close": 98, "previous_close": 101},
+        "data_dates": {k: str(DAY) for k in ("ohlcv", "technical_indicators", "technical_profile")}}))
+    db.add(StockRawData(symbol="1005.TW", record_date=DAY, raw_data_is_final=True, technical={
+        "ohlcv": {"close": 50}, "indicators": {"ma20": 99}, "data_dates": {"ohlcv": "2026-12-15"}}))
+    db.add(StockRawData(symbol="1006.TW", record_date=DAY, raw_data_is_final=False, technical={
+        "ohlcv": {"close": 50}, "indicators": {"ma20": 99}}))
+    run = publish(db,
+        candidate(1000, indicators={"resistance_level": 99, "volume_ratio": 1.2}),
+        candidate(1001, indicators={"ma20": 101}, shadow=True),
+        candidate(1002, indicators={"prior_high_20d": 99, "volume_ratio": 1.19}),
+        candidate(1007, indicators={"prior_high_20d": 100, "volume_ratio": 2}),
+        candidate(1008, indicators={"prior_high_20d": 99, "volume_ratio": 2}),
+        candidate(1009, shadow=True, prefilter_status="rejected", prefilter_reasons=[{"code": "margin_risk"}]),
+        *(candidate(i, repeat="upgraded") for i in range(1010, 1017)),
+        errors=[{"code": "prefilter_rejected", "symbol": "1003.TW", "reasons": ["weak_structure"]}])
+    tracking = build_digest(db, run).split("近期焦點")[1]
+    strong, weak = tracking.split("轉弱")
+    assert "1000" in strong and "1008" in strong and "突破" in strong
+    assert all(word in weak for word in ("1001", "MA20", "1003", "結構偏弱", "1004", "退榜", "1009", "融資風險"))
+    assert all(str(i) not in tracking for i in [1002, 1005, 1006, 1007, *range(1010, 1017)])
+
+
+def _tracking_bars(code, *, close=95, opening=94, volume=1320):
+    days = [DAY - timedelta(days=i) for i in range(32) if (DAY - timedelta(days=i)).weekday() < 5]
+    return [TaiwanDailyBar(
+        symbol=f"{code}.TW", market="TW", trade_date=day,
+        open=opening if i == 0 else 100, close=close if i == 0 else 100,
+        high=max(close, opening) if i == 0 else (103 if i == 20 else 101),
+        low=min(close, opening) if i == 0 else 99, volume=volume if i == 0 else (3000 if i == 20 else 1000),
+        dataset="taiwan_market_daily_ohlcv", source_provider="official", source_dataset="fixture", is_final=True,
+    ) for i, day in enumerate(days[:21])]
+
+
+def test_former_leaders_use_final_market_bars_for_ma20_and_breakout_without_raw_data(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    weak = _tracking_bars(2454)
+    strong = _tracking_bars(2330, close=105, opening=104)
+    publish(db, candidate(2454), candidate(2330), day=weak[1].trade_date)
+    future = _tracking_bars(2454, close=200)[0]
+    future.trade_date = DAY + timedelta(days=1)
+    db.add_all([*weak, *strong, future])
+    tracking = build_digest(db, publish(db)).split("近期焦點")[1]
+    assert "2454.TW 公司2454｜跌破 MA20 99.75" in tracking
+    assert "2330.TW 公司2330｜帶量突破前高 103（量比 1.20）" in tracking
+
+
+def test_stale_raw_falls_back_to_official_previous_close_when_still_above_ma20(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    bars = _tracking_bars(2454, close=104, opening=103)
+    bars[1].close = bars[1].high = 105
+    publish(db, candidate(2454), day=bars[1].trade_date)
+    db.add_all(bars)
+    db.add(StockRawData(symbol="2454.TW", record_date=DAY, raw_data_is_final=True, technical={
+        "ohlcv": {"close": 100}, "indicators": {"ma20": 102},
+        "data_dates": {k: str(bars[1].trade_date) for k in ("ohlcv", "technical_indicators", "technical_profile")}}))
+    tracking = build_digest(db, publish(db)).split("近期焦點")[1]
+    assert "2454.TW 公司2454｜退榜且收低" in tracking
+
+
+@pytest.mark.parametrize("defect", [
+    "short", "gap", "unfinalized", "wrong_dataset", "jump", "volume", "nonfinite_volume", "close",
+])
+def test_incomplete_or_discontinuous_archive_keeps_only_daily_tracking(db, defect):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    bars = _tracking_bars(2454, opening=96)
+    publish(db, candidate(2454), day=bars[1].trade_date)
+    if defect == "short":
+        bars.pop()
+    elif defect == "gap":
+        db.add(_tracking_bars(2330)[10])
+        bars[10].trade_date = bars[-1].trade_date - timedelta(days=1)
+    elif defect == "unfinalized":
+        bars[10].is_final = False
+    elif defect == "wrong_dataset":
+        bars[10].dataset = "other"
+    elif defect == "jump":
+        bars[-1].close = 80  # 80 -> 100 is exactly +25%
+    elif defect == "volume":
+        bars[10].volume = -1
+    elif defect == "nonfinite_volume":
+        bars[10].volume = float("inf")
+    elif defect == "close":
+        bars[10].close = 0
+    db.add_all(bars)
+    tracking = build_digest(db, publish(db)).split("近期焦點")[1]
+    assert "2454.TW 公司2454｜退榜且收黑" in tracking
+    assert "MA20" not in tracking and "突破前高" not in tracking
+
+
+def test_archive_never_replaces_fresh_raw_or_confirms_breakout_with_zero_prior_volume(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    bars = _tracking_bars(2454, close=105, opening=104)
+    for bar in bars[1:]:
+        bar.volume = 0
+    publish(db, candidate(2330), candidate(2454), day=bars[1].trade_date)
+    db.add_all([*bars, *_tracking_bars(2330)])
+    db.add(StockRawData(symbol="2330.TW", record_date=DAY, raw_data_is_final=True, technical={
+        "ohlcv": {"close": 105, "previous_close": 100}, "indicators": {"ma20": 95},
+        "data_dates": {k: str(DAY) for k in ("ohlcv", "technical_indicators", "technical_profile")}}))
+    assert "公司" not in build_digest(db, publish(db)).split("近期焦點")[1]
+
+
+def test_official_daily_net_selling_uses_final_volume_and_previous_flow(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    friday = DAY - timedelta(days=3)
+    publish(db, candidate(2330), candidate(2331), day=friday)
+    for day, net in [(friday, 100), (DAY, -500)]:
+        report = TaiwanInstitutionalReportSnapshot(market="TW", trade_date=day, dataset="taiwan_institutional_flow",
+            status="completed", source_provider="fixture", source_dataset="fixture", payload_hash="hash", row_count=2)
+        db.add(report)
+        db.flush()
+        for code in (2330, 2331):
+            db.add(TaiwanInstitutionalFlow(snapshot_id=report.id, symbol=f"{code}.TW", market="TW", trade_date=day,
+                dataset=report.dataset, foreign_net_shares=net, investment_trust_net_shares=0, dealer_net_shares=0,
+                total_net_shares=net))
+    for code, volume in [(2330, 10000), (2331, 10001)]:
+        db.add(TaiwanDailyBar(symbol=f"{code}.TW", market="TW", trade_date=DAY, open=99, high=100, low=98,
+            close=100, volume=volume, dataset="taiwan_market_daily_ohlcv", source_provider="fixture",
+            source_dataset="fixture", is_final=True))
+    tracking = build_digest(db, publish(db)).split("近期焦點")[1]
+    assert "2330" in tracking and "法人轉賣" in tracking and "2331" not in tracking
+
+
+def test_missing_or_mismatched_prices_cannot_create_signals(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    publish(db, candidate(2330), candidate(2331), candidate(2332), day=DAY - timedelta(days=3))
+    run = publish(db, candidate(2330, indicators={"ma20": 110}, data_dates={"ohlcv": "2026-12-15"}),
+                  candidate(2331, indicators={"prior_high_20d": 90, "volume_ratio": 2},
+                            data_dates={"technical_indicators": "2026-12-11"}),
+                  candidate(2332, close=None, indicators={"ma20": 99}))
+    content = build_digest(db, run)
+    assert "收盤 0" not in content
+    assert "公司" not in content.split("近期焦點")[1]
+
+
+def test_long_fields_cannot_crowd_out_tracking_or_exceed_discord_limit(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    for days, start in [(3, 1000), (4, 1010)]:
+        publish(db, *(candidate(i) for i in range(start, start + 10)), day=DAY - timedelta(days=days))
+    rows = [candidate(i, repeat="upgraded" if i < 1010 else "repeat",
+                      indicators={"ma20": 101 if i >= 1010 else 99}, risk_labels=["X" * 300] * 20)
+            for i in range(1000, 1020)]
+    for row in rows:
+        row.name = "🌟" * 100
+    result = build_digest(db, publish(db, *rows))
+    assert len(result.encode("utf-16-le")) <= 4000
+    assert result.count("升級") == 5 and result.count("跌破 MA20") == 5
+
+
+def test_notify_requires_token_and_skips_without_webhook_or_published_run(client, db, monkeypatch):
+    assert client.post(PATH, json=BODY, headers={"Authorization": "Bearer wrong"}).status_code == 403
+    assert client.post(PATH, json={}).status_code == 422
+    for value in ("", "   "):
+        monkeypatch.setenv("DISCORD_WEBHOOK_URL", value)
+        response = client.post(PATH, json=BODY)
+        assert response.status_code == 200
+        assert response.json() == {"status": "skipped", "reason": "webhook_not_configured"}
+    publish(db, status="running")
+    publish(db, market="US")
+    publish(db, day=DAY - timedelta(days=3))
+    assert client.post(PATH, json=BODY | {"webhook_url": URL}).json() == {
+        "status": "skipped", "reason": "no_published_run"}
+
+
+@pytest.mark.parametrize("body", [{"webhook_url": URL}, BODY | {"webhook_url": [URL]}, [URL]])
+def test_validation_never_echoes_webhook_input(client, caplog, body):
+    response = client.post(PATH, json=body)
+    assert response.status_code == 422
+    assert "private-token" not in response.text + caplog.text
+
+
+@pytest.mark.parametrize("url", [
+    URL.replace("https:", "http:"), URL.replace("discord.com", "discord.com.evil.test"),
+    URL.replace("discord.com", "user@discord.com"), URL.replace("discord.com", "discord.com:5000"),
+    URL.replace("123", "path"), URL + "?next=bad", URL + "/../bad", URL + "#bad", URL + "\nextra",
+])
+def test_invalid_webhooks_are_rejected_without_leaking_tokens(client, caplog, url):
+    with caplog.at_level(logging.WARNING):
+        response = client.post(PATH, json=BODY | {"webhook_url": url})
+    assert response.status_code == 200
+    assert response.json() == {"status": "skipped", "reason": "invalid_webhook_url"}
+    assert caplog.records and "private-token" not in caplog.text + response.text
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_latest_stale_run_prevents_notification_even_after_completed_run(client, db, monkeypatch, force):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    monkeypatch.setattr(digest, "_send", lambda *_: pytest.fail("stale data must not be sent"))
+    publish(db, candidate(2330))
+    publish(db, status="stale_data")
+    result = client.post(PATH, json=BODY | {"webhook_url": URL, "force": force}).json()
+    assert result == {"status": "skipped", "reason": "no_published_run"}
+    assert db.scalar(select(SharedBackgroundContext)) is None
+
+
+def test_same_day_reruns_compare_only_the_latest_delivered_content(client, db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    sent = []
+    monkeypatch.setattr(digest, "_send", lambda url, content: sent.append(content))
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", URL)
+    now = datetime(2026, 12, 14, 13, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(digest, "database_now", lambda db: now)
+    first = publish(db, candidate(2330)).id
+    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": first}
+    newer_same_id = publish(db, candidate(2330)).id
+    assert client.post(PATH, json=BODY).json() == {"status": "already_sent", "run_id": newer_same_id}
+    assert len(sent) == 1
+    receipt, = db.scalars(select(SharedBackgroundContext)).all()
+    assert receipt.payload == {"run_id": first, "content_sha256": hashlib.sha256(sent[0].encode()).hexdigest()}
+
+    # Equal delivery timestamps must still select the newer receipt by id.
+    changed = publish(db, candidate(2331)).id
+    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": changed}
+    assert len(sent) == 2 and "2331" in sent[-1]
+    reverted = publish(db, candidate(2330)).id
+    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": reverted}
+    assert len(sent) == 3 and sent[-1] == sent[0]
+    same = publish(db, candidate(2330)).id
+    assert client.post(PATH, json=BODY | {"force": True}).json() == {"status": "sent", "run_id": same}
+    assert len(sent) == 4 and sent[-1] == sent[0]
+
+
+def test_publication_receipt_is_per_run_and_force_is_explicit(client, db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    sent = []
+    def send(url, content):
+        assert not db.in_transaction()
+        sent.append((url, content))
+
+    monkeypatch.setattr(digest, "_send", send)
+    publish(db, candidate(1234))
+    latest = publish(db, candidate(2330)).id
+    publish(db, status="failed")
+    db.rollback()
+    payload = BODY | {"webhook_url": URL}
+    assert client.post(PATH, json=payload).json() == {"status": "sent", "run_id": latest}
+    assert sent[0][0] == URL and "2330" in sent[0][1] and "1234" not in sent[0][1]
+    assert client.post(PATH, json=payload).json() == {"status": "already_sent", "run_id": latest}
+    assert len(sent) == 1
+    receipt, = db.scalars(select(SharedBackgroundContext)).all()
+    receipt.payload = {"run_id": latest}  # Legacy receipt without a content hash.
+    db.commit()
+    delivered_at = receipt.updated_at + timedelta(hours=1)
+    monkeypatch.setattr(digest, "database_now", lambda db: delivered_at)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", URL.replace("discord.com", "discordapp.com"))
+    assert client.post(PATH, json=payload | {"force": True}).json()["status"] == "sent"
+    assert len(sent) == 2 and "discordapp.com" in sent[1][0]
+    receipt, = db.scalars(select(SharedBackgroundContext)).all()
+    assert receipt.freshness == "fresh" and receipt.applicable_consumers == ["internal_digest"]
+    assert receipt.updated_at == delivered_at
+    assert receipt.payload == {"run_id": latest, "content_sha256": hashlib.sha256(sent[1][1].encode()).hexdigest()}
+    assert receipt.as_of_date == DAY and receipt.context_type == "discord_radar_digest"
+    assert "private-token" not in str(vars(receipt))
+    newer = publish(db, candidate(2331)).id
+    assert client.post(PATH, json=BODY).json() == {"status": "sent", "run_id": newer}
+    assert len(sent) == 3
+    publish(db, status="invalidated")
+    assert client.post(PATH, json=BODY).json()["reason"] == "no_published_run"
+
+
+def test_inflight_claim_blocks_overlap_and_failed_send_remains_retryable(db, monkeypatch, caplog):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    run_id = publish(db, candidate(2330)).id
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", URL)
+    def send(url, content):
+        with Session(db.get_bind()) as other:
+            assert digest.notify_discord(other, market="TW", run_date=DAY)["reason"] == "delivery_in_progress"
+        raise TimeoutError(url)
+
+    monkeypatch.setattr(digest, "_send", send)
+    result = digest.notify_discord(db, market="TW", run_date=DAY)
+    assert result["status"] == "failed" and "private-token" not in caplog.text + str(result)
+    monkeypatch.setattr(digest, "_send", lambda *_: None)
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "sent", "run_id": run_id}
+
+
+def test_abandoned_delivery_can_be_reclaimed_but_a_success_never_expires(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    run_id = publish(db, candidate(2330)).id
+    now = datetime.now(timezone.utc)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", URL)
+    monkeypatch.setattr(digest, "database_now", lambda db: now)
+
+    # Simulate process termination before the delivery can finish or release its claim.
+    class WorkerStopped(Exception):
+        pass
+
+    def stop(*_):
+        raise WorkerStopped
+
+    monkeypatch.setattr(digest, "_send", stop)
+    with pytest.raises(WorkerStopped):
+        digest.notify_discord(db, market="TW", run_date=DAY)
+    now += timedelta(minutes=3)
+    monkeypatch.setattr(digest, "_send", lambda *_: None)
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "sent", "run_id": run_id}
+    now += timedelta(days=1)
+    assert digest.notify_discord(db, market="TW", run_date=DAY) == {"status": "already_sent", "run_id": run_id}
+
+
+def test_https_delivery_disables_mentions_and_never_follows_redirects(monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    requests = []
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "discord.com" and 0 < timeout <= 10
+
+        def request(self, method, path, body, headers):
+            assert method == "POST" and path.startswith("/api/webhooks/123/")
+            assert headers["Content-Type"] == "application/json"
+            requests.append(json.loads(body))
+
+        def getresponse(self):
+            return type("Redirect", (), {"status": 307})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(digest, "HTTPSConnection", Connection)
+    with pytest.raises(OSError):
+        digest._send(URL, "@everyone")
+    assert requests == [{"content": "@everyone", "allowed_mentions": {"parse": []}}]

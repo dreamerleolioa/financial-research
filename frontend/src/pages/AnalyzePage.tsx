@@ -6,6 +6,7 @@ import { TechnicalIndicatorsPanel } from "../components/TechnicalIndicatorsPanel
 import { WorkspaceEmptyState } from "../components/app-shell/WorkspaceEmptyState";
 import { formatAnalysisError } from "../lib/presentationLabels";
 import {
+  buildLocalSignalFacts,
   buildTechnicalIndicatorsCopyText,
   COPY_STATUS_RESET_MS,
   getAnalyzeSymbolName,
@@ -488,10 +489,38 @@ export default function AnalyzePage() {
                   </p>
                 )}
               </div>
+            ) : observationConditions.length || disciplineTriggers.length ? (
+              <div className="space-y-4">{observationContent}{disciplineContent}</div>
             ) : (
               <p className="text-sm text-text-faint">尚無可用觀察條件。</p>
             )
           ) : null}
+        </section>
+      )}
+
+      {result?.local_signals && (
+        <section aria-labelledby="local-signals-heading" className="rounded-[14px] border border-border bg-surface-raised p-4 shadow-panel md:p-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h2 id="local-signals-heading" className="text-sm font-semibold text-text-primary">多維本地研究證據</h2>
+            {result.local_signals.as_of_date && /^\d{4}-\d{2}-\d{2}$/.test(result.local_signals.as_of_date) && (
+              <span className="text-xs text-text-muted">截至 {result.local_signals.as_of_date}</span>
+            )}
+          </div>
+          <div className="grid gap-5 lg:grid-cols-3">
+            {buildLocalSignalFacts(result.local_signals).map(({ title, rows }) => (
+              <div key={title} className="min-w-0">
+                <h3 className="mb-2 text-sm font-medium text-text-primary">{title}</h3>
+                <dl className="divide-y divide-border-subtle text-xs">
+                  {rows.map(([label, value]) => (
+                    <div key={label} className="flex items-baseline justify-between gap-3 py-2 leading-relaxed">
+                      <dt className="shrink-0 text-text-muted">{label}</dt>
+                      <dd className="min-w-0 text-right tabular-nums text-text-primary [overflow-wrap:anywhere]">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

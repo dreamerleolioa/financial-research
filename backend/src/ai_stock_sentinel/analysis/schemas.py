@@ -147,6 +147,7 @@ class AnalyzeResponse(BaseModel):
     shared_context: dict[str, Any] | None = None
     chip_stability_context: dict[str, Any] | None = None
     phase1_observation: dict[str, Any] | None = None
+    local_signals: dict[str, Any] | None = None
     technical_indicators: TechnicalIndicators | None = None
     technical_profile: dict[str, Any] | None = None
     is_final: bool = True

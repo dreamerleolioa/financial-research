@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, timedelta
+from itertools import groupby
 from typing import Any, Protocol
 
+import pandas as pd
 import yfinance as yf
+from sqlalchemy.orm import Session
 
+from ai_stock_sentinel.daily_radar.local_selection_signals import (
+    final_bars, recent_final_bar_dates, valid_unadjusted_closes,
+)
 from ai_stock_sentinel.daily_radar.market_session import (
     TWSE_MI_INDEX_URL,
     TWSE_NO_DATA_MARKERS,
@@ -17,7 +24,10 @@ from ai_stock_sentinel.daily_radar.raw_data import (
     _frame_on_or_before_run_date,
     _symbol_frame,
 )
+from ai_stock_sentinel.daily_radar.universe import is_daily_radar_supported_tw_stock_id
 from ai_stock_sentinel.data_sources.official_http import official_request_get
+from ai_stock_sentinel.db.models import TaiwanDailyBar
+from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
 
 
 MARKET_INDEX_SYMBOLS: dict[str, tuple[str, str]] = {
@@ -25,6 +35,8 @@ MARKET_INDEX_SYMBOLS: dict[str, tuple[str, str]] = {
     "US": ("SPX", "^GSPC"),
 }
 TWSE_WEIGHTED_INDEX_NAME = "發行量加權股價指數"
+TPEX_INDEX_MONTHLY_URL = "https://www.tpex.org.tw/www/zh-tw/indexInfo/inx"
+TPEX_INDEX_FIELDS = ["日期", "開市", "最高", "最低", "收市", "漲/跌"]
 MARKET_INDEX_OHLCV_FIELDS = ("Open", "High", "Low", "Close", "Volume")
 MAX_MARKET_VOLATILITY_LAG_DAYS = 14
 
@@ -39,13 +51,81 @@ class YFinanceMarketIndexContextProvider:
         index_symbols: Mapping[str, tuple[str, str]] | None = None,
         *,
         official_request_getter: Callable[..., Any] | None = None,
+        otc_request_getter: Callable[..., Any] | None = None,
         official_timeout: int = 10,
     ) -> None:
         self._index_symbols = dict(index_symbols or MARKET_INDEX_SYMBOLS)
         self._official_request_getter = official_request_getter or official_request_get
+        self._otc_request_getter = otc_request_getter
         self._official_timeout = official_timeout
 
-    def build(self, *, run_date: date, market: str) -> Mapping[str, Any]:
+    def build(self, *, run_date: date, market: str) -> dict[str, Any]:
+        context = self._primary_context(run_date=run_date, market=market)
+        if market.upper() == "TW":
+            primary = context["market"]
+            primary["otc_market"] = self._otc_market(run_date)
+            _derive_market_structure(primary)
+        return context
+
+    def _otc_market(self, run_date: date) -> dict[str, Any]:
+        if self._otc_request_getter is None:
+            return _missing_otc("tpex_index_unavailable")
+        month = run_date.replace(day=1)
+        months = [month]
+        for _ in range(3):
+            months.append((months[-1] - timedelta(days=1)).replace(day=1))
+
+        prices: dict[date, tuple[float, ...]] = {}
+        for month in reversed(months):
+            try:
+                response = self._otc_request_getter(
+                    TPEX_INDEX_MONTHLY_URL,
+                    params={"date": month.strftime("%Y/%m/01"), "response": "json"},
+                    timeout=self._official_timeout, max_attempts=1,
+                )
+                if hasattr(response, "raise_for_status"):
+                    response.raise_for_status()
+                payload = response.json() if hasattr(response, "json") else response
+            except Exception:
+                return _missing_otc("tpex_index_request_failed")
+            tables = _as_list(_mapping(payload).get("tables"))
+            matching = [table for table in tables if _mapping(table).get("fields") == TPEX_INDEX_FIELDS]
+            if not matching:
+                return _missing_otc("tpex_index_table_missing")
+            for table in matching:
+                for row in _as_list(table.get("data")):
+                    parsed = _tpex_index_row(row)
+                    if parsed is None:
+                        continue
+                    day, ohlc = parsed
+                    if day > run_date or day.replace(day=1) != month:
+                        continue
+                    if prices.setdefault(day, ohlc) != ohlc:
+                        return _missing_otc("tpex_index_conflicting_prices")
+
+        latest = max(prices, default=None)
+        if latest is not None and latest < run_date:
+            return _missing_otc("tpex_index_stale", stale_date=latest)
+        if len(prices) < 60:
+            return _missing_otc("tpex_index_insufficient_history")
+        try:
+            frame = pd.DataFrame.from_dict(
+                prices, orient="index", columns=["Open", "High", "Low", "Close"],
+            ).sort_index()
+            technical = _build_technical_payload("TPEX", frame, run_date=run_date, require_volume=False)
+            context = build_market_context_from_technical_payload(
+                technical, run_date=run_date, index_symbol="TPEX", yfinance_symbol="",
+            )
+            if market_context_refresh_error(context, run_date=run_date) is not None:
+                return _missing_otc("tpex_index_indicators_incomplete")
+            otc = context["market"]
+            otc.pop("yfinance_symbol")
+            otc["atr14"] = technical["indicators"]["atr14"]
+            return otc
+        except Exception:
+            return _missing_otc("tpex_index_calculation_failed")
+
+    def _primary_context(self, *, run_date: date, market: str) -> dict[str, Any]:
         index_symbol, yfinance_symbol = self._index_config(market)
         start_date = run_date - timedelta(days=120)
         end_date = run_date + timedelta(days=1)
@@ -256,6 +336,139 @@ class YFinanceMarketIndexContextProvider:
 
     def _index_config(self, market: str) -> tuple[str, str]:
         return self._index_symbols.get(market.upper(), self._index_symbols["TW"])
+
+
+def _missing_otc(reason: str, *, stale_date: date | None = None) -> dict[str, Any]:
+    return {
+        "index_symbol": "TPEX", "regime": "unknown", "missing_reason": reason,
+        "freshness": "stale" if stale_date else "missing",
+        **({"data_date": stale_date.isoformat()} if stale_date else {}),
+    }
+
+
+def _tpex_index_row(row: Any) -> tuple[date, tuple[float, ...]] | None:
+    if not isinstance(row, list) or len(row) < 5:
+        return None
+    match = re.fullmatch(r"([0-9]{3,4})/([0-9]{1,2})/([0-9]{1,2})", str(row[0]).strip())
+    if not match:
+        return None
+    year, month, day = map(int, match.groups())
+    try:
+        trade_date = date(year + 1911 if len(match[1]) == 3 else year, month, day)
+        prices = tuple(value for raw in row[1:5] if (value := _market_number(raw)) is not None)
+    except (ValueError, OverflowError):
+        return None
+    if len(prices) != 4 or min(prices) <= 0:
+        return None
+    opening, high, low, close = prices
+    if not (low <= opening <= high and low <= close <= high):
+        return None
+    return trade_date, prices
+
+
+def compute_taiwan_market_breadth(session: Session, *, run_date: date) -> dict[str, Any]:
+    """Stream one 60-session archive window, independent of the candidate universe."""
+    bar = TaiwanDailyBar
+    market_dates = sorted(session.scalars(recent_final_bar_dates(run_date=run_date, days=60)))
+    if not market_dates or market_dates[-1] != run_date:
+        return {"freshness": "missing", "missing_reason": "market_bars_unavailable"}
+    query = (
+        final_bars(bar.symbol, bar.market, bar.trade_date, bar.close, run_date=run_date)
+        .where(bar.trade_date.in_(market_dates))
+        .order_by(bar.symbol, bar.trade_date)
+        .execution_options(yield_per=2000)
+    )
+    counts: dict[str, Counter[str]] = {"TW": Counter(), "TWO": Counter()}
+    has_current_prices = False
+    for symbol, rows in groupby(session.execute(query), key=lambda row: row.symbol):
+        if not is_supported_taiwan_symbol(symbol) or not is_daily_radar_supported_tw_stock_id(symbol[:4]):
+            continue
+        exchange = symbol.partition(".")[2]
+        series = [(row.trade_date, row.close) for row in rows if row.market == exchange]
+        if not series or series[-1][0] != run_date:
+            continue
+        has_current_prices = True
+        dates = [day for day, _ in series]
+        prices = [price for _, price in series]
+        has_previous = len(prices) >= 2 and dates[-2:] == market_dates[-2:]
+        if not valid_unadjusted_closes(prices[-2:] if has_previous else prices[-1:]):
+            continue
+        group = counts[exchange]
+        group["eligible_count"] += 1
+        if has_previous:
+            change = prices[-1] - prices[-2]
+            if change > 0:
+                group["advancing_count"] += 1
+            elif change < 0:
+                group["declining_count"] += 1
+            else:
+                group["unchanged_count"] += 1
+        for window in (20, 60):
+            if (len(prices) >= window and dates[-window:] == market_dates[-window:]
+                    and valid_unadjusted_closes(prices[-window:])):
+                group[f"ma{window}_sample_count"] += 1
+                if prices[-1] * window >= sum(prices[-window:]):
+                    group[f"above_ma{window}"] += 1
+    if not has_current_prices:
+        return {"freshness": "missing", "missing_reason": "market_bars_unavailable"}
+    return {
+        "freshness": "fresh", "data_date": run_date.isoformat(),
+        "all": _breadth_summary(counts["TW"] + counts["TWO"]),
+        **{exchange: _breadth_summary(group) for exchange, group in counts.items()},
+    }
+
+
+def _breadth_summary(counts: Counter[str]) -> dict[str, Any]:
+    advancing = counts["advancing_count"]
+    declining = counts["declining_count"]
+    result: dict[str, Any] = {
+        "eligible_count": counts["eligible_count"],
+        "advancing_count": advancing,
+        "declining_count": declining,
+        "unchanged_count": counts["unchanged_count"],
+        "advance_decline_ratio": advancing / declining if declining else None,
+    }
+    for window in (20, 60):
+        size = counts[f"ma{window}_sample_count"]
+        result[f"ma{window}_sample_count"] = size
+        result[f"pct_above_ma{window}"] = counts[f"above_ma{window}"] / size if size else None
+    return result
+
+
+def _derive_market_structure(market: dict[str, Any]) -> None:
+    otc = _mapping(market.get("otc_market"))
+    otc_regime = otc.get("regime") if otc.get("freshness") == "fresh" else None
+    breadth = _mapping(market.get("breadth"))
+    if breadth.get("freshness") != "fresh":
+        breadth = {}
+    all_pct = _float(_mapping(breadth.get("all")).get("pct_above_ma20"))
+    two_pct = _float(_mapping(breadth.get("TWO")).get("pct_above_ma20"))
+    primary_ready = market.get("index_symbol") == "TAIEX" and market.get("freshness") == "fresh"
+    market["index_breadth_divergence"] = (
+        primary_ready and (market.get("above_ma20") is True or market.get("regime") == "constructive")
+        and (otc_regime == "risk_off" or any(p is not None and 0 <= p < 0.35 for p in (all_pct, two_pct)))
+    )
+    market["small_cap_resilient"] = (
+        primary_ready and market.get("regime") in ("risk_off", "neutral")
+        and otc_regime == "constructive" and two_pct is not None and 0.55 <= two_pct <= 1
+    )
+    flag = "index_breadth_divergence"
+    flags = [value for value in _as_list(market.get("market_risk_flags")) if value != flag]
+    if market[flag]:
+        flags.append(flag)
+    market["market_risk_flags"] = flags
+
+
+def with_taiwan_market_breadth(
+    session: Session, context: Mapping[str, Any], *, run_date: date, market: str,
+) -> dict[str, Any]:
+    """Enrich live inputs before persistence. Never change a provider snapshot or a replay."""
+    if market.upper() != "TW":
+        return dict(context)
+    primary = dict(_mapping(context.get("market")))
+    primary["breadth"] = compute_taiwan_market_breadth(session, run_date=run_date)
+    _derive_market_structure(primary)
+    return {**context, "market": primary}
 
 
 def build_market_context_from_technical_payload(
@@ -786,5 +999,7 @@ __all__ = [
     "MarketIndexContextProvider",
     "YFinanceMarketIndexContextProvider",
     "build_market_context_from_technical_payload",
+    "compute_taiwan_market_breadth",
     "market_context_refresh_error",
+    "with_taiwan_market_breadth",
 ]

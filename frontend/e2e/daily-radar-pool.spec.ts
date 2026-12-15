@@ -122,6 +122,34 @@ test("Run context supports nested, flat and missing market data", async ({ page 
   await expect(page.getByRole("button", { name: "查看細節" })).toBeVisible();
 });
 
+test("Market card shows only fresh OTC and breadth evidence with localized warnings", async ({ page }) => {
+  await authenticate(page);
+  const market = {
+    ...radarRun.market_context.market,
+    market_risk_flags: ["index_breadth_divergence", "unknown_market_flag"],
+    otc_market: { freshness: "fresh", regime: "risk_off" },
+    breadth: { freshness: "fresh", all: { pct_above_ma20: 0.48 },
+      TW: { pct_above_ma20: 0.52 }, TWO: { pct_above_ma20: 0.43 } },
+  };
+  await installApiMocks(page, { dailyRadar: { ...radarRun, market_context: { market } } });
+  await page.goto("/daily-radar");
+  const card = page.getByRole("region", { name: "今日大盤環境" });
+  await expect(card).toContainText("櫃買 TPEX · 風險偏高");
+  await expect(card).toContainText("站上 MA20 廣度：全市場 48%（上市 52% / 上櫃 43%）");
+  await expect(card).toContainText("指數與市場廣度背離");
+  await expect(card).toContainText("其他大盤風險");
+  await expect(card).not.toContainText(/unknown_market_flag|index_breadth_divergence/);
+  await page.route("**/daily-radar/latest", route => route.fulfill({ json: {
+    ...radarRun, market_context: {
+      ...market, otc_market: { freshness: "stale", regime: "risk_off" },
+      breadth: { ...market.breadth, TW: { pct_above_ma20: 0 }, TWO: { pct_above_ma20: null } },
+    },
+  } }));
+  await page.getByRole("button", { name: "重新整理" }).click();
+  await expect(card).toContainText("上市 0% / 上櫃 —");
+  await expect(card).not.toContainText("櫃買 TPEX");
+});
+
 test("Duplicate candidate risk labels and secondary buckets render once", async ({ page }) => {
   await authenticate(page);
   const candidate = {

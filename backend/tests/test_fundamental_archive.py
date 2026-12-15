@@ -26,6 +26,7 @@ from ai_stock_sentinel.data_sources.fundamental.normalizers import (
     normalize_finmind_dividend_rows,
     normalize_finmind_statement_rows,
     normalize_mops_historical_eps_payload,
+    normalize_official_monthly_revenue_rows,
     normalize_official_statement_rows,
     normalize_tpex_ex_dividend_payload,
     normalize_twse_dividend_rows,
@@ -40,6 +41,7 @@ from ai_stock_sentinel.data_sources.fundamental.repository import (
     load_latest_fundamental_periods,
     store_dividend_events,
     store_fundamental_periods,
+    store_monthly_revenue,
 )
 from ai_stock_sentinel.data_sources.fundamental.service import (
     FundamentalBackfillResult,
@@ -63,6 +65,7 @@ from ai_stock_sentinel.db.models import (
     CompanyFundamentalPeriod,
     DailyRadarPreparedRun,
     FundamentalBackfillJob,
+    SharedBackgroundContext,
     StockRawData,
     TaiwanDailyBar,
     UserPortfolio,
@@ -86,6 +89,7 @@ def _db_session() -> tuple[Session, object]:
             CompanyFundamentalPeriod.__table__,
             CompanyDividendEvent.__table__,
             FundamentalBackfillJob.__table__,
+            SharedBackgroundContext.__table__,
         ],
     )
     return Session(engine), engine
@@ -1077,12 +1081,119 @@ class _Response:
         return self.payload
 
 
+def _revenue_row(**changes):
+    return {
+        "出表日期": "1151213", "資料年月": "11511", "公司代號": "2330", "產業別": " 半導體業 ",
+        "營業收入-當月營收": "1,200", "營業收入-上月營收": "1100", "營業收入-去年當月營收": "1000",
+        "營業收入-上月比較增減(%)": "9.09", "營業收入-去年同月增減(%)": "20.0",
+        "累計營業收入-當月累計營收": "11,050", "累計營業收入-去年累計營收": "10000",
+        "累計營業收入-前期比較增減(%)": "10.5",
+    } | changes
+
+
+@pytest.mark.parametrize(("market", "stock"), [("TW", "2330"), ("TWO", "6488")])
+def test_normalize_monthly_revenue_preserves_nulls_and_filters_unsupported_symbols(market, stock):
+    rows = [_revenue_row(公司代號=code) for code in ("0050", "9105", "2330A", "12345", stock)]
+    rows.append(_revenue_row(**{
+        "公司代號": "1101", "產業別": " -- ", "營業收入-當月營收": "0", "營業收入-上月營收": "--",
+        "營業收入-去年當月營收": "錯誤", "營業收入-上月比較增減(%)": "-", "營業收入-去年同月增減(%)": "",
+        "累計營業收入-當月累計營收": "NaN", "累計營業收入-前期比較增減(%)": "Infinity",
+    }))
+    row, missing = normalize_official_monthly_revenue_rows(rows, market=market, source_dataset="fixture")
+    assert (row.symbol, row.source_report_date) == (f"{stock}.{market}", date(2026, 12, 13))
+    assert (row.revenue_year, row.revenue_month, row.revenue_ym) == (2026, 11, "2026-11")
+    assert row.industry_name == "半導體業"
+    assert (row.current_month_revenue, row.prior_month_revenue, row.prior_year_month_revenue) == (1200, 1100, 1000)
+    assert (row.mom_pct, row.yoy_pct, row.cumulative_yoy_pct) == (9.09, 20, 10.5)
+    assert (row.cumulative_revenue, row.prior_year_cumulative_revenue) == (11050, 10000)
+    assert missing.current_month_revenue == 0
+    assert missing.industry_name is missing.prior_month_revenue is missing.prior_year_month_revenue is None
+    assert missing.mom_pct is missing.yoy_pct is missing.cumulative_revenue is missing.cumulative_yoy_pct is None
+
+
+def test_postgres_monthly_revenue_upsert_deduplicates_without_moving_visibility():
+    session = MagicMock(spec=Session)
+    session.get_bind.return_value.dialect.name = "postgresql"
+    rows = normalize_official_monthly_revenue_rows(
+        [_revenue_row(), _revenue_row()], market="TW", source_dataset="TWSE_monthly_revenue",
+    )
+    assert store_monthly_revenue(session, rows, observed_date=date(2026, 12, 14)) == 1
+    session.execute.assert_called_once()
+    sql = str(session.execute.call_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (symbol, context_type, replay_key) DO UPDATE" in sql
+    assert "as_of_date" not in sql.split("DO UPDATE")[1]
+
+
+def test_monthly_revenue_refresh_keeps_first_visible_date_and_revisions(monkeypatch):
+    session, engine = _db_session()
+    observed = date(2026, 12, 14)
+    monkeypatch.setattr("ai_stock_sentinel.data_sources.fundamental.service.today_taipei", lambda: observed)
+    listed = [_revenue_row()]
+
+    def request_get(url, timeout):
+        if url == "https://openapi.twse.com.tw/v1/opendata/t187ap05_L":
+            return _Response(listed)
+        if url == "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O":
+            return _Response([_revenue_row(公司代號="6488", 出表日期="1151216"),
+                              _revenue_row(公司代號="3105", 出表日期="")])
+        if "t187ap06" in url:
+            return _Response([_statement_row(2025, 4, "14")])
+        if "t187ap45" in url:
+            return _Response([{"公司代號": "2330", "股利年度": "114", "股利所屬期間": "114/01/01~114/12/31",
+                               "股東配發-盈餘分配之現金股利(元/股)": "5"}])
+        return _Response({"tables": []})
+
+    try:
+        first = refresh_official_fundamentals(session, request_get=request_get)
+        assert first.status == "ok" and first.datasets_succeeded == 16
+        observed = date(2026, 12, 15)
+        listed[:] = [_revenue_row(出表日期="1151215")]
+        assert refresh_official_fundamentals(session, request_get=request_get).status == "ok"
+        listed[:] = [_revenue_row(**{"營業收入-去年同月增減(%)": "-21"}), _revenue_row(資料年月="11510")]
+        assert refresh_official_fundamentals(session, request_get=request_get).status == "ok"
+        contexts = session.scalars(select(SharedBackgroundContext)).all()
+        assert len(contexts) == 5
+        assert {(c.symbol, c.payload["revenue_ym"], c.payload["yoy_pct"], c.as_of_date.day) for c in contexts} == {
+            ("2330.TW", "2026-11", 20, 14), ("2330.TW", "2026-11", -21, 15),
+            ("2330.TW", "2026-10", 20, 15), ("6488.TWO", "2026-11", 20, 16), ("3105.TWO", "2026-11", 20, 14),
+        }
+        for row in contexts:
+            assert row.context_type == "monthly_revenue" and row.freshness == "fresh"
+            assert row.applicable_consumers == ["*"] and row.payload["industry_name"] == "半導體業"
+            assert row.payload["data_dates"] == [row.as_of_date.isoformat()]
+            assert row.replay_key == f"monthly_revenue:{row.symbol}:{row.payload['revenue_ym']}:{row.source['payload_hash'][:12]}"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("malformed", [
+    {"rows": []}, [None], [{"出表日期": "1151213", "公司代號": ""}],
+    [_revenue_row(資料年月="11513")], [_revenue_row(), {"公司代號": "1101"}],
+    [_revenue_row(出表日期="invalid1151213")],
+])
+def test_monthly_revenue_rejects_invalid_dataset_without_writing_partial_rows(malformed):
+    session, engine = _db_session()
+    try:
+        result = refresh_official_fundamentals(
+            session, request_get=lambda url, timeout: _Response(malformed if "t187ap05" in url else []),
+        )
+        assert result.datasets_skipped == 0
+        assert sum("monthly_revenue: refresh failed" in error for error in result.errors) == 2
+        assert session.scalar(select(SharedBackgroundContext)) is None
+    finally:
+        session.close()
+        engine.dispose()
+
+
 def test_official_refresh_is_bounded_and_persists_partial_success() -> None:
     session, engine = _db_session()
     calls: list[str] = []
 
     def request_get(url: str, timeout: int):
         calls.append(url)
+        if "t187ap05" in url:
+            return _Response([_revenue_row()])
         if "t187ap06_L_ci" in url:
             return _Response([_statement_row(2025, 4, "14")])
         if "mopsfin_t187ap06_O_bd" in url:
@@ -1106,11 +1217,11 @@ def test_official_refresh_is_bounded_and_persists_partial_success() -> None:
         result = refresh_official_fundamentals(session, request_get=request_get)
         session.commit()
 
-        assert len(calls) == 16  # 14 datasets + two retries for the failed dataset.
+        assert len(calls) == 18  # 16 datasets + two retries for the failed dataset.
         assert result.status == "partial"
-        assert result.datasets_succeeded == 13
+        assert result.datasets_succeeded == 15
         assert result.datasets_failed == 1
-        assert result.records_written == 12
+        assert result.records_written == 14
         assert session.scalar(select(CompanyFundamentalPeriod.symbol)) == "2330.TW"
     finally:
         session.close()
@@ -1131,7 +1242,7 @@ def test_official_refresh_rejects_empty_required_market_datasets() -> None:
         assert result.status == "partial"
         assert result.datasets_succeeded == 1
         assert result.datasets_skipped == 0
-        assert result.datasets_failed == 13
+        assert result.datasets_failed == 15
         assert result.records_written == 0
         assert result.skipped_datasets == []
         assert all("normalized dataset is empty" in error for error in result.errors)
@@ -1144,6 +1255,8 @@ def test_official_refresh_skips_known_unpublished_statement_placeholders() -> No
     session, engine = _db_session()
 
     def request_get(url: str, timeout: int):
+        if "t187ap05" in url:
+            return _Response([{"出表日期": "1150810", "資料年月": "", "公司代號": "", "產業別": ""}])
         if "t187ap06_L_" in url:
             return _Response(
                 [
@@ -1216,12 +1329,12 @@ def test_official_refresh_skips_known_unpublished_statement_placeholders() -> No
 
         assert result.status == "ok"
         assert result.datasets_succeeded == 2
-        assert result.datasets_skipped == 12
+        assert result.datasets_skipped == 14
         assert result.datasets_failed == 0
         assert result.records_written == 1
         assert result.skipped_datasets == sorted(
             f"{exchange}_{schema}"
-            for schema in ("basi", "bd", "ci", "fh", "ins", "mim")
+            for schema in ("basi", "bd", "ci", "fh", "ins", "mim", "monthly_revenue")
             for exchange in ("TWSE", "TPEX")
         )
         assert result.errors == []
@@ -1238,6 +1351,8 @@ def test_official_refresh_does_not_skip_nonblank_unparseable_statement_rows() ->
     session, engine = _db_session()
 
     def request_get(url: str, timeout: int):
+        if "t187ap05" in url:
+            return _Response([_revenue_row()])
         if "t187ap06_L_basi" in url:
             return _Response(
                 [
@@ -1269,7 +1384,7 @@ def test_official_refresh_does_not_skip_nonblank_unparseable_statement_rows() ->
         result = refresh_official_fundamentals(session, request_get=request_get)
 
         assert result.status == "partial"
-        assert result.datasets_succeeded == 13
+        assert result.datasets_succeeded == 15
         assert result.datasets_skipped == 0
         assert result.datasets_failed == 1
         assert result.skipped_datasets == []
@@ -1285,6 +1400,8 @@ def test_official_refresh_does_not_skip_placeholder_with_invalid_report_date() -
     session, engine = _db_session()
 
     def request_get(url: str, timeout: int):
+        if "t187ap05" in url:
+            return _Response([_revenue_row()])
         if "t187ap06_L_basi" in url:
             return _Response(
                 [

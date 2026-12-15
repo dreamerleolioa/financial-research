@@ -151,6 +151,46 @@ def test_exact_break_even_does_not_create_a_positive_pe_or_hide_a_loss(db):
     assert result["active_etf"]["freshness"] == "missing"
 
 
+@pytest.mark.parametrize(("schema", "income", "revenue", "status", "amount", "margin", "reliance"), [
+    ("ci", "-1,200", "12,000", "applicable", -1200, -10, True),
+    ("mim", "0", "0", "applicable", 0, None, True),
+    ("ci", "25", "100", "applicable", 25, 25, False),
+    ("ci", "15", "--", "applicable", 15, None, False),
+    *[("ci", token, "100", "unavailable", None, None, False) for token in (None, "--", "NaN", "-Infinity")],
+    *[(s, "-10", "100", "not_applicable", None, None, False) for s in ("fh", "basi", "ins", "bd")],
+    *[(s, "-10", "100", "unavailable", None, None, False) for s in ("mops_historical", "finmind_bootstrap")],
+    ("mops_historical_eps", "-10", "100", "unavailable", None, None, False),
+])
+def test_operating_profit_quality_uses_only_visible_applicable_statement(
+    db, schema, income, revenue, status, amount, margin, reliance,
+):
+    period = _period("2330.TW", 6, cumulative=2)
+    historical = schema in {"mops_historical", "finmind_bootstrap"}
+    period.source_provider = schema if historical else "official_openapi"
+    period.industry_schema = "ci" if historical else schema
+    period.raw_payload = {"營業收入": revenue}
+    if income is not None:
+        period.raw_payload["營業利益（損失）"] = income
+    future = _period("2330.TW", 6, cumulative=3, observed=FUTURE)
+    future.industry_schema = "ci"
+    future.raw_payload = {"營業利益（損失）": "999"}
+    db.add_all([period, future])
+    f = _signals(db, "2330.TW")["2330.TW"]["fundamental"]
+    assert f["operating_profit_applicability"] == status
+    assert (f["operating_income"], f["operating_margin_pct"]) == (amount, margin)
+    assert f["non_operating_earnings_reliance"] is reliance
+
+
+@pytest.mark.parametrize(("earnings", "expected"), [([1], True), ([-1], False), ([1, 1, 1, -1], True)])
+def test_core_loss_requires_positive_quarter_cumulative_or_ttm_eps(db, earnings, expected):
+    periods = [_period("2330.TW", i, eps) for i, eps in enumerate(earnings, start=7 - len(earnings))]
+    periods[-1].industry_schema = "ci"
+    periods[-1].raw_payload = {"營業利益（損失）": "-1"}
+    db.add_all(periods)
+    f = _signals(db, "2330.TW")["2330.TW"]["fundamental"]
+    assert f["non_operating_earnings_reliance"] is expected
+
+
 def test_year_over_year_growth_does_not_require_a_new_high_or_a_current_price(db):
     db.add_all(_period("2330.TW", i, value) for i, value in enumerate((1, 4, 3, 2, 2), start=2))
     data = _signals(db, "2330.TW", close_by_symbol={"2330.TW": float("inf")})
@@ -261,9 +301,229 @@ def _context(symbol, days, payload, *, kind="weekly_major_holders", freshness="f
     )
 
 
+def _revenue(symbol, days=0, *, key="", freshness="fresh", **changes):
+    payload = {
+        "data_dates": [(RUN - timedelta(days=days)).isoformat()],
+        "revenue_ym": "2026-11", "industry_name": "半導體業",
+        "mom_pct": 1, "yoy_pct": 15, "cumulative_yoy_pct": 12,
+    } | changes
+    return _context(symbol, days, payload, kind="monthly_revenue", freshness=freshness, key=key)
+
+
+def test_revenue_uses_latest_visible_month_then_revision_with_valid_source_dates(db):
+    db.add_all([
+        _revenue("2330.TW", 0, revenue_ym="2026-10", yoy_pct=99),
+        _revenue("2330.TW", 2, yoy_pct=-90),
+        _revenue("2330.TW", 1, yoy_pct=-40),
+        _revenue("2330.TW", 1, key="revision"),
+        _revenue("2330.TW", -1, yoy_pct=-50, data_dates=[RUN.isoformat()]),
+        _revenue("2330.TW", key="future", data_dates=[RUN.isoformat(), "2026-12-15"]),
+        _revenue("2330.TW", key="malformed", data_dates=["invalid"]),
+        _revenue("2330.TW", key="future-period", revenue_ym="2026-12"),
+        _revenue("2330.TW", key="stale", freshness="stale", yoy_pct=-99),
+        _revenue("2317.TW", -1),
+    ])
+    data = _signals(db, "2330.TW", "2317.TW")
+    f = data["2330.TW"]["fundamental"]
+    assert (f["revenue_status"], f["revenue_as_of_date"], f["revenue_ym"]) == ("available", "2026-12-13", "2026-11")
+    assert (f["revenue_mom_pct"], f["revenue_yoy_pct"], f["revenue_cumulative_yoy_pct"]) == (1, 15, 12)
+    assert f["revenue_accelerating"] is True and f["revenue_contracting"] is False
+    absent = data["2317.TW"]["fundamental"]
+    assert absent["revenue_status"] == "unavailable"
+    assert absent["revenue_as_of_date"] is absent["revenue_ym"] is absent["revenue_yoy_pct"] is None
+    assert absent["revenue_accelerating"] is absent["revenue_contracting"] is False
+
+
+@pytest.mark.parametrize(("yoy", "mom", "cumulative", "accelerating", "contracting"), [
+    (1, 1, None, True, False), (1, 1, 1, False, False), (1, 0, None, False, False),
+    (None, 1, 1, False, False), (-20, None, None, False, True), (-19.99, 2, 1, False, False),
+])
+def test_revenue_expires_after_75_calendar_days_from_month_end(db, yoy, mom, cumulative, accelerating, contracting):
+    # 2026-09-30 + 75 days = RUN. The first observation does not reset the age.
+    db.add(_revenue("2330.TW", revenue_ym="2026-09", yoy_pct=yoy, mom_pct=mom, cumulative_yoy_pct=cumulative))
+    current = _signals(db, "2330.TW")["2330.TW"]["fundamental"]
+    assert current["revenue_status"] == "available"
+    assert (current["revenue_accelerating"], current["revenue_contracting"]) == (accelerating, contracting)
+    data = build_local_selection_signals(db, symbols=["2330.TW"], run_date=RUN + timedelta(days=1))
+    stale = data["2330.TW"]["fundamental"]
+    assert stale["revenue_status"] == "stale" and stale["revenue_yoy_pct"] == yoy
+    assert stale["revenue_accelerating"] is stale["revenue_contracting"] is False
+
+
+@pytest.mark.parametrize("missing_industry", [None, "", " - ", "--"])
+def test_monthly_industry_precedes_raw_industry_for_all_peers_including_unrequested_symbols(db, missing_industry):
+    for symbol, change in [("2330.TW", 20), ("6488.TWO", 10), ("2317.TW", 5), ("1101.TW", -5)]:
+        db.add_all(_bar(symbol, RUN - timedelta(days=20-i), 100 + change * i / 20) for i in range(21))
+        industry = "舊分類" if symbol == "2330.TW" else "半導體業"
+        db.add(StockRawData(symbol=symbol, record_date=RUN, fundamental={"industry": industry}))
+    db.add_all([
+        _revenue("2330.TW", 1), _revenue("2330.TW", -1, industry_name="未來分類"),
+        _revenue("6488.TWO", revenue_ym="2026-08"),
+        _revenue("2317.TW", industry_name="未來分類", data_dates=["2026-12-15"]),
+        _revenue("1101.TW", industry_name=missing_industry),
+        StockRawData(symbol="1101.TW", record_date=RUN + timedelta(days=1), fundamental={"industry": "未來分類"}),
+    ])
+    signals = _signals(db, "2330.TW", "1101.TW")
+    peer = signals["2330.TW"]["peer_strength"]
+    assert signals["1101.TW"]["peer_strength"]["industry_name"] == "半導體業"
+    assert peer["industry_name"] == "半導體業" and peer["industry_peer_count"] == 4
+    assert peer["industry_median_return_20d"] == pytest.approx(0.075)
+    assert peer["industry_excess_return_20d"] == pytest.approx(0.125)
+    assert peer["industry_rank_percentile"] == 100
+
+
 def _ratios(big, large, small):
     return {"thousand_lot_holder_ratio": big, "large_holder_400_lot_plus_ratio": large,
             "retail_100_lot_or_less_ratio": small}
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_analyze_projects_local_evidence_at_snapshot_date_without_writes(db, monkeypatch, cached):
+    from ai_stock_sentinel.analysis import router
+    from ai_stock_sentinel.analysis.schemas import AnalyzeRequest, CachedAnalyzeResponse
+
+    symbol = "6488.TWO"
+    for i in range(3, 7):
+        period = _period(symbol, i, 1)
+        period.raw_payload = {"營業收入": "100", "營業利益（損失）": "-5"}
+        db.add(period)
+    for code in ("00980A", "00981A"):
+        fund = ActiveEtfFund(fund_code=code, name=code, source_provider="moneydj", source_url="fixture", enabled=True)
+        before, after = ({"6488": 10}, {}) if cached else ({}, {"6488": 10})
+        db.add_all([_snapshot(fund, RUN - timedelta(days=5), before), _snapshot(fund, RUN, after)])
+    contexts = [
+        _revenue(symbol), _revenue(symbol, -1, yoy_pct=-80),
+        _context(symbol, 8, _ratios(51, 60, 21)),
+        _context(symbol, 1, _ratios(49 if cached else 52, 63, 22)),
+        _context(symbol, 0, {"latest_daily_lending_volume": 15, "lending_volume_delta": 5}, kind="lending"),
+    ]
+    for context in contexts:
+        context.applicable_consumers = ["*"] if cached else ["analyze"]
+    db.add_all(contexts)
+    db.flush()
+    queries = []
+    event.listen(db.get_bind(), "before_cursor_execute", lambda conn, cursor, sql, *args: queries.append(sql))
+    snapshot = {"symbol": symbol, "name": "測試股", "current_price": 100, "data_dates": {"ohlcv": str(RUN)}}
+    graph = Mock()
+    graph.invoke.return_value = {"snapshot": snapshot, "signal_confidence": 61}
+    monkeypatch.setattr(router, "_today_taipei", lambda: RUN + timedelta(days=1))
+    for name in ("_check_symbol_exists", "get_recent_raw_data", "backfill_yesterday_indicators",
+                 "load_yesterday_context", "fetch_and_store_raw_data"):
+        monkeypatch.setattr(router, name, Mock(return_value=None))
+    for name in ("_with_shared_and_chip_context", "_with_price_limit_context",
+                 "_with_phase1_observation", "_with_market_context"):
+        monkeypatch.setattr(router, name, lambda response, *args, **kwargs: response)
+    if cached:
+        cache = Mock(full_result={"snapshot": snapshot, "observation_conditions": ["原有條件"],
+                                  "signal_confidence": 61}, record_date=RUN)
+        monkeypatch.setattr(router, "get_analysis_cache", Mock(return_value=cache))
+        hit = CachedAnalyzeResponse(symbol=symbol, signal_confidence=61, is_final=False,
+                                    action_tag=None, recommended_action=None, final_verdict=None)
+        monkeypatch.setattr(router, "_handle_cache_hit", Mock(return_value=hit))
+    result = router.analyze(AnalyzeRequest(symbol=symbol, persist_result=cached), graph, db, Mock(id=1))
+    body = json.loads(result.model_dump_json())
+    signals = body["local_signals"]
+    assert signals["fundamental"]["revenue_yoy_pct"] == 15
+    assert signals["fundamental"]["pe_current"] == 25
+    assert signals["fundamental"]["operating_margin_pct"] == -5
+    assert signals["avwap"]["freshness"] == "missing"
+    assert signals["peer_strength"]["industry_name"] == "半導體業"
+    assert signals["peer_strength"]["industry_excess_return_20d"] is None
+    assert signals["chip"]["retail_delta_pct_pts"] == 1
+    assert signals["chip"]["large_holder_400_delta_pct_pts"] == 3
+    assert "當月營收年增加速" in body["observation_conditions"]
+    assert any("本業" in item for item in body["discipline_triggers"])
+    if cached:
+        graph.invoke.assert_not_called()
+        assert "原有條件" in body["observation_conditions"]
+        assert "多檔主動式 ETF 同步減持" in body["discipline_triggers"]
+        assert "大戶持股比重下降且借券壓力偏高" in body["discipline_triggers"]
+        assert cache.full_result["observation_conditions"] == ["原有條件"]
+    else:
+        assert "多檔主動式 ETF 同步增持" in body["observation_conditions"]
+        assert "千張大戶持股比重上升" in body["observation_conditions"]
+    assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in queries)
+
+
+def test_analyze_excludes_radar_only_revenue_holders_and_lending(db):
+    from ai_stock_sentinel.analysis.application.local_signals import attach_local_signals
+    from ai_stock_sentinel.analysis.schemas import AnalyzeResponse
+
+    symbol = "2330.TW"
+    db.add_all([
+        _revenue(symbol),
+        _context(symbol, 8, _ratios(51, 60, 21)),
+        _context(symbol, 1, _ratios(49, 63, 22)),
+        _context(symbol, 0, {"latest_daily_lending_volume": 15, "lending_volume_delta": 5}, kind="lending"),
+    ])
+    radar = _signals(db, symbol)[symbol]
+    assert radar["fundamental"]["revenue_accelerating"] is True
+    assert radar["peer_strength"]["industry_name"] == "半導體業"
+    assert radar["chip"]["thousand_lot_delta_pct_pts"] == -2
+    assert radar["chip"]["lending_pressure"] == "elevated"
+
+    response = AnalyzeResponse(snapshot={"symbol": symbol, "current_price": 100},
+                               observation_conditions=["原有條件"], discipline_triggers=["原有提醒"])
+    attach_local_signals(response, db, symbol=symbol, today=RUN)
+    assert response.local_signals is None
+    assert response.observation_conditions == ["原有條件"]
+    assert response.discipline_triggers == ["原有提醒"]
+
+    analyze = _signals(db, symbol, consumer="analyze")[symbol]
+    assert analyze["fundamental"]["revenue_status"] == "unavailable"
+    assert analyze["peer_strength"]["industry_name"] is None
+    assert analyze["chip"]["major_holders_freshness"] == "missing"
+    assert analyze["chip"]["lending_pressure"] == "missing"
+
+
+def test_analyze_local_signals_missing_table_and_unsupported_stock_are_nonblocking():
+    from ai_stock_sentinel.analysis.application.local_signals import attach_local_signals
+    from ai_stock_sentinel.analysis.schemas import AnalyzeResponse
+
+    with Session(create_engine("sqlite+pysqlite:///:memory:")) as session:
+        for symbol in ("0050.TW", "9105.TW", "AAPL", "2330.TW"):
+            response = AnalyzeResponse(snapshot={"current_price": 100}, discipline_triggers=["原有提醒"])
+            attach_local_signals(response, session, symbol=symbol, today=RUN)
+            assert response.local_signals is None
+            assert response.discipline_triggers == ["原有提醒"]
+            if symbol == "2330.TW":
+                assert session.is_active
+            else:
+                assert not session.in_transaction()
+
+
+def test_analyze_distinguishes_an_empty_archive_from_a_missing_etf_or_avwap_snapshot(db):
+    from ai_stock_sentinel.analysis.application.local_signals import attach_local_signals
+    from ai_stock_sentinel.analysis.schemas import AnalyzeResponse
+
+    symbol = "2330.TW"
+    response = AnalyzeResponse(snapshot={"symbol": symbol, "current_price": 100})
+    revenue = _revenue(symbol)
+    revenue.applicable_consumers = ["daily_radar", "analyze"]
+    db.add(revenue)
+    attach_local_signals(response, db, symbol=symbol, today=RUN)
+    assert response.local_signals is None
+    assert db.new  # No implicit flush, even when opening the read savepoint.
+    db.flush()
+    attach_local_signals(response, db, symbol=symbol, today=RUN)
+    assert response.local_signals["avwap"]["freshness"] == "missing"
+    etf = response.local_signals["active_etf"]
+    assert etf["freshness"] == "missing"
+    assert etf["active_buy_fund_count"] is etf["active_sell_fund_count"] is None
+
+
+def test_analyze_does_not_infer_consensus_from_conflicting_or_outdated_evidence():
+    from ai_stock_sentinel.analysis.application.local_signals import _conditions
+
+    signals = {
+        "fundamental": {"revenue_status": "stale", "revenue_accelerating": True},
+        "chip": {"major_holders_freshness": "stale", "thousand_lot_delta_pct_pts": 1},
+        "active_etf": {"freshness": "fresh", "direction": "mixed",
+                       "active_buy_fund_count": 3, "active_sell_fund_count": 2},
+    }
+    assert _conditions(signals) == ([], [])
+    signals["active_etf"].update(direction="decrease", active_buy_fund_count=None)
+    assert _conditions(signals) == ([], [])
 
 
 def test_chip_uses_distinct_valid_weekly_reports_and_recent_lending(db):
@@ -374,8 +634,11 @@ def test_local_peers_share_dates_separate_markets_and_rank_only_sufficient_indus
     assert tw["industry_median_return_20d"] == pytest.approx(0.10)
     assert tw["industry_excess_return_20d"] == pytest.approx(0.10)
     assert tw["industry_rank_percentile"] == 100
+    assert tw["industry_return_percentile"] == 100
     assert data["1102.TW"]["peer_strength"]["industry_rank_percentile"] == 50
     otc = data["6488.TWO"]["peer_strength"]
+    assert otc["industry_return_percentile"] == pytest.approx(100 / 3)
+    assert otc["industry_rank_percentile"] == 100
     assert otc["market_peer_count"] == 3 and otc["market_median_return_20d"] == pytest.approx(0.01)
     assert otc["market_return_percentile"] == pytest.approx(200 / 3)
     assert data["3456.TWO"]["peer_strength"]["industry_rank_percentile"] is None

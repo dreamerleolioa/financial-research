@@ -112,6 +112,7 @@ def test_registration_is_checkpointed_when_no_work_request_fits(tmp_path):
 @pytest.mark.parametrize('schedule,step,lanes,limit', [
     ('*/30 * * * *', '', None, 150),
     ('30 9 * * 1-5', '', None, 150),
+    ('30 13 * * 1-5', '', 'publication', 2000),
     ('15 18 * * 1-5', '', 'signal_close,next_open', 2000),
     ('30 16 * * 1-5', '', 'publication', 2000),
     ('0 23 * * 1-5', '', 'publication', 2000),

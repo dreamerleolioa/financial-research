@@ -207,6 +207,11 @@ def _merge_segmented_institutional_metrics(
         payload["same_day_actor"] = same_day_actors[0] if len(same_day_actors) == 1 else "mixed"
         payload["same_day_net_buy"] = sum(same_day_values.values())
         payload["same_day_source_dates"] = sorted(same_day_source_dates)
+        if not recent_consecutive_days and all(
+            entry.track_metrics[f"{actor}_same_day"].get("consecutive_buy_days") == 1
+            for actor in same_day_actors
+        ):
+            payload["consecutive_positive_days"] = 1
 
     for actor, output_key in (
         ("foreign", "foreign_net_shares"),
