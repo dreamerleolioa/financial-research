@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
@@ -16,7 +16,9 @@ from ai_stock_sentinel.analysis.application.analysis_cache import normalize_raw_
 from ai_stock_sentinel.analysis.application.response_builder import build_response, build_response_from_cache
 from ai_stock_sentinel.analysis.schemas import AnalyzeResponse, CachedAnalyzeResponse
 from ai_stock_sentinel.data_sources.yfinance_client import YFinanceCrawler
-from ai_stock_sentinel.db.models import Base, DailyRadarPreparedRun, DailyRadarRun, RadarInputManifest, RadarRunInput
+from ai_stock_sentinel.db.models import (
+    Base, DailyRadarPreparedRun, DailyRadarRun, RadarInputManifest, RadarRunInput, StockAnalysisCache,
+)
 
 
 def snapshot(n=61):
@@ -68,6 +70,32 @@ def test_price_geometry_and_ten_bars_use_indicator_close_and_trailing_volumes():
         }
 
 
+def test_chart_bars_preserve_dated_candles_and_last_ten_copy_packet():
+    raw = snapshot(125)
+    result = build_response({"snapshot": raw})
+    bars = result.technical_indicators.chart_bars
+    assert len(bars) == 120 and len(result.technical_indicators.recent_ohlcv) == 10
+    assert [bar["date"] for bar in bars] == raw["recent_close_dates"][-120:]
+    assert bars[0] == {"date": raw["recent_close_dates"][5], "open": 104.5, "high": 107,
+                       "low": 103, "close": 105, "volume": 6}
+    assert bars == router._compute_technical_indicators(raw).chart_bars
+    raw["recent_open_dates"] = raw["recent_volume_dates"] = raw["recent_close_dates"][::-1]
+    misaligned = build_response({"snapshot": raw}).technical_indicators.chart_bars
+    assert all(bar["open"] is None and bar["volume"] is None for bar in misaligned)
+    raw["recent_highs"].pop()
+    assert not build_response({"snapshot": raw}).technical_indicators.chart_bars
+
+
+@pytest.mark.parametrize("opening", [None, 157, 163])
+def test_chart_preserves_range_and_close_without_an_observed_open(opening):
+    raw = snapshot()
+    raw["recent_opens"][-1] = opening
+    bars = build_response({"snapshot": raw}).technical_indicators.chart_bars
+    assert bars[-2]["open"] == 158.5
+    assert bars[-1] == {"date": raw["recent_close_dates"][-1], "open": None, "high": 162,
+                        "low": 158, "close": 160, "volume": 61}
+
+
 def test_old_cache_hydrates_same_version_without_changing_scores():
     raw = snapshot()
     del raw["recent_opens"], raw["recent_open_dates"]
@@ -80,9 +108,11 @@ def test_old_cache_hydrates_same_version_without_changing_scores():
     assert cached.technical_indicators.ma5 == 17
     for field in ("rsi14", "bias20", "return_5d_pct", "return_10d_pct", "return_20d_pct", "return_60d_pct",
                   "distance_to_prior_low_20d_pct", "distance_to_prior_high_20d_pct", "distance_to_prior_low_20d_atr",
-                  "range_position_60d_pct", "distance_to_high_60d_pct", "recent_ohlcv"):
+                  "range_position_60d_pct", "distance_to_high_60d_pct", "recent_ohlcv", "chart_bars"):
         assert getattr(cached.technical_indicators, field) == getattr(result.technical_indicators, field)
     assert all(bar["open"] is None for bar in cached.technical_indicators.recent_ohlcv)
+    assert len(cached.technical_indicators.chart_bars) == 61
+    assert all(bar["open"] is None for bar in cached.technical_indicators.chart_bars)
     assert cached.technical_profile["score_summary"] == prior["technical_profile"]["score_summary"]
     assert cached.institutional_flow is None
 
@@ -159,7 +189,8 @@ def test_market_context_reads_frozen_run_before_prepared_and_uses_latest_common_
     bench[-1]["close"] = 220
     market = {"index_symbol": "TAIEX", "data_date": dates[-2], "freshness": "fresh", "regime": "mixed",
               "close": 220, "previous_close": 200, "ma20": 202, "ma60": 205, "above_ma20": True,
-              "above_ma60": True, "volatility_state": "normal", "market_risk_flags": []}
+              "above_ma60": True, "volatility_state": "normal", "market_risk_flags": [],
+              "index_breadth_divergence": True}
     context = {"market": market, "benchmark": {"price_history": bench[::-1]}}
     day = date.fromisoformat(dates[-1])
     run = DailyRadarRun(run_date=day, market="TW", status="completed")
@@ -182,7 +213,45 @@ def test_market_context_reads_frozen_run_before_prepared_and_uses_latest_common_
     assert ctx["stock_return_20d_pct"] == round((124/103 - 1) * 100, 2)
     assert ctx["relative_strength_20d_pct"] == round((124/103 - 1) * 100 - 10, 2)
     assert ctx["relative_strength_missing_reason"] is None
-    assert queries and all(q.lstrip().startswith("SELECT") for q in queries)
+    assert any(q.lstrip().startswith("SELECT ") for q in queries)
+    assert all(q.lstrip().startswith(("SELECT ", "SAVEPOINT ", "RELEASE SAVEPOINT ")) for q in queries)
+
+
+def test_optional_context_sql_failures_rollback_before_next_read_and_cache_write(market_db, monkeypatch):
+    db = market_db
+    StockAnalysisCache.__table__.create(db.get_bind())
+    db.connection().connection.driver_connection.create_function("NOW", 0, lambda: "2026-05-05 15:00:00")
+    monkeypatch.setattr(router, "attach_local_signals", lambda *args, **kwargs: None)
+    aborted = False
+    rolled_back = []
+    blocked = []
+
+    @event.listens_for(db.get_bind(), "before_cursor_execute")
+    def simulate_postgres(conn, cursor, sql, *args):
+        nonlocal aborted
+        if sql.startswith("ROLLBACK TO SAVEPOINT") and aborted:
+            rolled_back.append(sql)
+            aborted = False
+        elif aborted:
+            blocked.append(sql)
+            raise RuntimeError("current transaction is aborted")
+        elif sql.startswith("SELECT") and ("shared_background_contexts" in sql or "daily_radar_runs" in sql):
+            aborted = True
+            raise RuntimeError("statement timeout")
+
+    symbol = "2330.TW"
+    response = router._with_analyze_response_contexts(
+        AnalyzeResponse(snapshot={"symbol": symbol}), db, user_id=1, symbol=symbol,
+    )
+    assert response.shared_context["contexts"][0]["missing_reason"] == "context_cache_read_failed"
+    assert response.phase1_observation["missing_reason"] == "phase1_snapshot_read_failed"
+    assert response.chip_stability_context is response.market_context is None
+    assert not blocked and not aborted
+    assert len(rolled_back) == 4  # shared, chip, phase1, market
+    assert db.scalar(text("SELECT 1")) == 1
+    router.upsert_analysis_cache(db, {"symbol": symbol, "signal_confidence": 65, "is_final": True})
+    assert db.scalar(text("SELECT signal_confidence FROM stock_analysis_cache WHERE symbol = :symbol"),
+                     {"symbol": symbol}) == 65
 
 
 def test_prepared_fallback_gaps_and_db_failure(market_db, caplog):

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { analyzeSymbol } from "../lib/analyzeApi";
-import type { AnalyzeResponse } from "../lib/analysisTypes";
+import type { AnalysisRedFlag, AnalyzeResponse, PositionRiskPlan } from "../lib/analysisTypes";
+import { StockStructureChart } from "../components/charts/StockStructureChart";
 import { TechnicalIndicatorsPanel } from "../components/TechnicalIndicatorsPanel";
 import { WorkspaceEmptyState } from "../components/app-shell/WorkspaceEmptyState";
 import { formatAnalysisError } from "../lib/presentationLabels";
+import { buildRedTeamPromptCopyText } from "../lib/redTeamPrompt";
 import {
   buildLocalSignalFacts,
   buildTechnicalIndicatorsCopyText,
@@ -13,6 +15,79 @@ import {
   buildTechnicalIndicatorsNeutralPromptCopyText,
   writeClipboardText,
 } from "../lib/technicalIndicators";
+
+const copyOptions = {
+  packet: { label: "客觀資料包", build: buildTechnicalIndicatorsCopyText },
+  neutral: { label: "數據＋中立提問框", build: buildTechnicalIndicatorsNeutralPromptCopyText },
+  redTeam: { label: "資料包＋反方挑刺 Prompt", build: buildRedTeamPromptCopyText },
+};
+
+function getPositionPlan(result: AnalyzeResponse | null): PositionRiskPlan | null {
+  const action = result?.action_plan;
+  const plan = result?.position_risk_plan ?? action?.position_risk_plan;
+  if (plan) return plan;
+  if (action && [
+    action.entry_low, action.entry_high, action.stop_loss_price, action.chase_limit_price,
+    action.risk_budget_pct, action.stop_distance_pct, action.max_position_pct, action.intraday_estimated_max_position_pct,
+  ].some(value => value != null)) return action;
+  return null;
+}
+
+function RiskBanner({ flags, veto }: { flags: AnalysisRedFlag[]; veto: boolean }) {
+  if (!flags.length) return null;
+  return (
+    <section role="alert" className={`rounded-lg border-l-4 p-3 text-sm ${veto
+      ? "border-red-600 bg-red-50 text-red-900 dark:bg-red-950 dark:text-red-200"
+      : "border-amber-500 bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-200"}`}>
+      <h3 className="font-bold">{veto ? "排雷紅燈（一票否決・觀望 0%）" : "風險降級警示"}</h3>
+      <ul className="mt-2 space-y-1">
+        {flags.map(({ title, detail }, index) => (
+          <li key={index} className="flex flex-wrap gap-x-2 [overflow-wrap:anywhere]">
+            <strong>{title}</strong><span>{detail}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function PositionRiskCards({ plan, veto, isFinal, targetZone, reference }: {
+  plan: PositionRiskPlan;
+  veto: boolean;
+  isFinal: boolean;
+  targetZone: string | null;
+  reference: string | null;
+}) {
+  const zone = plan.entry_low != null && plan.entry_high != null
+    ? `${plan.entry_low} – ${plan.entry_high}` : targetZone;
+  const distance = plan.stop_distance_pct;
+  const estimate = plan.intraday_estimated_max_position_pct;
+  const cap = plan.max_position_pct;
+  let position = cap != null ? `上限 ${cap}%` : plan.suggested_position_size;
+  if (!isFinal) position = `盤中暫估 ${estimate == null ? "—" : `${estimate}%`}`;
+  if (veto || (isFinal && cap === 0)) position = "觀望 0%";
+  const cards = [
+    { label: "觀察買區", value: zone, note: "留意回測時的量價變化" },
+    { label: "跳空勿追上限（+3.5%）", value: plan.chase_limit_price,
+      note: plan.chase_limit_price == null ? null : "隔日開盤高於此價勿追高" },
+    { label: "硬性停損防守價", value: plan.stop_loss_price ?? reference,
+      note: distance != null && plan.stop_loss_price != null ? `距現價 -${distance}%` : null },
+    { label: `${plan.risk_budget_pct ?? 1}% 風險預算部位上限`, value: position,
+      note: !isFinal ? "目前上限 0%，收盤確認前不建新倉" : veto ? "排雷條件未解除" : "單筆風險預算 ÷ 停損距離" },
+  ];
+  return (
+    <section aria-label="部位與風控" className="grid min-w-0 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+      {cards.map(({ label, value, note }) => (
+        <div key={label} className="min-w-0 rounded-lg border border-border-subtle bg-card-hover p-3">
+          <h3 className="text-xs font-medium text-text-secondary">{label}</h3>
+          <p className="mt-1 text-lg font-semibold tabular-nums text-text-primary [overflow-wrap:anywhere]">{value ?? "—"}</p>
+          {note && <p className="mt-1 text-xs text-text-muted">{note}</p>}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 const ACTION_TAG_MAP: Record<string, { emoji: string; label: string; color: string }> = {
   opportunity: { emoji: "🟢", label: "機會", color: "text-green-600" },
   overheated: { emoji: "🔴", label: "過熱", color: "text-red-600" },
@@ -136,13 +211,12 @@ export default function AnalyzePage() {
     }
   }
 
-  async function handleCopyTechnicalIndicators(withQuestions: boolean): Promise<void> {
+  async function handleCopyTechnicalIndicators(mode: keyof typeof copyOptions): Promise<void> {
     if (!result) return;
 
     const request = ++latestCopy.current;
     updateTechnicalCopyStatus("");
-    const label = withQuestions ? "數據＋中立提問框" : "客觀資料包";
-    const build = withQuestions ? buildTechnicalIndicatorsNeutralPromptCopyText : buildTechnicalIndicatorsCopyText;
+    const { label, build } = copyOptions[mode];
     try {
       await writeClipboardText(build(result, snapshot));
       if (request === latestCopy.current) updateTechnicalCopyStatus(`已複製${label}`);
@@ -217,6 +291,10 @@ export default function AnalyzePage() {
     ? result.discipline_triggers.filter((item): item is string => typeof item === "string")
     : [];
   const actionPlan = result?.action_plan ?? null;
+  const positionPlan = getPositionPlan(result);
+  const flags = result?.red_flags ?? positionPlan?.red_flags ?? actionPlan?.red_flags ?? [];
+  const veto = flags.some(flag => flag.severity === "veto");
+  const indicators = result?.technical_indicators;
   const actionPlanTargetZone: string | null =
     typeof actionPlan?.target_zone === "string" ? actionPlan.target_zone : null;
   const actionPlanDefenseLine: string | null =
@@ -235,12 +313,12 @@ export default function AnalyzePage() {
   const riskControlReferenceText: string | null =
     typeof riskReference === "string" ? riskReference : actionPlanDefenseLine;
   const riskReferenceRows: Array<{ label: string; value: string; wide?: boolean; strong?: boolean }> = [];
-  if (actionPlanTargetZone) riskReferenceRows.push({ label: "觀察區間", value: actionPlanTargetZone, strong: true });
+  if (!positionPlan && actionPlanTargetZone) riskReferenceRows.push({ label: "觀察區間", value: actionPlanTargetZone, strong: true });
   if (riskControlReferenceText)
     riskReferenceRows.push({ label: "風險控制參考", value: riskControlReferenceText, strong: true });
   if (actionPlanMomentumExpectation)
     riskReferenceRows.push({ label: "動能預期", value: actionPlanMomentumExpectation, wide: true });
-  if (actionPlanSuggestedPositionSize)
+  if (!positionPlan && !veto && actionPlanSuggestedPositionSize)
     riskReferenceRows.push({ label: "部位規模參考", value: actionPlanSuggestedPositionSize, wide: true });
   const riskReferenceContent: ReactNode = riskReferenceRows.map((row) => (
     <div key={row.label} className={row.wide ? "col-span-2" : undefined}>
@@ -375,7 +453,7 @@ export default function AnalyzePage() {
         <section className="rounded-[14px] border border-border bg-surface-raised p-4 shadow-panel md:p-6">
           <div className="mb-1 flex items-center gap-2">
             <h2 className="text-sm font-semibold text-text-primary">{loading ? "研究進度" : "觀察與風險紀律"}</h2>
-            {result?.action_plan_tag && ACTION_TAG_MAP[result.action_plan_tag] && (
+            {!veto && result?.action_plan_tag && ACTION_TAG_MAP[result.action_plan_tag] && (
               <span className={`text-sm font-medium ${ACTION_TAG_MAP[result.action_plan_tag].color}`}>
                 {ACTION_TAG_MAP[result.action_plan_tag].emoji} {ACTION_TAG_MAP[result.action_plan_tag].label}
               </span>
@@ -396,14 +474,15 @@ export default function AnalyzePage() {
               <p className="text-xs text-text-muted">正在取得最新數據並計算指標與風險紀律</p>
             </div>
           ) : result ? (
-            actionPlan ? (
-              <div className="rounded-xl border border-border bg-card p-4">
+            actionPlan || positionPlan || flags.length || indicators ? (
+              <div className="min-w-0 rounded-xl border border-border bg-card p-3 sm:p-4">
                 <div className="space-y-4">
                   <div>
                     <p className="text-xs font-medium text-text-muted">目前標的</p>
                     <p className="mt-1 text-lg font-semibold text-text-primary">{analyzedDisplayName}</p>
                   </div>
 
+                  <RiskBanner flags={flags} veto={veto} />
                   <div className="rounded-lg border border-border bg-card-hover/70 p-3">
                     <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_220px] md:items-center">
                       <div>
@@ -446,7 +525,10 @@ export default function AnalyzePage() {
                   <div className="space-y-4">
                     {/* 段落一：風險狀態 */}
                     <div className="flex items-start justify-between gap-2">
-                      <p className="text-sm font-medium text-text-primary flex-1">{riskStateLabel}</p>
+                      <div className="flex-1">
+                        <p className="text-xs text-text-muted">風險狀態</p>
+                        <p className="text-sm font-medium text-text-primary">{veto ? "排雷紅燈觀望" : riskStateLabel}</p>
+                      </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {!result.is_final && (
                           <span className="rounded-full px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-800">
@@ -460,10 +542,23 @@ export default function AnalyzePage() {
                     {observationContent}
 
                     {/* 段落三：風險控制參考 */}
-                    <div className="rounded-lg bg-card-hover p-3 grid grid-cols-2 gap-2">
-                      <p className="text-xs font-semibold text-text-muted col-span-2 mb-0.5">參考區間與風險控制</p>
-                      {riskReferenceContent}
-                    </div>
+                    {positionPlan && (
+                      <PositionRiskCards plan={positionPlan} isFinal={result.is_final} veto={veto}
+                        targetZone={actionPlanTargetZone} reference={riskControlReferenceText} />
+                    )}
+                    <StockStructureChart
+                      symbol={analyzedSymbol}
+                      bars={indicators?.chart_bars?.length ? indicators.chart_bars : indicators?.recent_ohlcv}
+                      observation={result.phase1_observation}
+                      localAvwap={result.local_signals?.avwap}
+                      plan={positionPlan}
+                    />
+                    {riskReferenceRows.length > 0 && (
+                      <div className="rounded-lg bg-card-hover p-3 grid grid-cols-2 gap-2">
+                        <p className="text-xs font-semibold text-text-muted col-span-2 mb-0.5">參考區間與風險控制</p>
+                        {riskReferenceContent}
+                      </div>
+                    )}
 
                     {/* 段落四：紀律觸發 */}
                     {disciplineContent}
@@ -531,13 +626,17 @@ export default function AnalyzePage() {
           actions={
             <div className="min-w-0">
               <div className="flex flex-wrap gap-2">
-                <button type="button" onClick={() => void handleCopyTechnicalIndicators(false)}
+                <button type="button" onClick={() => void handleCopyTechnicalIndicators("packet")}
                   className="min-h-10 rounded-lg bg-accent px-3 text-xs font-semibold text-accent-contrast">
                   複製客觀資料包
                 </button>
-                <button type="button" onClick={() => void handleCopyTechnicalIndicators(true)}
+                <button type="button" onClick={() => void handleCopyTechnicalIndicators("neutral")}
                   className="min-h-10 rounded-lg border border-border bg-card px-3 text-xs font-medium text-text-secondary hover:border-accent">
                   複製數據＋中立提問框
+                </button>
+                <button type="button" onClick={() => void handleCopyTechnicalIndicators("redTeam")}
+                  className="min-h-10 max-w-full rounded-lg border border-amber-500/50 bg-amber-50 px-3 text-xs font-semibold text-amber-900 hover:border-amber-600 dark:bg-amber-950 dark:text-amber-200">
+                  複製資料包＋反方挑刺 Prompt
                 </button>
               </div>
               <p role="status" className="mt-1 text-xs text-text-muted">{technicalCopyStatus}</p>

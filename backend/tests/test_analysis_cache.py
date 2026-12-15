@@ -91,6 +91,13 @@ def test_legacy_news_strategy_cache_is_invalidated() -> None:
     assert result is None
 
 
+def test_pre_risk_budget_cache_requires_fresh_analysis():
+    cache = _make_mock_cache(is_final=True)
+    cache.strategy_version = "2.0.0"
+    assert STRATEGY_VERSION == "3.0.0"
+    assert handle_cache_hit(cache, now_time=time(14, 0)) is None
+
+
 def test_cache_null_version_returns_none():
     """strategy_version 為 NULL 的舊快取，_handle_cache_hit 回傳 None（視為版本失效）。"""
     mock_cache = _make_mock_cache(is_final=True)

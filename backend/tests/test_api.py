@@ -1665,6 +1665,281 @@ def test_analyze_cache_is_called_with_full_result(monkeypatch) -> None:
     )
 
 
+def test_analyze_converges_risk_before_persisting_cache_and_calibration(monkeypatch):
+    graph = _make_graph({
+        "snapshot": {"symbol": "2330.TW", "name": "測試公司", "current_price": 100,
+                     "recent_closes": list(range(81, 101))},
+        "institutional_flow": {"flow_label": "institutional_accumulation"},
+        "signal_confidence": 62, "strategy_type": "mid_term",
+        "action_plan": {"conviction_level": "high"},
+    })
+    cache, capture = MagicMock(), MagicMock()
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(analysis_router, "upsert_analysis_cache", cache)
+    monkeypatch.setattr(analysis_router, "capture_general_analysis_calibration_sample", capture)
+    monkeypatch.setattr(analysis_router, "MARKET_CLOSE", analysis_router._time.min)
+    monkeypatch.setattr(analysis_router, "_read_market_context", lambda db: {
+        "market": {"index_breadth_divergence": True},
+    })
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: {
+        "freshness": "fresh", "anchors": {"swing_low_60d": {"available": True, "avwap": 96}},
+    })
+
+    def attach(response, *args, **kwargs):
+        response.local_signals = {"fundamental": {"non_operating_earnings_reliance": True}}
+
+    monkeypatch.setattr(analysis_router, "attach_local_signals", attach)
+    body = _client_with_graph(graph).post("/analyze", json={"symbol": "2330.TW"}).json()
+    graph.invoke.assert_called_once()
+    data = cache.call_args.args[1]
+    full = data["full_result"]
+    replay = capture.call_args.kwargs["replay_input"]
+    assert replay == full[analysis_router.GENERAL_REPLAY_CACHE_KEY]
+    assert replay["red_flag_penalty"] == -20
+    assert body["position_risk_plan"]["stop_loss_basis"] == "avwap"
+    assert body["risk_state"] == "risk_elevated" and body["command_language_deprecated"]["suggested_position_size"] == "0%"
+    assert data["indicators"]["conviction_level"] == "low"
+    for result in (body, full, capture.call_args.kwargs["result"]):
+        assert result["strategy_type"] == "defensive_wait"
+        assert result["action_plan"]["conviction_level"] == "low"
+        assert result["action_plan"]["max_position_pct"] == 0
+        assert result["signal_confidence"] == result["confidence_score"] == data["signal_confidence"]
+        assert result["red_flags"] == result["action_plan"]["red_flags"] == body["red_flags"]
+    assert body["signal_confidence"] == 37 + {"bullish": 5, "bearish": -5, "sideways": 0}[replay["technical_signal"]]
+    assert full.get("phase1_observation") is None
+
+
+@pytest.mark.parametrize("initial_veto", [False, True])
+def test_same_day_cache_rechecks_revenue_veto_without_replacing_first_sample(monkeypatch, initial_veto):
+    from ai_stock_sentinel.config import STRATEGY_VERSION
+    from ai_stock_sentinel.graph.nodes import preprocess_node, score_node, strategy_node
+
+    closes = [93 + i / 10 + (0.5 if i % 2 else 0) for i in range(70)]
+    state = {
+        "snapshot": {"symbol": "2330.TW", "name": "測試公司", "current_price": closes[-1],
+                     "recent_closes": closes},
+        "institutional_flow": {"flow_label": "institutional_accumulation", "flow_strength": "strong"},
+        "is_final": True,
+    }
+    state.update(preprocess_node(state))
+    state.update(score_node(state))
+    state.update(strategy_node(state))
+    graph = _make_graph(state)
+    client = _client_with_graph(graph)
+    save, capture = MagicMock(), MagicMock()
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(analysis_router, "upsert_analysis_cache", save)
+    monkeypatch.setattr(analysis_router, "capture_general_analysis_calibration_sample", capture)
+    monkeypatch.setattr(analysis_router, "MARKET_CLOSE", analysis_router._time.min)
+    monkeypatch.setattr(analysis_router, "_read_market_context", lambda db: None)
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: None)
+    veto = initial_veto
+
+    def attach(response, *args, **kwargs):
+        if veto:
+            response.local_signals = {"fundamental": {"revenue_status": "available", "revenue_yoy_pct": -25}}
+
+    monkeypatch.setattr(analysis_router, "attach_local_signals", attach)
+    first = client.post("/analyze", json={"symbol": "2330.TW"}).json()
+    original = save.call_args.args[1]["full_result"]
+    cached = MagicMock(symbol="2330.TW", strategy_version=STRATEGY_VERSION, analysis_is_final=True,
+                       record_date=analysis_router._today_taipei(), signal_confidence=first["signal_confidence"],
+                       action_tag=first["action_plan_tag"], recommended_action=None, final_verdict=None,
+                       full_result=original)
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: cached)
+    veto = not initial_veto
+    second = client.post("/analyze", json={"symbol": "2330.TW"}).json()
+    normal, blocked = (second, first) if initial_veto else (first, second)
+    assert normal["red_flags"] == [] and normal["local_signals"] is None
+    assert normal["strategy_type"] == state["strategy_type"] != "defensive_wait"
+    assert normal["position_risk_plan"] == state["position_risk_plan"]
+    assert normal["position_risk_plan"]["max_position_pct"] > 0
+    assert blocked["local_signals"]["fundamental"]["revenue_yoy_pct"] == -25
+    assert [(f["code"], f["severity"]) for f in blocked["red_flags"]] == [("revenue_severe_contraction", "veto")]
+    assert blocked["strategy_type"] == "defensive_wait" and blocked["risk_state"] == "risk_elevated"
+    assert blocked["position_risk_plan"]["max_position_pct"] == blocked["action_plan"]["max_position_pct"] == 0
+    assert blocked["command_language_deprecated"]["suggested_position_size"] == "0%"
+    assert blocked["signal_confidence"] == normal["signal_confidence"] - 12
+    assert "_strategy_flow" not in first and "_strategy_flow" not in second
+    assert capture.call_count == 2
+    for call in capture.call_args_list:
+        assert call.kwargs["result"]["signal_confidence"] == first["signal_confidence"]
+        assert call.kwargs["replay_input"]["red_flag_penalty"] == (-12 if initial_veto else 0)
+    graph.invoke.assert_called_once()
+    save.assert_called_once()
+
+
+def test_same_day_cached_veto_survives_local_sql_error_until_revenue_recovers(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    from ai_stock_sentinel.analysis.application import local_signals
+    from ai_stock_sentinel.config import STRATEGY_VERSION
+
+    symbol = "2330.TW"
+    closes = [93 + i / 10 + (0.5 if i % 2 else 0) for i in range(70)]
+    graph = _make_graph({
+        "snapshot": {"symbol": symbol, "name": "測試公司", "current_price": closes[-1], "recent_closes": closes},
+        "institutional_flow": {"flow_label": "institutional_accumulation", "flow_strength": "strong"},
+    })
+    save, capture = MagicMock(), MagicMock()
+    monkeypatch.setattr(analysis_router, "upsert_analysis_cache", save)
+    monkeypatch.setattr(analysis_router, "capture_general_analysis_calibration_sample", capture)
+    monkeypatch.setattr(analysis_router, "MARKET_CLOSE", analysis_router._time.min)
+    for name in ("get_analysis_cache", "backfill_yesterday_indicators", "load_yesterday_context",
+                 "fetch_and_store_raw_data", "_read_phase1_observation_for_analyze"):
+        monkeypatch.setattr(analysis_router, name, MagicMock(return_value=None))
+    monkeypatch.setattr(analysis_router, "_with_shared_and_chip_context", lambda response, *a, **kw: response)
+    monkeypatch.setattr(analysis_router, "_read_market_context", lambda db: {"market": {"regime": "constructive"}})
+    revenues = iter([-25, None, 12])
+
+    def read_signals(db, **kwargs):
+        yoy = next(revenues)
+        if yoy is None:
+            db.execute(text("SELECT * FROM missing_revenue_table"))
+        return {symbol: {"fundamental": {"revenue_status": "available", "revenue_yoy_pct": yoy}}}
+
+    monkeypatch.setattr(local_signals, "build_local_selection_signals", read_signals)
+    request = analysis_router.AnalyzeRequest(symbol=symbol)
+    with Session(create_engine("sqlite://")) as db:
+        first = analysis_router.analyze(request, graph, db, _fake_user())
+        original = save.call_args.args[1]["full_result"]
+        cached = MagicMock(symbol=symbol, strategy_version=STRATEGY_VERSION, analysis_is_final=True,
+                           record_date=analysis_router._today_taipei(), signal_confidence=first.signal_confidence,
+                           action_tag=first.action_plan_tag, recommended_action=None, final_verdict=None,
+                           full_result=original)
+        monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: cached)
+        failed = analysis_router.analyze(request, graph, db, _fake_user())
+        recovered = analysis_router.analyze(request, graph, db, _fake_user())
+
+    assert first.local_signals["fundamental"]["revenue_yoy_pct"] == -25
+    assert [flag["code"] for flag in first.red_flags] == ["revenue_severe_contraction"]
+    assert first.strategy_type == failed.strategy_type == "defensive_wait"
+    assert first.position_risk_plan["max_position_pct"] == failed.action_plan["max_position_pct"] == 0
+    assert failed.position_risk_plan == first.position_risk_plan
+    assert failed.red_flags == first.red_flags and failed.signal_confidence == first.signal_confidence
+    assert failed.local_signals is None and failed.market_context["regime"] == "constructive"
+    assert sum("暫時無法更新" in item for item in failed.discipline_triggers) == 1
+    assert recovered.local_signals["fundamental"]["revenue_yoy_pct"] == 12
+    assert recovered.red_flags == [] and recovered.strategy_type != "defensive_wait"
+    assert recovered.position_risk_plan["max_position_pct"] > 0
+    assert not any("暫時無法更新" in item for item in recovered.discipline_triggers)
+    assert all(call.kwargs["replay_input"]["red_flag_penalty"] == -12 for call in capture.call_args_list)
+    graph.invoke.assert_called_once()
+    save.assert_called_once()
+
+
+def test_intraday_cache_refreshes_market_and_support_but_preserves_empty_or_unchanged_cache(monkeypatch):
+    from ai_stock_sentinel.analysis.application import analysis_cache
+    from ai_stock_sentinel.config import STRATEGY_VERSION
+
+    full = {
+        "snapshot": {"symbol": "2330.TW", "name": "測試公司", "current_price": 100},
+        "signal_confidence": 71, "analysis": "舊快取", "news_display_items": [{"title": "舊新聞"}],
+        "institutional_flow_label": "institutional_accumulation",
+    }
+    cache = MagicMock(symbol="2330.TW", strategy_version=STRATEGY_VERSION, analysis_is_final=False,
+                      signal_confidence=71, action_tag="neutral", recommended_action=None, final_verdict=None,
+                      full_result=full)
+    current = {}
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: cache)
+    monkeypatch.setattr(analysis_router, "_read_market_context", lambda db: current.get("market_data"))
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: current.get("phase"))
+    monkeypatch.setattr(analysis_cache, "MARKET_CLOSE", analysis_router._time.max)
+    graph = _make_graph({})
+    client = _client_with_graph(graph)
+    payload = {"symbol": "2330.TW"}
+    current["market_data"] = {"market": {"regime": "risk_off"}}
+    assert client.post("/analyze", json=payload).json()["signal_confidence"] == 71
+    full["snapshot"]["recent_closes"] = [95.0] * 19 + [100.0]
+    current.clear()
+    assert client.post("/analyze", json=payload).json()["signal_confidence"] == 71
+    current["phase"] = {"freshness": "fresh", "anchors": {"swing_low_60d": {"available": True, "avwap": 97}}}
+    hit = client.post("/analyze", json=payload).json()
+    assert hit["position_risk_plan"]["stop_loss_price"] == 97
+    assert hit["position_risk_plan"]["stop_loss_basis"] == "avwap"
+    assert hit["is_final"] is False and hit["intraday_disclaimer"]
+    assert hit["analysis"] == "" and not hit["news_display_items"]
+    current.clear()
+    current["market_data"] = {"market": {"regime": "risk_off"}}
+    market = client.post("/analyze", json=payload).json()
+    assert market["signal_confidence"] == hit["signal_confidence"] - 5
+    assert [flag["code"] for flag in market["red_flags"]] == ["market_breadth_or_risk_off"]
+    assert market["position_risk_plan"]["stop_loss_basis"] == "ma20_buffer"
+    cache.full_result = market
+    monkeypatch.setattr(analysis_router, "_read_market_context", MagicMock(side_effect=RuntimeError("timeout")))
+    failed = client.post("/analyze", json=payload).json()
+    assert failed["market_context"] is None
+    assert failed["position_risk_plan"] == market["position_risk_plan"]
+    assert failed["signal_confidence"] == market["signal_confidence"]
+    assert any("暫時無法更新" in item for item in failed["discipline_triggers"])
+    cache.full_result = {**market, "snapshot": {"symbol": "2330.TW", "name": "測試公司", "current_price": 100}}
+    partial = client.post("/analyze", json=payload).json()
+    assert partial["position_risk_plan"] == market["position_risk_plan"]
+    assert any("暫時無法更新" in item for item in partial["discipline_triggers"])
+    cache.full_result = market
+
+    def attach_veto(response, *args, **kwargs):
+        response.local_signals = {"fundamental": {"is_loss_making": True}}
+
+    monkeypatch.setattr(analysis_router, "attach_local_signals", attach_veto)
+    blocked = client.post("/analyze", json=payload).json()
+    assert {flag["code"] for flag in blocked["red_flags"]} == {"market_breadth_or_risk_off", "loss_making"}
+    assert blocked["signal_confidence"] == market["signal_confidence"] - 15
+    assert blocked["strategy_type"] == "defensive_wait"
+    assert blocked["position_risk_plan"]["intraday_estimated_max_position_pct"] == 0
+    graph.invoke.assert_not_called()
+
+
+def test_real_graph_replaces_wide_stop_penalty_with_fresh_anchor_and_survives_cache(monkeypatch):
+    from ai_stock_sentinel.graph.builder import build_graph
+    from ai_stock_sentinel.config import STRATEGY_VERSION
+
+    crawler = MagicMock()
+    stock = StockSnapshot(**{**asdict(_SNAPSHOT), "name": "測試公司", "recent_closes": [70.0] * 20 + [100.0]})
+    crawler.fetch_basic_snapshot.return_value = stock
+    graph = build_graph(
+        crawler=crawler, institutional_fetcher=lambda _: {"flow_label": "institutional_accumulation"},
+        fundamental_fetcher=lambda *_: {"pe_band": "expensive"},
+    )
+    cache, capture = MagicMock(), MagicMock()
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(analysis_router, "upsert_analysis_cache", cache)
+    monkeypatch.setattr(analysis_router, "capture_general_analysis_calibration_sample", capture)
+    monkeypatch.setattr(analysis_router, "MARKET_CLOSE", analysis_router._time.min)
+    monkeypatch.setattr(analysis_router, "_read_market_context", lambda db: None)
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: {
+        "freshness": "fresh", "anchors": {"high_volume_60d": {"available": True, "avwap": 93.5}},
+    })
+    client = _client_with_graph(graph)
+    body = client.post("/analyze", json={"symbol": stock.symbol}).json()
+    assert body["position_risk_plan"]["stop_loss_price"] == 93.5
+    assert [item["code"] for item in body["red_flags"]] == ["expensive_valuation_overheated"]
+    persisted = cache.call_args.args[1]
+    cached = MagicMock(symbol=stock.symbol, strategy_version=STRATEGY_VERSION, analysis_is_final=True,
+                       record_date=analysis_router._today_taipei(), signal_confidence=body["signal_confidence"],
+                       action_tag=body["action_plan_tag"], recommended_action=None, final_verdict=None,
+                       full_result=persisted["full_result"])
+    monkeypatch.setattr(analysis_router, "get_analysis_cache", lambda *a, **kw: cached)
+    hit = client.post("/analyze", json={"symbol": stock.symbol}).json()
+    assert capture.call_count == 2
+    assert all(call.kwargs["replay_input"]["red_flag_penalty"] == -5 for call in capture.call_args_list)
+    for field in ("confidence_score", "signal_confidence", "red_flags", "position_risk_plan", "action_plan"):
+        assert hit[field] == body[field]
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: {
+        "freshness": "missing", "missing_reason": "phase1_snapshot_read_failed",
+    })
+    failed = client.post("/analyze", json={"symbol": stock.symbol}).json()
+    assert failed["position_risk_plan"] == body["position_risk_plan"]
+    assert any("暫時無法更新" in item for item in failed["discipline_triggers"])
+    monkeypatch.setattr(analysis_router, "_read_phase1_observation_for_analyze", lambda *a, **kw: None)
+    expired = client.post("/analyze", json={"symbol": stock.symbol}).json()
+    assert expired["position_risk_plan"]["stop_loss_basis"] == "max_stop_cap"
+    assert expired["signal_confidence"] == body["signal_confidence"] - 3
+    assert capture.call_args.kwargs["replay_input"]["red_flag_penalty"] == -5
+    crawler.fetch_basic_snapshot.assert_called_once()
+
+
 def test_analyze_general_endpoint_reads_only_general_cache(monkeypatch) -> None:
     """POST /analyze must not accidentally read the position-analysis cache."""
     import ai_stock_sentinel.analysis.router as api_module

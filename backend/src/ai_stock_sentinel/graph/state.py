@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 class _MarketDataStateFields(TypedDict, total=False):
     """市場數據與技術分析欄位"""
@@ -46,6 +46,11 @@ class GraphState(TypedDict):
     requires_fundamental_update: bool
 
     # 市場數據（參見 _MarketDataStateFields）
+    local_signals: NotRequired[dict[str, Any] | None]
+    market_context: NotRequired[dict[str, Any] | None]
+    phase1_observation: NotRequired[dict[str, Any] | None]
+    prior_low_20d: NotRequired[float | None]
+    atr_data: NotRequired[dict[str, Any] | None]
     snapshot: dict[str, Any] | None
     institutional_flow: dict[str, Any] | None
     fundamental_data: dict[str, Any] | None
@@ -60,6 +65,10 @@ class GraphState(TypedDict):
     ma60: float | None
 
     # 分析結果（參見 _AnalysisStateFields）
+    red_flag_penalty: NotRequired[int]
+    news_dimension_enabled: NotRequired[bool]
+    red_flags: NotRequired[list[dict[str, Any]]]
+    position_risk_plan: NotRequired[dict[str, Any] | None]
     analysis: str | None
     confidence_score: int | None
     cross_validation_note: str | None

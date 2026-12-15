@@ -5,7 +5,8 @@ import { type DailyRadarCandidate, type DailyRadarBackgroundContextLabel } from 
 import {
   formatDate,
   formatBucketLabel,
-  formatRiskLabel,
+  getCandidateChartData,
+  getCandidateRiskBadges,
   formatDataSourceLabel,
   formatTraceKey,
   formatBackgroundContextType,
@@ -28,6 +29,7 @@ import {
   formatPhase1AvwapDistanceLine,
 } from "../../features/daily-radar/presentation";
 import { PriceMapBar } from "./PriceMapBar";
+import { StockStructureChart } from "../charts/StockStructureChart";
 import { CandidateResearchCard } from "./CandidateList";
 
 function TraceValueList({
@@ -330,7 +332,7 @@ export function DailyRadarDetailDrawer({
 
   const dataDateEntries = Object.entries(candidate.data_dates);
   const secondaryBuckets = Array.from(new Set(candidate.secondary_buckets));
-  const riskLabels = Array.from(new Set(candidate.risk_labels));
+  const riskBadges = getCandidateRiskBadges(candidate);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/55" onClick={onClose}>
@@ -384,7 +386,8 @@ export function DailyRadarDetailDrawer({
 
         <div className="space-y-5 px-5 py-5">
           <PriceMapBar candidate={candidate} />
-          <CandidateResearchCard candidate={candidate} />
+          <StockStructureChart {...getCandidateChartData(candidate)} />
+          <CandidateResearchCard candidate={candidate} riskBadges={riskBadges} />
 
           <section className="rounded-xl border border-border bg-card p-4">
             <h3 className="text-sm font-semibold text-text-primary">次要分類與風險</h3>
@@ -403,16 +406,7 @@ export function DailyRadarDetailDrawer({
                   無次要分類
                 </span>
               )}
-              {riskLabels.length > 0 ? (
-                riskLabels.map((risk) => (
-                  <span
-                    key={risk}
-                    className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
-                  >
-                    {formatRiskLabel(risk)}
-                  </span>
-                ))
-              ) : (
+              {!riskBadges.length && (
                 <span className="rounded-md bg-badge-neutral-bg px-2 py-0.5 text-xs text-badge-neutral-text">
                   未觸發明確風險標籤
                 </span>

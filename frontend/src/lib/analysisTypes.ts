@@ -1,5 +1,9 @@
-import type { AnalyzeMarketContext, InstitutionalFlow, LocalSignals, RecentBar } from "./analysisSchemas";
+import type {
+  AnalysisRedFlag, AnalyzeMarketContext, InstitutionalFlow, LocalSignals, PositionRiskPlan, RecentBar,
+} from "./analysisSchemas";
 import type { SharedContextReadPayload } from "./sharedContextTypes";
+
+export type { AnalysisRedFlag, PositionRiskPlan };
 
 export interface AnalysisErrorDetail {
   code: string;
@@ -19,6 +23,7 @@ export interface TechnicalIndicators {
   range_position_60d_pct?: number | null;
   distance_to_high_60d_pct?: number | null;
   recent_ohlcv?: RecentBar[] | null;
+  chart_bars?: RecentBar[] | null;
   input_context?: {
     version?: string;
     formula_version?: string;
@@ -239,7 +244,10 @@ export interface AnalyzeResponse {
   action_plan_tag: "opportunity" | "overheated" | "neutral" | null;
   technical_indicators?: TechnicalIndicators | null;
   technical_profile?: TechnicalProfile | null;
-  action_plan: {
+  position_risk_plan?: PositionRiskPlan | null;
+  red_flags?: AnalysisRedFlag[] | null;
+  action_plan: (PositionRiskPlan & {
+    position_risk_plan?: PositionRiskPlan | null;
     action?: string | null;
     target_zone?: string | null;
     defense_line?: string | null;
@@ -248,10 +256,9 @@ export interface AnalyzeResponse {
     conviction_level?: "low" | "medium" | "high" | null;
     thesis_points?: string[];
     invalidation_conditions?: string[];
-    suggested_position_size?: string | null;
     upgrade_triggers?: string[];
     downgrade_triggers?: string[];
-  } | null;
+  }) | null;
   risk_state?: string | null;
   risk_state_label?: string | null;
   discipline_triggers?: string[];

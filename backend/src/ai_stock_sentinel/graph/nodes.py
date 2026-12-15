@@ -8,7 +8,9 @@ from typing import Any, Callable
 
 from ai_stock_sentinel.analysis.confidence_scorer import BASE_CONFIDENCE, compute_confidence, derive_technical_score
 from ai_stock_sentinel.analysis.metrics import adx as calc_adx, atr as calc_atr, bollinger_bands as calc_bollinger, calc_bias, calc_rsi, donchian_channel as calc_donchian, ma as calc_ma, macd as calc_macd, mfi as calc_mfi, obv as calc_obv, stochastic_kd as calc_kd
-from ai_stock_sentinel.analysis.strategy_generator import calculate_action_plan_tag, generate_action_plan, generate_strategy
+from ai_stock_sentinel.analysis.strategy_generator import (
+    assess_risk, calculate_action_plan_tag, generate_action_plan, generate_strategy, resolve_close,
+)
 from ai_stock_sentinel.data_sources.yfinance_client import YFinanceCrawler
 from ai_stock_sentinel.graph.state import GraphState
 from ai_stock_sentinel.technical.profile import build_technical_profile_from_snapshot
@@ -158,6 +160,9 @@ def preprocess_node(state: GraphState) -> dict[str, Any]:
     )
     if technical_payload and isinstance(technical_payload.get("technical_profile"), dict):
         updates["technical_profile"] = technical_payload["technical_profile"]
+        indicators = technical_payload["technical_indicators"]
+        updates["prior_low_20d"] = indicators.get("prior_low_20d")
+        updates["atr_data"] = {key: indicators.get(key) for key in ("atr", "atr_pct", "volatility_level")}
 
     return updates
 
@@ -224,7 +229,34 @@ def _derive_technical_signal(
     return "sideways"
 
 
-def score_node(state: GraphState) -> dict[str, Any]:
+def _risk_inputs(
+    state: GraphState, closes: list[float], highs: list[float], lows: list[float],
+    local_signals: dict | None, market_context: dict | None, phase1_observation: dict | None,
+) -> dict[str, Any]:
+    snapshot = state.get("snapshot") or {}
+    close = resolve_close(snapshot)
+    ma20 = calc_ma(closes, 20) or state.get("ma20")
+    atr_data = state.get("atr_data") or snapshot.get("atr_data")
+    if atr_data is None and highs and lows:
+        atr_data = calc_atr(closes, highs, lows)
+    return {
+        "close": close, "ma20": ma20,
+        "bias": calc_bias(close, ma20) if close and ma20 else None,
+        "prior_low_20d": state.get("prior_low_20d") or snapshot.get("prior_low_20d"),
+        "support_20d": state.get("support_20d") or snapshot.get("support_20d"),
+        "low_20d": state.get("low_20d") or snapshot.get("low_20d"),
+        "atr_data": atr_data, "atr": snapshot.get("atr"), "atr_pct": snapshot.get("atr_pct"),
+        "fundamental_data": state.get("fundamental_data"),
+        "local_signals": local_signals if local_signals is not None else state.get("local_signals"),
+        "market_context": market_context if market_context is not None else state.get("market_context"),
+        "phase1_observation": phase1_observation if phase1_observation is not None else state.get("phase1_observation"),
+    }
+
+
+def score_node(
+    state: GraphState, *, local_signals: dict | None = None,
+    market_context: dict | None = None, phase1_observation: dict | None = None,
+) -> dict[str, Any]:
     """計算 confidence_score 與 cross_validation_note。
 
     輸入：
@@ -281,6 +313,7 @@ def score_node(state: GraphState) -> dict[str, Any]:
         technical_profile=technical_profile if profile_technical_available else None,
     )
 
+    risk = assess_risk(_risk_inputs(state, closes, highs, lows, local_signals, market_context, phase1_observation))
     result_dict = compute_confidence(
         BASE_CONFIDENCE,
         news_sentiment="neutral",
@@ -290,9 +323,13 @@ def score_node(state: GraphState) -> dict[str, Any]:
         institutional_available=institutional_available,
         technical_available=technical_available,
         news_dimension_enabled=False,
+        red_flag_penalty=risk["red_flag_penalty"],
     )
 
     return {
+        "red_flags": risk["red_flags"],
+        "red_flag_penalty": risk["red_flag_penalty"],
+        "news_dimension_enabled": False,
         "confidence_score": result_dict["signal_confidence"],  # 向後相容
         "signal_confidence": result_dict["signal_confidence"],
         "data_confidence": result_dict["data_confidence"],
@@ -301,7 +338,10 @@ def score_node(state: GraphState) -> dict[str, Any]:
     }
 
 
-def strategy_node(state: GraphState) -> dict[str, Any]:
+def strategy_node(
+    state: GraphState, *, local_signals: dict | None = None,
+    market_context: dict | None = None, phase1_observation: dict | None = None,
+) -> dict[str, Any]:
     """從 snapshot 數值與籌碼資料產出策略建議，純 rule-based。"""
     snapshot = state.get("snapshot")
 
@@ -314,14 +354,13 @@ def strategy_node(state: GraphState) -> dict[str, Any]:
     lows = [float(v) for v in (snapshot or {}).get("recent_lows", []) if v is not None]
     volumes = [float(v) for v in (snapshot or {}).get("recent_volumes", []) if v is not None]
 
-    close: float | None = closes[-1] if closes else None
+    inputs = _risk_inputs(state, closes, highs, lows, local_signals, market_context, phase1_observation)
+    close = inputs["close"]
     ma5: float | None = calc_ma(closes, 5)
-    ma20: float | None = calc_ma(closes, 20)
+    ma20 = inputs["ma20"]
     ma60: float | None = calc_ma(closes, 60)
-    bias: float | None = calc_bias(close, ma20) if close is not None and ma20 is not None else None
+    bias = inputs["bias"]
     rsi: float | None = state.get("rsi14")
-
-    sentiment_label: str | None = None
 
     # 籌碼資料
     inst_data: dict[str, Any] | None = state.get("institutional_flow")  # type: ignore[assignment]
@@ -330,27 +369,19 @@ def strategy_node(state: GraphState) -> dict[str, Any]:
     bb = calc_bollinger(closes)
     kd_data = calc_kd(closes, highs, lows) if highs and lows and len(highs) == len(closes) and len(lows) == len(closes) else None
     adx_data = calc_adx(closes, highs, lows) if highs and lows and len(highs) == len(closes) and len(lows) == len(closes) else None
-    atr_data = calc_atr(closes, highs, lows) if highs and lows and len(highs) == len(closes) and len(lows) == len(closes) else None
     mfi_data = calc_mfi(closes, highs, lows, volumes) if highs and lows and volumes and len(highs) == len(closes) and len(lows) == len(closes) and len(volumes) == len(closes) else None
     donchian_data = calc_donchian(closes, highs, lows) if highs and lows and len(highs) == len(closes) and len(lows) == len(closes) else None
     obv_data = calc_obv(closes, volumes) if volumes and len(volumes) == len(closes) else None
 
     technical_context_data: dict[str, Any] = {
-        "bias": bias,
+        **inputs,
         "rsi": rsi,
-        "close": close,
         "ma5": ma5,
-        "ma20": ma20,
-        "ma60": ma60,
-        "support_20d": state.get("support_20d"),
-        "low_20d": state.get("low_20d"),
-        "sentiment_label": sentiment_label,
         "macd_data": macd_data,
         "bb": bb,
         "kd_data": kd_data,
         "adx_data": adx_data,
         "obv_data": obv_data,
-        "atr_data": atr_data,
         "mfi_data": mfi_data,
         "donchian_data": donchian_data,
         "technical_profile": state.get("technical_profile") if isinstance(state.get("technical_profile"), dict) else None,
@@ -373,11 +404,11 @@ def strategy_node(state: GraphState) -> dict[str, Any]:
         flow_label=flow_label_for_tag,
         confidence_score=state.get("confidence_score"),
         resistance_20d=state.get("resistance_20d"),
-        support_20d=state.get("support_20d"),
+        support_20d=inputs["support_20d"],
         data_confidence=state.get("data_confidence"),
-        is_final=state["is_final"],
+        is_final=state.get("is_final", True),
         rsi=rsi,
-        sentiment_label=sentiment_label,
+        risk_assessment=strategy,
         bias=bias,
         close=close,
         ma5=ma5,
@@ -385,6 +416,9 @@ def strategy_node(state: GraphState) -> dict[str, Any]:
     )
 
     updates: dict[str, Any] = {
+        "position_risk_plan": action_plan.pop("position_risk_plan"),
+        "red_flags": strategy["red_flags"],
+        "red_flag_penalty": strategy["red_flag_penalty"],
         "strategy_type": strategy["strategy_type"],
         "entry_zone": strategy["entry_zone"],
         "stop_loss": strategy["stop_loss"],

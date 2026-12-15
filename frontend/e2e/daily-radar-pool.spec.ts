@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { authenticate, installApiMocks, radarRun } from "./fixtures";
+import { authenticate, installApiMocks, radarEtfExitCandidate, radarRun } from "./fixtures";
 
 test("Pool summary discloses scan scope and separates data gaps from selection", async ({ page }) => {
   await authenticate(page);
@@ -150,21 +150,79 @@ test("Market card shows only fresh OTC and breadth evidence with localized warni
   await expect(card).not.toContainText("櫃買 TPEX");
 });
 
+test("A core or revenue penalty alone shows a red warning in the row and drawer research card", async ({ page }) => {
+  await authenticate(page);
+  const candidate = {
+    ...radarRun.candidates[0],
+    risk_labels: [],
+    score_breakdown: { risk_penalties: [
+      { label: null, rule_code: "risk_core_operating_loss_or_revenue_slump", reason: "月營收重摔" },
+    ] },
+  };
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [candidate] } });
+  await page.goto("/daily-radar");
+  const row = page.locator("[data-daily-radar-candidate]");
+  const warning = "本業或營收警訊";
+  await expect(row.getByText(warning, { exact: true })).toBeVisible();
+  await expect(row.getByText(warning, { exact: true })).toHaveClass(/bg-red-/);
+  await expect(row).not.toContainText("未觸發明確風險");
+  await row.getByRole("button", { name: "查看細節" }).click();
+  const drawer = page.getByRole("dialog");
+  const card = drawer.locator("section").filter({ hasText: "本次入選原因" });
+  await expect(card.getByText(warning, { exact: true })).toBeVisible();
+  await expect(card.getByText(warning, { exact: true })).toHaveClass(/bg-red-/);
+  await expect(drawer.getByText(warning, { exact: true })).toHaveCount(1);
+  await expect(drawer).not.toContainText("未觸發明確風險");
+});
+
+test("ETF exits replace only the generic flow warning they caused", async ({ page }) => {
+  await authenticate(page);
+  const candidates = [
+    radarEtfExitCandidate,
+    { ...radarEtfExitCandidate, symbol: "2317.TW", name: "鴻海", score_breakdown: { risk_penalties: [
+      { label: "flow_conflict", score_adjustment: -12, reason: "法人方向分歧" },
+      ...radarEtfExitCandidate.score_breakdown.risk_penalties,
+    ] } },
+    { ...radarEtfExitCandidate, symbol: "2454.TW", name: "聯發科", score_breakdown: {} },
+  ];
+  await installApiMocks(page, { dailyRadar: { ...radarRun, candidates } });
+  await page.goto("/daily-radar");
+  const rows = page.locator("[data-daily-radar-candidate]");
+  const etf = "主動式 ETF 同步減持";
+  const generic = "量價籌碼分歧";
+  await expect(rows.nth(1)).toContainText(etf);
+  await expect(rows.nth(1)).toContainText(generic);
+  await expect(rows.nth(2)).toContainText(generic);
+  await expect(rows.nth(2)).not.toContainText(etf);
+  await expect(rows.first().getByText(etf, { exact: true })).toBeVisible();
+  await expect(rows.first()).not.toContainText(generic);
+  await rows.first().getByRole("button", { name: "查看細節" }).click();
+  const card = page.getByRole("dialog").locator("section").filter({ hasText: "本次入選原因" });
+  await expect(card.getByText(etf, { exact: true })).toBeVisible();
+  await expect(card).not.toContainText(generic);
+});
+
 test("Duplicate candidate risk labels and secondary buckets render once", async ({ page }) => {
   await authenticate(page);
   const candidate = {
     ...radarRun.candidates[0],
     risk_labels: ["overextended", "overextended"],
+    score_breakdown: { risk_penalties: [
+      { rule_code: "risk_valuation_overheated", label: "overextended" },
+      { rule_code: "risk_lending_pressure" }, { rule_code: "risk_lending_pressure" },
+      { rule_code: "risk_market_breadth_divergence" }, { rule_code: "risk_active_etf_exit" },
+    ] },
     secondary_buckets: ["institutional_accumulation", "institutional_accumulation"],
   };
   await installApiMocks(page, { dailyRadar: { ...radarRun, candidates: [candidate] } });
   await page.goto("/daily-radar");
 
   const row = page.locator("[data-daily-radar-candidate]");
-  await expect(row.getByText("短線過熱", { exact: true })).toHaveCount(1);
+  const labels = ["短線過熱", "借券壓力偏高", "市場廣度背離", "主動式 ETF 同步減持"];
+  for (const label of labels) await expect(row.getByText(label, { exact: true })).toHaveCount(1);
   await row.getByRole("button", { name: "查看細節" }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("短線過熱", { exact: true })).toHaveCount(1);
+  for (const label of labels) await expect(dialog.getByText(label, { exact: true })).toHaveCount(1);
   await expect(dialog.getByText("次要分類：法人籌碼延續", { exact: true })).toHaveCount(1);
 });
 
@@ -195,7 +253,8 @@ test("Tiers and ranks follow the API order through combined filters", async ({ p
   await expect(rows.first()).toContainText("漲跌 +3.33%");
   await expect(rows.first()).toContainText("量比 1.50 倍");
   await expect(rows.first()).toContainText("收盤維持在關鍵均線附近");
-  await expect(rows.first()).not.toContainText(/support_retest_ma20|\b(?:87|65)\b/);
+  await expect(rows.first()).toContainText("綜合評分 87");
+  await expect(rows.first()).not.toContainText(/support_retest_ma20|\b65\b/);
   await page.getByRole("tab", { name: /支撐回測/ }).click();
   await page.getByLabel("研究狀態", { exact: true }).selectOption("trend_forming");
   await expect(rows).toHaveCount(2);

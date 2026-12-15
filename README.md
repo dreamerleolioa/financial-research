@@ -331,13 +331,16 @@ pnpm dev
 - 有方向的綜合訊號強度與資料品質提示（含 `cross_validation_note`；`confidence_score` 以 50 為中性基準，badge 分為 `>= 80` 強烈偏多、`60–79` 偏多、`41–59` 中性／混合、`21–40` 偏空、`<= 20` 強烈偏空，並以 `x / 100` 呈現，不借用 `action_plan.conviction_level`，也不使用百分比暗示勝率；`data_confidence < 60` 時仍顯示資料不足百分比）
 - 快照資訊（symbol / current_price / volume）
 - 技術面、籌碼面與基本面資料卡，以及 rule-based 綜合判讀
-- 多維本地研究證據與 AI 客觀資料包複製，可選擇附上中立提問
+- Wave 1 的 `STRATEGY_VERSION = "3.0.0"`。先看 `red_flags` 排雷警示，再看 `position_risk_plan` 的觀察買區、隔日跳空勿追上限（+3.5%）、硬性停損防守價與 1% 風險預算部位上限。單檔最高 25%，一票否決時觀望 0%，盤中暫估須等收盤確認。
+- `StockStructureChart` 使用 `lightweight-charts` 顯示最多 120 日的 `technical_indicators.chart_bars`、成交量、MA20／60、新鮮 AVWAP 與攻防價位。舊資料沿用近 10 日 `recent_ohlcv`。
+- 可單獨複製客觀資料包，或附上中立提問、反方挑刺 Prompt。`redTeamPrompt.ts` 在原資料包前加上風控問題，只寫入剪貼簿，由使用者選擇是否貼到外部工具。
 - 錯誤 banner + loading 狀態
 
 **Daily Radar（`/daily-radar`）**
 
 - 每日觀察候選清單、大盤與櫃買狀態、均線廣度、候選明細和前瞻驗證結果
-- bucket、觀察等級、風險標籤與規則命中原因；`observation_score` 只作內部排序、校準與 advanced trace，不代表勝率或交易建議
+- 主清單與明細顯示綜合評分 `observation_score`、分類與紅橘色風險標籤。評分用於排序與校準，不代表勝率或交易建議。
+- 候選抽屜依既有快照繪製歷史收盤折線，資料足夠時疊加 MA20／60、可用 AVWAP 與支撐壓力線。目前快照只存日期與收盤價。有完整開高低收時才畫日 K，想看日 K 與成交量可從抽屜前往單股完整分析。
 - candidate trace 包含 market regime、relative strength 或缺資料原因、scoring/rule version、score breakdown、data dates、replayable evidence、shared background context cache trace 與 background context labels
 
 **主動式 ETF（`/active-etf`）**

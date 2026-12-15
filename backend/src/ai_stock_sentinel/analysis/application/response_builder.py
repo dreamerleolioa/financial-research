@@ -25,11 +25,56 @@ from ai_stock_sentinel.technical.profile import (
 )
 
 
+def _chart_bars(snapshot: dict) -> list[dict[str, Any]] | None:
+    """Keep the original row indices intact, even when one candle is incomplete."""
+    dates = snapshot.get("recent_close_dates") or []
+    closes = snapshot.get("recent_closes") or []
+    if not dates or len(dates) != len(closes):
+        return None
+
+    def aligned(field: str, *, require_dates: bool = False) -> list:
+        values = snapshot.get(f"recent_{field}s") or []
+        field_dates = snapshot.get(f"recent_{field}_dates")
+        if len(values) != len(dates) or ((require_dates or field_dates) and field_dates != dates):
+            return []
+        return values
+
+    highs, lows = aligned("high"), aligned("low")
+    if not highs or not lows:
+        return None
+    opens = aligned("open", require_dates=True)
+    volumes = aligned("volume")
+    bars = {}
+    for i, day in enumerate(dates):
+        if not isinstance(day, str):
+            continue
+        try:
+            if day != date.fromisoformat(day).isoformat():
+                continue
+        except ValueError:
+            continue
+        high, low, close = map(_flow_number, (highs[i], lows[i], closes[i]))
+        if high is None or low is None or close is None or not 0 < low <= close <= high:
+            continue
+        open_price = _flow_number(opens[i]) if opens else None
+        volume = _flow_number(volumes[i]) if volumes else None
+        bars[day] = {
+            "date": day, "close": float(close), "high": float(high), "low": float(low),
+            "open": float(open_price) if open_price is not None and low <= open_price <= high else None,
+            "volume": float(volume) if volume is not None and volume >= 0 else None,
+        }
+    return [bars[day] for day in sorted(bars)[-120:]] or None
+
+
+def _technical_indicators(snapshot: dict, payload: dict) -> TechnicalIndicators:
+    return TechnicalIndicators.model_validate({**payload["technical_indicators"], "chart_bars": _chart_bars(snapshot)})
+
+
 def compute_technical_indicators(snapshot: dict) -> TechnicalIndicators | None:
     payload = build_technical_profile_from_snapshot(snapshot)
     if not payload:
         return None
-    return TechnicalIndicators.model_validate(payload["technical_indicators"])
+    return _technical_indicators(snapshot, payload)
 
 
 def compute_technical_profile(snapshot: dict, *, is_final: bool = True) -> dict[str, Any] | None:
@@ -208,7 +253,7 @@ def _hydrate_cached_technical_payload(
     )
     payload = build_technical_profile_from_snapshot(snapshot, is_final=is_final)
     if payload:
-        computed_indicators = TechnicalIndicators.model_validate(payload["technical_indicators"])
+        computed_indicators = _technical_indicators(snapshot, payload)
         cached_profile_version = (
             response.technical_profile.get("version")
             if isinstance(response.technical_profile, dict)
@@ -222,7 +267,7 @@ def _hydrate_cached_technical_payload(
                 *INDICATOR_COMPARISON_FIELDS,
                 "rsi14", "bias20", "return_5d_pct", "return_10d_pct", "return_20d_pct", "return_60d_pct",
                 "distance_to_prior_low_20d_pct", "distance_to_prior_low_20d_atr", "distance_to_prior_high_20d_pct",
-                "range_position_60d_pct", "distance_to_high_60d_pct", "recent_ohlcv",
+                "range_position_60d_pct", "distance_to_high_60d_pct", "recent_ohlcv", "chart_bars",
                 "donchian_upper", "donchian_lower", "donchian_mid", "donchian_width_pct", "donchian_position",
                 "prior_high_20d", "prior_low_20d",
                 "macd_line", "macd_signal", "macd_hist", "macd_hist_pct", "macd_bias",
@@ -431,7 +476,7 @@ def build_response(
         is_final=bool(result.get("is_final", True)),
     )
     technical_indicators = (
-        TechnicalIndicators.model_validate(technical_payload["technical_indicators"])
+        _technical_indicators(snapshot, technical_payload)
         if technical_payload
         else None
     )
@@ -464,6 +509,8 @@ def build_response(
         institutional_flow=_build_public_institutional_flow(inst_flow),
         sentiment_label=sentiment_label,
         action_plan=action_plan,
+        position_risk_plan=result.get("position_risk_plan"),
+        red_flags=result.get("red_flags") or [],
         risk_state=analyze_risk_language["risk_state"],
         risk_state_label=analyze_risk_language["risk_state_label"],
         discipline_triggers=analyze_risk_language["discipline_triggers"],
@@ -516,6 +563,8 @@ def build_analyze_risk_language(result: dict[str, Any]) -> dict[str, Any]:
         "neutral": ("neutral", "等待條件明確"),
     }
     risk_state, risk_state_label = risk_state_map.get(action_plan_tag, ("unknown", "狀態未明"))
+    if any(flag.get("severity") == "veto" for flag in result.get("red_flags") or []):
+        risk_state, risk_state_label = "risk_elevated", "排雷紅燈觀望"
     observation_conditions = as_string_list(action_plan.get("thesis_points"))
     observation_conditions.extend(as_string_list(action_plan.get("upgrade_triggers")))
     discipline_triggers = as_string_list(action_plan.get("invalidation_conditions"))

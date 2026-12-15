@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -8,6 +9,8 @@ PRIMARY_SURFACE_FILES = [
     ROOT / "frontend/src/pages/DailyRadarPage.tsx",
     ROOT / "frontend/src/pages/AnalyzePage.tsx",
     *sorted((ROOT / "frontend/src/components/daily-radar").glob("*.tsx")),
+    ROOT / "frontend/src/components/charts/StockStructureChart.tsx",
+    ROOT / "frontend/src/lib/redTeamPrompt.ts",
     ROOT / "frontend/src/features/daily-radar/presentation.ts",
 ]
 RAW_CODE_GUARD_FILES = [
@@ -16,7 +19,13 @@ RAW_CODE_GUARD_FILES = [
     ROOT / "frontend/src/lib/technicalIndicators.ts",
 ]
 
-COMMAND_LANGUAGE_TERMS = [
+PROMISE_AND_CALL_TERMS = [
+    "必買",
+    "保證獲利",
+    "穩賺",
+    "100%勝率",
+    "保證勝率",
+    "無腦買進",
     "建議買",
     "建議賣",
     "買進",
@@ -24,7 +33,6 @@ COMMAND_LANGUAGE_TERMS = [
     "加碼",
     "減碼",
     "出場",
-    "必買",
     "目標價",
     "勝率",
     "操作建議",
@@ -37,30 +45,7 @@ ALLOWLISTED_PRIMARY_COPY: dict[str, dict[str, list[str]]] = {
         "勝率": ['<p className="mt-1 text-xs text-text-muted">依系統內部排序排列；排序不代表勝率或交易建議。</p>'],
         "交易建議": ['<p className="mt-1 text-xs text-text-muted">依系統內部排序排列；排序不代表勝率或交易建議。</p>'],
     },
-
 }
-
-FORBIDDEN_EXACT_PRIMARY_COPY = [
-    "操作建議",
-    "新倉策略建議",
-    "出場警示",
-    "續抱／減碼／出場指令",
-    "加碼記錄",
-    "出場 / 結案",
-    "建議部位規模",
-    "停損位",
-    "預設停損規則",
-    "加碼條件",
-    "確認加碼",
-    "出場視角",
-    "出場檢討",
-    "出場批次",
-    "加碼次數",
-    "破位後賣出比例",
-    "操作時間線",
-    "交易檢討結論",
-    "下次操作規則",
-]
 
 
 def test_primary_frontend_surfaces_use_risk_language_with_allowlist() -> None:
@@ -68,12 +53,10 @@ def test_primary_frontend_surfaces_use_risk_language_with_allowlist() -> None:
     for path in PRIMARY_SURFACE_FILES:
         text = path.read_text(encoding="utf-8")
         relative_path = str(path.relative_to(ROOT))
-        for phrase in FORBIDDEN_EXACT_PRIMARY_COPY:
-            if phrase in text:
-                hits.append(f"{relative_path}: {phrase}")
         for line_number, line in enumerate(text.splitlines(), start=1):
-            for term in COMMAND_LANGUAGE_TERMS:
-                if term not in line:
+            normalized = re.sub(r"\s+", "", line).replace("％", "%")
+            for term in PROMISE_AND_CALL_TERMS:
+                if term not in normalized:
                     continue
                 if _is_allowlisted(relative_path, term, line):
                     continue
@@ -115,6 +98,12 @@ def test_primary_frontend_surfaces_expose_risk_language_copy() -> None:
         "觀察條件",
         "風險控制參考",
         "相容欄位（secondary）",
+        "觀察買區",
+        "跳空勿追上限",
+        "硬性停損防守價",
+        "風險預算部位上限",
+        "排雷紅燈",
+        "綜合評分",
     ]:
         assert phrase in combined
 
@@ -128,6 +117,9 @@ def test_primary_surfaces_do_not_render_internal_codes_as_fallback_copy() -> Non
         "state.split(\"_\").join(\" \")",
         "firstError.code",
         "firstError.message",
+        "{flag.code}",
+        "?? flag.code",
+        "formatRiskLabel(risk) ?? risk",
         "${label.missing_reason}",
         "matched_rules.slice",
         "REPEAT_STATUS_LABEL[candidate.repeat_status]",

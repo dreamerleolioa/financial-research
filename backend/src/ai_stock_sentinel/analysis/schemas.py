@@ -61,6 +61,7 @@ class TechnicalIndicators(BaseModel):
     range_position_60d_pct: float | None = None
     distance_to_high_60d_pct: float | None = None
     recent_ohlcv: list[dict[str, Any]] | None = None
+    chart_bars: list[dict[str, Any]] | None = None
 
     ma5: float | None = None
     ma20: float | None = None
@@ -136,6 +137,8 @@ class AnalyzeResponse(BaseModel):
     institutional_flow_label: str | None = None
     sentiment_label: str | None = None
     action_plan: dict[str, Any] | None = None
+    position_risk_plan: dict[str, Any] | None = None
+    red_flags: list[dict[str, Any]] = Field(default_factory=list)
     risk_state: str | None = None
     risk_state_label: str | None = None
     discipline_triggers: list[str] = Field(default_factory=list)
