@@ -54,6 +54,7 @@ from ai_stock_sentinel.db.models import (
     DailyRadarCandidate,
     DailyRadarForwardValidationResult,
     DailyRadarRun,
+    SharedBackgroundContext,
 )
 from ai_stock_sentinel.db.session import Base, get_db
 
@@ -205,6 +206,7 @@ def test_monthly_rule_review_api_uses_persisted_validation_results_and_returns_a
             DailyRadarRun.__table__,
             DailyRadarCandidate.__table__,
             DailyRadarForwardValidationResult.__table__,
+            SharedBackgroundContext.__table__,
         ],
     )
     with Session(engine) as session:
@@ -230,6 +232,9 @@ def test_monthly_rule_review_api_uses_persisted_validation_results_and_returns_a
     assert payload["month"] == "2026-06"
     assert payload["report_json"]["metadata"]["sample_source"] == "production_db"
     assert payload["report_json"]["sample_summary"]["validated_sample_count"] == 1
+    with Session(engine) as session:
+        saved = session.scalars(select(SharedBackgroundContext)).one()
+        assert saved.payload["report_json"] == payload["report_json"]
     assert payload["report_json"]["human_approval_boundary"] == {
         "automated_report": True,
         "updates_live_scoring": False,

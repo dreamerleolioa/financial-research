@@ -34,6 +34,7 @@ def load(name):
 
 @pytest.mark.parametrize('path,method', [('/auth/google','POST'),('/analyze','POST'),
     ('/daily-radar/early-flash', 'GET'),
+    ('/daily-radar/calibration/monthly', 'GET'),
     ('/internal/daily-radar/run-scoring','POST'),('/daily-radar/latest','GET'),('/auth/me','GET')])
 def test_maintenance_blocks_before_auth_database_or_provider(path, method, monkeypatch):
     monkeypatch.setenv('APP_MAINTENANCE_MODE', 'true')
@@ -53,6 +54,7 @@ def test_maintenance_keeps_health_and_cors_available_and_invalid_value_fails_clo
     assert response.status_code == 200
     monkeypatch.setenv('APP_MAINTENANCE_MODE', 'false')
     assert client.get('/auth/me').status_code in (401,403)
+    assert client.get('/daily-radar/calibration/monthly').status_code in (401,403)
 
 
 def all_api_routes(routes):

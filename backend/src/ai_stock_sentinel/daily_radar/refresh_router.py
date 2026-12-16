@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 import logging
@@ -41,7 +42,12 @@ from ai_stock_sentinel.daily_radar.institutional_universe_provider import (
 from ai_stock_sentinel.daily_radar.market_bar_provider import OfficialTaiwanMarketBarProvider, OfficialMarketBarProviderError
 from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
 from ai_stock_sentinel.daily_radar.market_bar_service import refresh_taiwan_market_bars
-from ai_stock_sentinel.daily_radar.market_events import collect_market_events, persist_market_events
+from ai_stock_sentinel.daily_radar.market_events import (
+    collect_market_events, get_corporate_actions_request_get, persist_market_events,
+)
+from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
+    load_official_corporate_actions_archives, refresh_official_corporate_actions_archive,
+)
 from ai_stock_sentinel.daily_radar.market_context import (
     MarketIndexContextProvider,
     market_context_refresh_error,
@@ -106,6 +112,27 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+def _refresh_corporate_actions(db, day, request_get, *, only_if_missing=False):
+    """Run after the primary commit. No database transaction spans the exchange requests."""
+    try:
+        if only_if_missing:
+            archives = load_official_corporate_actions_archives(db)
+            db.rollback()
+            if all(m in archives and archives[m].start_date <= day <= archives[m].end_date
+                   for m in ("TW", "TWO")):
+                return None
+        result = refresh_official_corporate_actions_archive(
+            db, as_of_date=day, request_get=request_get, max_as_of_date=dependencies._backend_today())
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        result = {"status": "failed", "records_written": 0, "markets_written": [],
+                  "errors": [{"error": type(exc).__name__}]}
+    if result["errors"]:
+        logger.warning("Corporate actions archive incomplete for %s: %s", day, result["errors"])
+    return result
+
+
 @router.post(
     "/internal/daily-radar/refresh-market-events",
     response_model=DailyRadarMarketEventsRefreshResponse,
@@ -114,6 +141,7 @@ logger = logging.getLogger(__name__)
 def refresh_market_events_endpoint(
     payload: DailyRadarMarketEventsRefreshRequest | None = None,
     db: Session = Depends(get_db),
+    archive_get: Callable = Depends(get_corporate_actions_request_get),
 ) -> DailyRadarMarketEventsRefreshResponse:
     request = payload or DailyRadarMarketEventsRefreshRequest()
     today = dependencies._backend_today()
@@ -123,10 +151,11 @@ def refresh_market_events_endpoint(
     try:
         result = DailyRadarMarketEventsRefreshResponse(**persist_market_events(db, batch))
         db.commit()
-        return result
     except Exception:
         db.rollback()
         raise
+    result.corporate_actions_archive = _refresh_corporate_actions(db, run_date, archive_get)
+    return result
 
 
 @router.post(
@@ -407,6 +436,7 @@ def refresh_daily_radar_market_bars_endpoint(
     payload: DailyRadarMarketBarsRefreshRequest | None = None,
     db: Session = Depends(get_db),
     provider: OfficialTaiwanMarketBarProvider = Depends(get_taiwan_market_bar_provider),
+    archive_get: Callable = Depends(get_corporate_actions_request_get),
 ) -> DailyRadarMarketBarsRefreshResponse:
     request = payload or DailyRadarMarketBarsRefreshRequest()
     if request.start_date is not None or request.end_date is not None:
@@ -440,7 +470,11 @@ def refresh_daily_radar_market_bars_endpoint(
             status_code=503,
             detail={"code": "market_bar_refresh_failed", "error_type": exc.__class__.__name__},
         ) from exc
+    archive = None
+    if start_date == end_date and result["status"] == "completed" and result["records_written"]:
+        archive = _refresh_corporate_actions(db, end_date, archive_get, only_if_missing=True)
     return DailyRadarMarketBarsRefreshResponse(
+        corporate_actions_archive=archive,
         status=result["status"],
         start_date=start_date,
         end_date=end_date,

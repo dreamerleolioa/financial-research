@@ -1,4 +1,5 @@
 import type { Page, Route } from "@playwright/test";
+import type { DailyRadarMonthlyCalibrationResponse, MonthlyCalibrationTrackReport } from "../src/lib/dailyRadarTypes";
 import type { SentinelItem } from "../src/lib/sentinelTypes";
 
 const API_ORIGIN = "http://127.0.0.1:8001";
@@ -651,6 +652,42 @@ export function sentinelItem(symbol: string, sort_order: number): SentinelItem {
   };
 }
 
+export function monthlyCalibration(month: string | null = null): DailyRadarMonthlyCalibrationResponse {
+  const months = ["2026-11", "2026-10"];
+  const selected = month ?? months[0];
+  const latest = selected === months[0];
+  function report(track: MonthlyCalibrationTrackReport["track"]): MonthlyCalibrationTrackReport | null {
+    if (!months.includes(selected)) return null;
+    const radar = track === "daily_radar_rule_review";
+    const version = radar ? "daily-radar-rule-review-v6" : "general-analysis-confidence-review-v7";
+    const title = radar ? "規則覆核" : "信心校準";
+    const samples = (latest ? 120 : 80) + (radar ? 0 : 10);
+    const reason = radar ? "insufficient_mature_months" : "baseline_replay_mismatch";
+    const eligible = radar ? (latest ? false : null) : latest;
+    const evaluated = radar ? ["2026-07", "2026-08", "2026-09"]
+      : ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09"];
+    return {
+      report_month: selected, market: "TW", track, report_version: version,
+      generated_at: latest ? "2026-12-05T20:30:00Z" : "2026-11-05T20:30:00Z",
+      summary: {
+        report_version: version, automation_eligible: eligible,
+        recommended_action: radar ? (latest ? "insufficient_sample_keep_current_tier" : "new_action_code") : null,
+        decision_status: eligible === null ? null : eligible ? "eligible" : reason,
+        evaluated_months: evaluated, training_months: evaluated.slice(0, -1), holdout_months: evaluated.slice(-1),
+        sample_count: samples, validated_coverage: latest ? 0.95 : null, replay_coverage: latest ? 1 : 0,
+        blocking_reasons: eligible === null ? ["new_gate_code"] : eligible ? [] : [reason],
+      },
+      report_markdown: `# ${selected} ${title}\n\n樣本數：${samples}\n\n${"a".repeat(96)}\n`,
+      report_json: { metadata: { report_version: version } },
+    };
+  }
+  return {
+    available_months: months, selected_month: selected,
+    daily_radar_rule_review: report("daily_radar_rule_review"),
+    general_analysis_calibration: report("general_analysis_calibration"),
+  };
+}
+
 interface ApiMockOptions {
   usersByToken?: Record<string, unknown>;
   googleCodeDelayMs?: number;
@@ -711,6 +748,9 @@ export async function installApiMocks(page: Page, options: ApiMockOptions = {}) 
       return symbolResponse
         ? json(route, symbolResponse.body, symbolResponse.status ?? 200, symbolResponse.headers)
         : json(route, analyzeResult);
+    }
+    if (method === "GET" && pathname === "/daily-radar/calibration/monthly") {
+      return json(route, monthlyCalibration(url.searchParams.get("month")));
     }
     if (method === "GET" && pathname === "/daily-radar/early-flash") {
       return json(route, options.earlyFlash ?? {

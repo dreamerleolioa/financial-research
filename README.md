@@ -159,7 +159,7 @@ frontend/
 		daily-radar.yml                    # Daily Radar 內部排程
 		daily-radar-chip-context.yml       # Shared background context 更新
 		analysis-forward-validation.yml    # general analysis 每日驗證
-		monthly-analysis-calibration.yml   # 雙軌月度 calibration artifact
+		monthly-analysis-calibration.yml   # 雙軌月度報告入庫與加密備份
 		investment-discipline-release-gate.yml
 docs/
 	development-execution-playbook.md
@@ -204,7 +204,9 @@ Daily Radar 另有 GitHub Actions workflow，可手動執行或於台灣市場�
 
 Daily Radar 的 live 資料載入有 request budget：法人 universe 只讀已歸檔的 TWSE `T86` / TPEX `3itrade_hedge` 市場級報表，分成外資／投信當日與近期累積四條軌道，不做逐檔法人 request；舊 `TWT38U` / `TWT44U` 只保留相容用途。Phase 1 AVWAP 以獨立 `DAILY_RADAR_AVWAP_PROVIDER_MODE=archive_first` 優先讀官方未還原歸檔；需要至少 60 根有效日 K、同日 final 行情，並拒絕已知歸檔交易日缺口。歸檔不足時，上市 `.TW` 使用 TWSE `STOCK_DAY`，明確 HTTP 403 會停止當次 refresh 的後續 TWSE 請求，改以 FinMind `TaiwanStockPrice` 取得完整所需窗口；上櫃 `.TWO` 仍由 FinMind 補取。每次 refresh 重設拒絕狀態，fallback 保存實際來源及原始 403，不混接不同來源月份。融資主來源即使為 `finmind_only`，成功空回應仍會批次查官方同日信用資格，或既有初上市／初上櫃證據；有效資料優先，來源錯誤或無法證明不適用時仍保留缺口。
 
-借券與融資融券分時刷新，官方整表抓取或解析失敗才依來源設定使用 FinMind，每段都讀同一批 selected symbols，其中 lending / full-margin 會先重用同日 fresh `shared_background_contexts`；yfinance 對 selected universe 中缺少 final raw row，或 final row 缺少必要且為有限數值的 OHLCV / compatibility indicators、canonical `technical_profile`、`price_history`、資料日期的 symbols 做 batch download；若實際日期落後，僅對落後標的補抓一次不指定固定 end 的 adjusted 日線，計算前仍裁切至原日期窗口。只有通過 candidate/replay 完整度與同日日期檢查的既有 `StockRawData` 才會重用，並在 refresh 後回寫 prepared universe 的技術面 tracks。
+Wave 4 的 DR2 讓 Daily Radar 和盤後四碼台股 `/analyze` 優先使用官方還原日線。系統以 `taiwan_daily_bars` 的未還原日線和已生效的官方公司行動即時計算，不改寫歷史行情。事件歸檔未涵蓋整段期間、事件不支援或日線不足時，保留既有備援。盤中報價路徑不變。
+
+借券與融資融券分時刷新，官方整表抓取或解析失敗才依來源設定使用 FinMind，每段都讀同一批 selected symbols，其中 lending / full-margin 會先重用同日 fresh `shared_background_contexts`。使用 yfinance 備援時，對 selected universe 中缺少 final raw row，或 final row 缺少必要且為有限數值的 OHLCV / compatibility indicators、canonical `technical_profile`、`price_history`、資料日期的 symbols 做 batch download；若實際日期落後，僅對落後標的補抓一次不指定固定 end 的 adjusted 日線，計算前仍裁切至原日期窗口。只有通過 candidate/replay 完整度與同日日期檢查的既有 `StockRawData` 才會重用，並在 refresh 後回寫 prepared universe 的技術面 tracks。
 
 台股以 `TAIEX` 作為相對強度基準，另查櫃買官方 `TPEX` 指數並從本地行情計算廣度。Analyze AVWAP read path 可使用 requested date 當日或以前最新 fresh snapshot，但最多回看 7 個 calendar days，超過時回 `phase1_snapshot_stale`。`run-scoring` 不打外部資料源，讀取本地行情、基本面與籌碼證據、AVWAP 快照及已準備的市場背景，並在評分前拒絕空 selected universe、再次確認每個 selected symbol 都有完整 raw row，或有同日且可驗證的歷史不足證據可交由 prefilter 排除；未知缺資料仍阻擋評分；`weekly_major_holders` 維持週頻 GitHub Actions workflow 呼叫 `/internal/daily-radar/chip-context/update` 更新 cache。Phase 2B 起，Daily Radar detail 可顯示 shared background context labels，但 labels 不參與分數或排序。Phase 2C/2D 起，`/analyze` 以 read/reference 方式讀取 shared context；它只作 evidence、caveat 與資料品質 trace，不覆寫 deterministic action 或 Daily Radar ranking。
 
@@ -258,7 +260,7 @@ DAILY_RADAR_INTERNAL_TOKEN="..."            # Daily Radar 內部執行 API 用
 DISCORD_WEBHOOK_URL=""  # 選填，後端每日雷達摘要
 DAILY_RADAR_BACKGROUND_PROVIDER_MODE="official_first" # finmind_only | official_first | official_only
 DAILY_RADAR_LENDING_PROVIDER_MODE="official_first" # 借券單獨覆寫；未設定時沿用背景來源模式
-DAILY_RADAR_TW_OHLCV_PROVIDER_MODE="yfinance_only"  # yfinance_only | official_first | official_only
+DAILY_RADAR_TW_OHLCV_PROVIDER_MODE="official_first"  # yfinance_only | official_first | official_only
 DAILY_RADAR_AVWAP_PROVIDER_MODE="archive_first"    # archive_first | remote_only | official_only
 FUNDAMENTAL_PROVIDER_MODE="official_cache_first"             # finmind_only | official_cache_first | official_cache_only
 ```
@@ -297,7 +299,7 @@ FUNDAMENTAL_PROVIDER_MODE="official_cache_first"             # finmind_only | of
 | `DAILY_RADAR_INTERNAL_TOKEN` | 與 GitHub Actions secret 同一組 token |
 | `DAILY_RADAR_BACKGROUND_PROVIDER_MODE` | 正式範本 `official_first`，優先使用官方整表 |
 | `DAILY_RADAR_LENDING_PROVIDER_MODE` | 借券來源覆寫；正式部署範本為 `official_first`，融資融券仍沿用背景模式 |
-| `DAILY_RADAR_TW_OHLCV_PROVIDER_MODE` | 台股日線來源模式；部署初始值 `yfinance_only` |
+| `DAILY_RADAR_TW_OHLCV_PROVIDER_MODE` | 台股日線正式範本為 `official_first`，未設定時沿用 `yfinance_only` |
 | `DAILY_RADAR_AVWAP_PROVIDER_MODE` | AVWAP 未還原行情來源；預設 `archive_first`，獨立於 scoring 日線；`remote_only` 可跳過本地歸檔 |
 | `FUNDAMENTAL_PROVIDER_MODE` | 正式範本 `official_cache_first`，先讀本地官方版本庫，歷史不足再補查 |
 | `DISCORD_WEBHOOK_URL` | 每日推播選填。後端設定優先，未設定時才使用工作流隨請求傳入的 webhook。 |
@@ -403,7 +405,9 @@ Daily Radar due validation 由 `.github/workflows/daily-radar-validation.yml` �
 
 Final `/analyze` cache 會保存去識別化的精簡 replay payload；若首次 calibration capture 暫時失敗，後續 final cache hit 會以同一 payload 冪等補寫。舊 cache 沒有正式 replay payload 時維持跳過，不會從輸出猜測輸入。
 
-月報只上傳 AES-256 加密的 Actions artifact，內含兩軌 JSON、Markdown Actions 與 manifest；不會寫入 public issue 或 main branch，也不會直接修改權重。Artifact 只保留 30 天，因此每月產生後需在到期前下載並自行保存；可每六個成熟月份再提交給 Codex 做一次人工調權審查。下載後用 `gpg --decrypt --output analysis-calibration.tar.gz <artifact>.tar.gz.gpg` 解密，再以 `tar -xzf analysis-calibration.tar.gz` 展開。
+每月 6 日排程產生並分別保存上月的規則覆核與信心校準報告。登入後到「盤後觀察雷達 → 驗證結果」，展開「月度校準與規則覆核紀錄」，即可按月份查看摘要、複製或下載 Markdown。`GET /daily-radar/calibration/monthly` 只讀取已保存的報告，不會重新計算或修改權重。
+
+GitHub Actions 另保留 30 天的 AES-256 加密備份（artifact），內含兩軌 JSON、Markdown 與 manifest，不會寫入 public issue 或 main branch。可每六個成熟月份再提交給 Codex 做一次人工調權審查。下載後用 `gpg --decrypt --output analysis-calibration.tar.gz <artifact>.tar.gz.gpg` 解密，再以 `tar -xzf analysis-calibration.tar.gz` 展開。
 - `GET /daily-radar/latest`：讀取最新 Daily Radar 候選清單
 - `GET /daily-radar/{run_date}`：讀取指定日期 Daily Radar 候選清單
 - `GET /daily-radar/symbol/{symbol}`：讀取指定標的 Daily Radar 歷史

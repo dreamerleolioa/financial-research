@@ -8,6 +8,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from ai_stock_sentinel.calibration.monthly_store import TRACK_DAILY_RADAR, save_monthly_calibration_report
 from ai_stock_sentinel.calibration.price_provider import (
     ForwardPriceProvider,
     get_forward_price_provider,
@@ -415,6 +416,11 @@ def run_daily_radar_monthly_rule_review_endpoint(
         min_validated_coverage=payload.min_validated_coverage,
         min_replay_coverage=payload.min_replay_coverage,
     )
+    save_monthly_calibration_report(
+        db, track=TRACK_DAILY_RADAR, market=payload.market, year=payload.year, month=payload.month,
+        report_json=report.json_report, report_markdown=report.markdown_report,
+    )
+    db.commit()
     return DailyRadarMonthlyRuleReviewResponse(
         status="completed",
         market=payload.market,

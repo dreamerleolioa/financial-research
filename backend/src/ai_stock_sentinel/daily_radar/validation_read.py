@@ -34,6 +34,13 @@ from ai_stock_sentinel.daily_radar.schemas import (
 MAX_EFFECTIVE_CALENDAR_LAG_DAYS = 14
 
 
+def _reject_dividend_evidence(data, stop_status="missing_stop_dividend_dates"):
+    # A stored stop cannot establish earned cash for a legacy total return.
+    data["stop_loss_simulation"] = {"status": stop_status}
+    if data.get("total_return_pct") is None:
+        data["total_return_dividend_status"] = "missing_total_return_dividend_dates"
+
+
 def _replay_support_stops(session, candidates, outcomes, evidence):
     """Enrich the checked read projection only. Never repair or persist a historical row."""
     by_id = {c["candidate_id"]: c for c in candidates}
@@ -44,13 +51,14 @@ def _replay_support_stops(session, candidates, outcomes, evidence):
                 or data.get("price_basis") != RESEARCH_PRICE_BASIS):
             continue
         replay = data.get("stop_loss_simulation") is None
-        events = row.get("locked_price_events") or ()
-        if not replay and (not events or data.get("total_return_pct") is not None):
+        if not replay and data.get("total_return_pct") is not None:
             continue
+        events = row.get("locked_price_events")
+        if events is None:
+            events = ()
         if (row.get("locked_price_factors") or row.get("locked_rights_terms")
                 or not isinstance(events, (list, tuple)) or any(not _is_pure_cash_dividend_event(e) for e in events)):
-            if replay:
-                data["stop_loss_simulation"] = {"status": "stop_basis_mismatch"}
+            _reject_dividend_evidence(data, "stop_basis_mismatch")
             continue
         signal = parse_date(row["signal_date"])
         # check_outcome_calendars has verified these sessions against the stored
@@ -62,33 +70,27 @@ def _replay_support_stops(session, candidates, outcomes, evidence):
         for event in events:
             day = parse_date(event.get("effective_date"))
             cash_by_day[day] = cash_by_day.get(day, 0.0) + number(event["cash_dividend"])
-        if any(day not in days for day in cash_by_day):
-            if replay:
-                data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
-            continue
         excluded = number(data.get("cash_dividends_excluded"))
-        if excluded is None or excluded < 0:
-            if replay:
-                data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
+        if excluded is None or excluded < 0 or any(day not in days for day in cash_by_day):
+            _reject_dividend_evidence(data)
             continue
         post_entry_sum = sum(cash for day, cash in cash_by_day.items() if day != days[0])
         all_cash_sum = sum(cash_by_day.values())
         official = data.get("corporate_action_sources") == ["official_reports"]
-        official_match = round(abs(post_entry_sum - excluded), 6) == 0
-        legacy_total_match = bool(events) and not official and round(abs(all_cash_sum - excluded), 6) == 0
-        matched_events = bool(events) and (official_match or legacy_total_match)
-        # Older non-official totals may include the entry dividend. Only a
-        # reconciled event list can separate that amount from earned cash.
-        if matched_events and not official and data.get("cash_dividend_in_window") is None:
-            data["cash_dividend_in_window"] = post_entry_sum
-        if not replay:
-            continue
         if excluded == 0:
             reconciled = post_entry_sum == 0 and (official or all_cash_sum == 0)
         else:
-            reconciled = matched_events
+            post_entry_match = round(abs(post_entry_sum - excluded), 6) == 0
+            legacy_total_match = not official and round(abs(all_cash_sum - excluded), 6) == 0
+            reconciled = bool(events) and (post_entry_match or legacy_total_match)
         if not reconciled:
-            data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
+            _reject_dividend_evidence(data)
+            continue
+        # Older non-official totals may include the entry dividend. Only a
+        # reconciled event list can separate that amount from earned cash.
+        if events and not official and data.get("cash_dividend_in_window") is None:
+            data["cash_dividend_in_window"] = post_entry_sum
+        if not replay:
             continue
         data["stop_loss_simulation"] = {"status": "missing_stop_simulation_bars"}
         candidate = by_id[row["candidate_id"]]

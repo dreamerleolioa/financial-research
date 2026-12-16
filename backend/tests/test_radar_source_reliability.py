@@ -190,7 +190,7 @@ def test_production_uses_official_lending_and_full_margin_first(monkeypatch):
     env = json.loads((Path(__file__).parents[2] / "scripts/gcp/production-env.yaml").read_text())
     assert env["DAILY_RADAR_BACKGROUND_PROVIDER_MODE"] == "official_first"
     assert env["FUNDAMENTAL_PROVIDER_MODE"] == "official_cache_first"
-    assert env["DAILY_RADAR_TW_OHLCV_PROVIDER_MODE"] == "yfinance_only"
+    assert env["DAILY_RADAR_TW_OHLCV_PROVIDER_MODE"] == "official_first"
     assert env["DATABASE_MIGRATION_MODE"] == "verify"
     monkeypatch.delenv("DAILY_RADAR_LENDING_PROVIDER_MODE", raising=False)
     for key in ("DAILY_RADAR_BACKGROUND_PROVIDER_MODE", "DAILY_RADAR_LENDING_PROVIDER_MODE"):

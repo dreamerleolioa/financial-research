@@ -1,6 +1,7 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   fetchDailyRadarEarlyFlash,
+  fetchDailyRadarMonthlyCalibration,
   fetchDailyRadarValidation,
   fetchLatestDailyRadarRun,
   isNoPublicDailyRadarRunUnavailableError,
@@ -10,6 +11,7 @@ export const dailyRadarKeys = {
   latest: ["daily-radar", "latest"] as const,
   earlyFlash: ["daily-radar", "early-flash"] as const,
   validation: ["daily-radar", "validation"] as const,
+  monthlyCalibration: ["daily-radar", "monthly-calibration"] as const,
 };
 
 export function useDailyRadarValidationQuery(enabled: boolean, lookbackDays = 90) {
@@ -20,6 +22,17 @@ export function useDailyRadarValidationQuery(enabled: boolean, lookbackDays = 90
     placeholderData: keepPreviousData,
     staleTime: 300_000,
     retry: 1,
+  });
+}
+
+export function useDailyRadarMonthlyCalibrationQuery(month: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: [...dailyRadarKeys.monthlyCalibration, month],
+    queryFn: ({ signal }) => fetchDailyRadarMonthlyCalibration(month, signal),
+    enabled,
+    placeholderData: keepPreviousData,
+    staleTime: 300_000,
+    retry: false,
   });
 }
 

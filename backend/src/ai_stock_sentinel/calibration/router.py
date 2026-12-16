@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,7 @@ from ai_stock_sentinel.calibration.forward_validation_planning import (
     prepare_due_forward_validation,
 )
 from ai_stock_sentinel.calibration.governance import DEFAULT_MIN_REPLAY_COVERAGE
+from ai_stock_sentinel.calibration.monthly_store import TRACK_GENERAL_ANALYSIS, save_monthly_calibration_report
 from ai_stock_sentinel.calibration.repository import (
     load_benchmark_prices_from_prepared_market_context,
     load_price_series_from_raw_data,
@@ -71,7 +72,7 @@ class GeneralAnalysisForwardValidationResponse(BaseModel):
 
 
 class GeneralAnalysisMonthlyReviewRequest(BaseModel):
-    market: str = Field(default="TW", min_length=1, max_length=20)
+    market: Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=1, max_length=20)] = "TW"
     benchmark_symbol: str = Field(default=DEFAULT_BENCHMARK_SYMBOL, min_length=1, max_length=40)
     year: int = Field(ge=2000, le=2100)
     month: int = Field(ge=1, le=12)
@@ -224,6 +225,11 @@ def run_general_analysis_monthly_review(
         market=payload.market,
         benchmark_symbol=payload.benchmark_symbol,
     )
+    save_monthly_calibration_report(
+        db, track=TRACK_GENERAL_ANALYSIS, market=payload.market, year=payload.year, month=payload.month,
+        report_json=report, report_markdown=markdown,
+    )
+    db.commit()
     return GeneralAnalysisMonthlyReviewResponse(
         status="completed",
         market=payload.market,

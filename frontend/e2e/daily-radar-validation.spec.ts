@@ -1,5 +1,6 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
-import { authenticate, installApiMocks, radarRun } from "./fixtures";
+import { authenticate, installApiMocks, monthlyCalibration, radarRun } from "./fixtures";
 import type { DailyRadarObservationStats, DailyRadarValidationResponse } from "../src/lib/dailyRadarTypes";
 
 const riskTab = (page: Parameters<typeof authenticate>[0]) => page.getByRole("tab", { name: "模擬報酬與風險" });
@@ -234,6 +235,126 @@ test("Validation is a lazy read-only tab with period and priority comparisons", 
   await page.getByRole("tab", { name: "觀察名單", exact: true }).click();
   await expect(page.getByRole("heading", { name: "候選觀察清單" })).toBeVisible();
   expect(requests).toEqual(["GET"]);
+});
+
+test("Monthly reports load on expansion with authentication and export the selected month on both tracks", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const requests: string[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname === "/daily-radar/calibration/monthly") {
+      requests.push(`${request.method()} ${url.search || "latest"} ${request.headers().authorization}`);
+    }
+  });
+  await setup(page);
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const card = page.getByTestId("monthly-calibration-card");
+  const toggle = card.getByText("月度校準與規則覆核紀錄", { exact: true });
+  await expect(toggle).toBeVisible();
+  await expect(card).toHaveJSProperty("open", false);
+  expect(requests).toEqual([]);
+  await toggle.click();
+  const selector = card.getByLabel("檢視校準月份");
+  await expect(selector).toHaveValue("2026-11");
+  await expect(selector.locator("option")).toHaveText(["2026-11", "2026-10"]);
+  expect(requests).toEqual(["GET latest Bearer e2e-token"]);
+  const radar = card.getByRole("region", { name: "Daily Radar 規則覆核" });
+  const general = card.getByRole("region", { name: "一般分析信心校準" });
+  await expect(radar).toContainText("daily-radar-rule-review-v6");
+  await expect(radar).toContainText("2026-12-06 04:30");
+  await expect(radar).toContainText("尚未達標");
+  await expect(radar).toContainText("樣本不足，維持目前層級");
+  await expect(radar).toContainText("成熟月份不足");
+  await expect(radar).toContainText("3 個月");
+  await expect(radar).toContainText("120 筆");
+  await expect(radar).toContainText("95.0%");
+  await expect(general.getByText("達標", { exact: true })).toBeVisible();
+  await expect(general).toContainText("6 個月");
+  await expect(general).toContainText("130 筆");
+  await expect(card).not.toContainText(/insufficient_|keep_current_tier/);
+
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const selected = monthlyCalibration("2026-10");
+  await page.route("**/daily-radar/calibration/monthly?month=2026-10", async route => {
+    await pending;
+    // The selected report has dropped out of the latest months while the card was open.
+    await route.fulfill({ json: { ...selected, available_months: ["2026-11"] } });
+  });
+  await selector.selectOption("2026-10");
+  try {
+    await expect(card.getByRole("status")).toContainText("正在讀取月報");
+    await expect(card.getByRole("button", { name: /複製報告|下載/ })).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(radar).toContainText("80 筆");
+  await expect(selector).toHaveValue("2026-10");
+  await expect(selector.locator("option")).toHaveText(["2026-11", "2026-10"]);
+  await expect(radar.getByText("最低月驗證覆蓋率").locator("..")).toContainText("—");
+  await expect(radar.getByText("重播覆蓋率").locator("..")).toContainText("0.0%");
+  await expect(radar).toContainText("未判定");
+  await expect(radar).toContainText("其他檢核項目");
+  await expect(general).toContainText("90 筆");
+  await expect(general).toContainText("基準重播結果不一致");
+  await expect(card).not.toContainText(/new_action_code|new_gate_code|baseline_replay_mismatch/);
+  expect(requests).toEqual(["GET latest Bearer e2e-token", "GET ?month=2026-10 Bearer e2e-token"]);
+
+  for (const [section, report, filename] of [
+    [radar, selected.daily_radar_rule_review, "2026-10-daily-radar-rule-review.md"],
+    [general, selected.general_analysis_calibration, "2026-10-general-analysis-calibration.md"],
+  ] as const) {
+    const markdown = report!.report_markdown;
+    await expect(section.locator("pre")).toBeHidden();
+    await section.getByText("展開完整報告（Markdown）").click();
+    await expect(section.locator("pre")).toBeVisible();
+    expect(await section.locator("pre").textContent()).toBe(markdown);
+    await section.getByRole("button", { name: "複製報告" }).click();
+    await expect(section.getByText("已複製", { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(markdown);
+    const downloading = page.waitForEvent("download");
+    await section.getByRole("button", { name: "下載 .md" }).click();
+    const download = await downloading;
+    expect(download.suggestedFilename()).toBe(filename);
+    expect(await readFile(await download.path(), "utf8")).toBe(markdown);
+  }
+  for (const width of [1280, 375, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+});
+
+test("Monthly reports distinguish loading, retry, no saved reports and an absent track", async ({ page }) => {
+  await setup(page);
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  const card = page.getByTestId("monthly-calibration-card");
+  const url = "**/daily-radar/calibration/monthly";
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route(url, async route => {
+    await pending;
+    await route.fulfill({ status: 503, json: { detail: "internal_error_code" } });
+  });
+  await card.getByText("月度校準與規則覆核紀錄").click();
+  await expect(card.getByRole("status")).toContainText("正在讀取月報");
+  release();
+  await expect(card.getByRole("alert")).toContainText("月報讀取失敗");
+  await expect(card).not.toContainText("internal_error_code");
+  await page.route(url, route => route.fulfill({ json: {
+    available_months: [], selected_month: null, daily_radar_rule_review: null, general_analysis_calibration: null,
+  } }));
+  await card.getByRole("button", { name: "重新讀取月報" }).click();
+  await expect(card).toContainText("每月 6 日");
+  await expect(card.getByLabel("檢視校準月份")).toHaveCount(0);
+  await expect(page.getByTestId("confirmation-rate")).toHaveText("70.0%");
+
+  await page.route(url, route => route.fulfill({ json: { ...monthlyCalibration(), general_analysis_calibration: null } }));
+  await page.reload();
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  await card.getByText("月度校準與規則覆核紀錄").click();
+  await expect(card.getByRole("region", { name: "一般分析信心校準" })).toContainText("本月尚未保存這份報告");
+  await expect(card.getByRole("button", { name: "複製報告" })).toHaveCount(1);
 });
 
 test("Validation explains missing and immature data without displaying false zero rates", async ({ page }) => {

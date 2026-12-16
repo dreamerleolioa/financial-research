@@ -463,7 +463,8 @@ def build_response(
     if result.get("raw_news_items"):
         data_sources.append("google-news-rss")
     if result.get("snapshot"):
-        data_sources.append("yfinance")
+        data_sources.append("official_taiwan_bars" if snapshot.get("history_source") == "official_adjusted_bars"
+                            else "yfinance")
     institutional_flow = result.get("institutional_flow")
     if institutional_flow and not institutional_flow.get("error"):
         data_sources.append(institutional_flow.get("provider", "institutional-api"))

@@ -226,6 +226,7 @@ class DailyRadarMarketEventsRefreshResponse(BaseModel):
     datasets_succeeded: int
     datasets_failed: int
     errors: list[dict[str, Any]]
+    corporate_actions_archive: dict[str, Any] | None = None
 
 
 class DailyRadarMarketBarsRefreshRequest(BaseModel):
@@ -245,6 +246,7 @@ class DailyRadarMarketBarsRefreshResponse(BaseModel):
     dates_with_data: list[str] = Field(default_factory=list)
     skipped_dates: list[str] = Field(default_factory=list)
     errors: list[dict[str, Any]] = Field(default_factory=list)
+    corporate_actions_archive: dict[str, Any] | None = None
 
 
 class DailyRadarInstitutionalFlowsRefreshRequest(BaseModel):
@@ -528,7 +530,7 @@ class DailyRadarForwardValidationRunResponse(BaseModel):
 
 
 class DailyRadarMonthlyRuleReviewRequest(BaseModel):
-    market: str = Field(default="TW", min_length=1, max_length=20)
+    market: Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=1, max_length=20)] = "TW"
     benchmark_symbol: str = Field(
         default=DEFAULT_BENCHMARK_SYMBOL,
         min_length=1,
@@ -552,6 +554,38 @@ class DailyRadarMonthlyRuleReviewResponse(BaseModel):
     month: str
     report_json: dict[str, Any]
     report_markdown: str
+
+
+class MonthlyCalibrationTrackSummary(BaseModel):
+    report_version: str | None = None
+    automation_eligible: bool | None = None
+    recommended_action: str | None = None
+    decision_status: str | None = None
+    evaluated_months: list[str] = Field(default_factory=list)
+    training_months: list[str] = Field(default_factory=list)
+    holdout_months: list[str] = Field(default_factory=list)
+    sample_count: int | None = None
+    validated_coverage: float | None = None
+    replay_coverage: float | None = None
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class MonthlyCalibrationTrackReport(BaseModel):
+    report_month: str
+    market: str
+    track: Literal["daily_radar_rule_review", "general_analysis_calibration"]
+    generated_at: datetime
+    report_version: str | None
+    summary: MonthlyCalibrationTrackSummary
+    report_markdown: str
+    report_json: dict[str, Any]
+
+
+class DailyRadarMonthlyCalibrationResponse(BaseModel):
+    available_months: list[str]
+    selected_month: str | None
+    daily_radar_rule_review: MonthlyCalibrationTrackReport | None
+    general_analysis_calibration: MonthlyCalibrationTrackReport | None
 
 
 class DailyRadarNameBackfillRequest(BaseModel):
@@ -750,6 +784,9 @@ __all__ = [
     "DailyRadarManagedRawDataRefreshRequest",
     "DailyRadarManagedRawDataRefreshResponse",
     "DailyRadarMatchedRule",
+    "DailyRadarMonthlyCalibrationResponse",
+    "MonthlyCalibrationTrackReport",
+    "MonthlyCalibrationTrackSummary",
     "DailyRadarMonthlyRuleReviewRequest",
     "DailyRadarMonthlyRuleReviewResponse",
     "DailyRadarNameBackfillRequest",

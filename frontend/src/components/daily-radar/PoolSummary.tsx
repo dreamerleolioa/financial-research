@@ -8,6 +8,7 @@ const reasonLabels: Record<string, string> = {
   data_gap: "必要資料缺漏", stale_core_data: "核心資料過期", low_liquidity: "流動性不足",
   min_price: "價格未達門檻", overextended: "短線過熱", weak_structure: "結構偏弱",
   margin_crowding: "融資擁擠", unsupported_daily_radar_symbol: "標的不適用",
+  disposal_stock: "處置股管制", fundamental_loss: "近期財報虧損",
 };
 
 export function PoolSummary({ summary }: { summary: DailyRadarPoolSummary }) {

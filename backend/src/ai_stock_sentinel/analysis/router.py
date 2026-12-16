@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from datetime import date, datetime, time as _time
 from typing import Any
 
@@ -36,6 +37,9 @@ from ai_stock_sentinel.analysis.application.analyze_stock import (
     build_analyze_initial_state, finalize_analysis, needs_risk_refresh, raw_cache_inputs,
 )
 from ai_stock_sentinel.analysis.application.local_signals import attach_local_signals
+from ai_stock_sentinel.analysis.application.official_snapshot import (
+    build_official_taiwan_snapshot, has_local_taiwan_symbol,
+)
 from ai_stock_sentinel.analysis.application.response_builder import (
     build_analyze_risk_language as _response_build_analyze_risk_language,
     build_response as _response_build_response,
@@ -602,7 +606,13 @@ def analyze(
         }))
         cached_snapshot, cached_institutional, cached_fundamental = raw_cache_inputs(raw_cache)
     else:
-        _check_symbol_exists(payload.symbol)
+        today = _today_taipei()
+        if not has_local_taiwan_symbol(db, payload.symbol, today=today):
+            _check_symbol_exists(payload.symbol)
+        if now_time >= MARKET_CLOSE and cached_snapshot is None:
+            local = build_official_taiwan_snapshot(db, payload.symbol, today=today)
+            if local is not None:
+                cached_snapshot = asdict(local)
 
     backfill_yesterday_indicators(db, payload.symbol)
     prev_context = load_yesterday_context(payload.symbol, db)

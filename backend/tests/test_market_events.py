@@ -19,6 +19,15 @@ DAY = date(2026, 12, 15)
 PATH = "/internal/daily-radar/refresh-market-events"
 
 
+@pytest.fixture
+def unavailable_archive(monkeypatch):
+    def timeout(*args, **kwargs):
+        raise TimeoutError("archive unavailable")
+
+    monkeypatch.setitem(app.dependency_overrides, market_events.get_corporate_actions_request_get,
+                        lambda: timeout)
+
+
 def _reports():
     def table(fields, *rows):
         return {"fields": fields.split(), "data": list(rows)}
@@ -105,7 +114,7 @@ def test_official_surveillance_text_removes_html_and_normalizes_whitespace():
     assert (disposal["reason"], disposal["measures"]) == ("異常", "分盤 撮合")
 
 
-def test_refresh_is_authenticated_collects_without_db_and_upserts_official_snapshots(db, monkeypatch):
+def test_refresh_is_authenticated_collects_without_db_and_upserts_official_snapshots(db, monkeypatch, unavailable_archive):
     monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
     monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-only")
     monkeypatch.setattr(dependencies, "_backend_today", lambda: DAY)
@@ -126,6 +135,8 @@ def test_refresh_is_authenticated_collects_without_db_and_upserts_official_snaps
     result = client.post(PATH, headers=headers, json={"market": "TW", "run_date": str(DAY)}).json()
     assert result["status"] == "completed" and result["run_date"] == str(DAY)
     assert result["datasets_succeeded"] == 6 and result["datasets_failed"] == 0 and not result["errors"]
+    assert result["corporate_actions_archive"]["status"] == "failed"
+    assert {e["market"] for e in result["corporate_actions_archive"]["errors"]} == {"TW", "TWO"}
     assert result["surveillance_symbol_count"] == 3 and result["upcoming_ex_rights_symbol_count"] == 2
     assert transactions == [False] * 6
     for name in ("punish", "notice", "disposal", "attention"):
@@ -154,7 +165,35 @@ def test_refresh_is_authenticated_collects_without_db_and_upserts_official_snaps
     assert len(surveillance["2317.TW"]["attentions"]) == 1
 
 
-def test_historical_refresh_keeps_original_forecasts_and_skips_undated_feeds(db, monkeypatch):
+def test_future_refresh_skips_realized_archive_and_allows_next_day(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar.official_adjusted_bars import load_official_corporate_actions_archives
+    from test_official_adjusted_bars import _getter, _reports as archive_reports
+
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-only")
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: DAY)
+    monkeypatch.setattr(market_events, "official_request_get", _transport(_reports(), {}))
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    calls = []
+    monkeypatch.setitem(app.dependency_overrides, market_events.get_corporate_actions_request_get,
+                        lambda: _getter(archive_reports(), calls, db))
+    client = TestClient(app, headers={"X-Internal-Token": "test-only"})
+    assert client.post(PATH).json()["corporate_actions_archive"]["markets_written"] == ["TW", "TWO"]
+    before = load_official_corporate_actions_archives(db)
+    assert "/exchangeReport/TWTAUU" in before["TW"].sources
+    calls.clear()
+    result = client.post(PATH, json={"run_date": str(DAY+timedelta(days=15))}).json()
+    assert result["corporate_actions_archive"] == {
+        "status": "skipped", "reason": "future_as_of_date_rejected",
+        "markets_written": [], "records_written": 0, "errors": [],
+    }
+    assert not calls and load_official_corporate_actions_archives(db) == before
+    tomorrow = DAY + timedelta(days=1)
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: tomorrow)
+    assert client.post(PATH).json()["corporate_actions_archive"]["markets_written"] == ["TW", "TWO"]
+    assert {a.end_date for a in load_official_corporate_actions_archives(db).values()} == {tomorrow}
+
+
+def test_historical_refresh_keeps_original_forecasts_and_skips_undated_feeds(db, monkeypatch, unavailable_archive):
     past = date(2026, 12, 10)
     reports, calls = _reports(), {}
     reports["notice"]["data"] = reports["notice"]["data"][:2]

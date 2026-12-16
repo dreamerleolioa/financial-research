@@ -1,0 +1,630 @@
+"""Offline replays for official market archives, adjustment and their two consumers."""
+from dataclasses import asdict, replace
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import select
+
+from ai_stock_sentinel.analysis import router as analysis
+from ai_stock_sentinel.analysis.application.official_snapshot import (
+    build_official_taiwan_snapshot, has_local_taiwan_symbol,
+)
+from ai_stock_sentinel.api import app
+from ai_stock_sentinel.auth.dependencies import get_current_user
+from ai_stock_sentinel.daily_radar import dependencies, market_events
+from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
+from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
+from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
+    CORPORATE_ACTIONS_ARCHIVE_CONTEXT, CORPORATE_ACTIONS_ARCHIVE_SYMBOLS,
+    CorporateActionsArchive, collect_official_corporate_actions_archive,
+    compute_official_adjusted_bars, load_official_corporate_actions_archives,
+    persist_official_corporate_actions_archive, refresh_official_corporate_actions_archive,
+)
+from ai_stock_sentinel.daily_radar.raw_data import LocalFirstBatchTechnicalFetcher, YFinanceBatchTechnicalFetcher
+from ai_stock_sentinel.daily_radar.signal_quote import valid_raw_quote
+from ai_stock_sentinel.daily_radar.trading_calendar import CALENDAR_STEP
+from ai_stock_sentinel.db.models import DailyRadarPreparedRun, SharedBackgroundContext
+from ai_stock_sentinel.db.session import get_db
+from ai_stock_sentinel.graph.nodes import crawl_node
+from ai_stock_sentinel.models import StockSnapshot
+from ai_stock_sentinel.technical.profile import build_technical_profile_from_snapshot
+from radar_calendar_support import calendar
+from test_radar_jobs import db
+
+
+DAY = date(2026, 12, 11)  # Friday
+SYMBOL = "2330.TW"
+OTC = "6488.TWO"
+EMPTY_STATUS = {"stat": "很抱歉，沒有符合條件的資料!"}
+
+
+def _bar(symbol=SYMBOL, day=DAY, price=100):
+    p = Decimal(price)
+    return MarketDailyBar(symbol, symbol.partition(".")[2], "甲", day, p-1, p+2, p-2, p,
+                          1001, None, "twse" if symbol.endswith(".TW") else "tpex", "daily")
+
+
+def _seed(db, symbol=SYMBOL, end=DAY, n=65):
+    bars = [_bar(symbol, end-timedelta(days=i)) for i in reversed(range(n))]
+    upsert_taiwan_daily_bars(db, bars)
+    db.commit()
+
+
+def _reports():
+    def report(fields, *rows):
+        return {"stat": "OK", "fields": fields.split(), "data": list(rows)}
+
+    def detail(code, cash, shares, issue=0, price=0, rate=0, bonus=0):
+        return {"stat": "ok", "fields": [
+            "股票代號", "(每股配發現金股利)除息", "A. 按普通股股東持股比例每千股無償配股",
+            "B. 員工紅利轉增資", "C. (有償) 現金增資", "每股認購金額", "按股東持股比例每千股認購"],
+            "data": [[code+"  ", f"{cash} 元／股", f"{shares} 股", f"{bonus} 股", f"{issue} 股",
+                      f"{price} 元／股", f"{rate} 股"]]}
+
+    day = "115/12/11"
+    return {
+        "TWT49U": report("資料日期 股票代號 除權息前收盤價 權值+息值 除權息參考價 權/息 詳細資料",
+                         [day, "2330", "100", "3", "97", "息", "2330,20261211"],
+                         [day, "0050", "100", "3", "97", "權", "0050,20261211"],
+                         [day, "2885", "100", "20", "80", "權", "2885,20261211"],
+                         [day, "3706", "100", "10", "90", "權息", "3706,20261211"],
+                         [day, "1234", "100", "5", "95", "權息", "1234,20261211"],
+                         [day, "1235", "100", "5", "95", "權", "1235,20261211"]),
+        "2885": detail("2885", 0, 250),
+        "3706": detail("3706", 1, 100),
+        "1234": detail("1234", 1, 0, 1000, 55, 100),
+        "1235": detail("1235", 0, 50, bonus=1),
+        "TWTAUU": report("恢復買賣日期 股票代號 停止買賣前收盤價格 減資原因 詳細資料",
+                         [day, "6176", "100", "退還股款", "6176,20261101"],
+                         [day, "6177", "100", "彌補虧損", "6177,20261101"]),
+        "TWTAVUDetail": report(
+            "股票代號： 停止買賣日期： 每壹仟股換發新股票： 每股退還股款： 原股每股配發現金股利： "
+            "減資並(有償)現金增資： 每股認購金額： 按股東持股比例每千股認購：",
+            ["6176", "115/12/01", "800 股", "2 元/股", "0 元/股", "0 股", "0 元/股", "0 股"]),
+        "TWTB8U": report("恢復買賣日期 股票代號", [day, "4321"]),
+        "exDailyQ": report(
+            "除權息日期 代號 除權息前收盤價 權/息 現金股利 每仟股無償配股 現金增資股數 現金增資認購價 按持股比例仟股認購 除權息參考價",
+            ["1151211", "6488", "100", "除息", "5", "0", "0", "0", "0", "95"],
+            [day, "6489", "100", "除權息", "1", "100", "0", "0", "0", "90"],
+            [day, "6490", "100", "除權", "0", "0", "1,000", "45", "100", "95"],
+            [day, "6491", "100", "除權", "0", "10", "1,000", "45", "100", "95"],
+            [day, "00679B", "100", "除息", "3", "0", "0", "0", "0", "97"]),
+        "revivt": report("恢復買賣日期 股票代號", [day, "6173"]),
+    }
+
+
+def _getter(reports, calls=None, db=None):
+    def get(url, *, params, timeout):
+        if db is not None:
+            assert not db.in_transaction()
+        endpoint = url.rsplit("/", 1)[1]
+        if endpoint == "TWTAUU":
+            assert url == "https://www.twse.com.tw/exchangeReport/TWTAUU"
+        if calls is not None:
+            calls.append((endpoint, params))
+        key = params["STK_NO"] if endpoint == "TWT49UDetail" else endpoint
+        report = reports[key]
+        if isinstance(report, Exception):
+            raise report
+        if "startDate" in params:
+            if endpoint in {"exDailyQ", "revivt"}:
+                report = {"stat": "ok", "date": (params["startDate"]+"~"+params["endDate"]).replace("/", ""),
+                          "tables": [{"totalCount": len(report["data"]), **report}]}
+            elif report != EMPTY_STATUS:
+                report = {"strDate": params["startDate"], "endDate": params["endDate"], **report}
+        return SimpleNamespace(status_code=200, json=lambda: report)
+    return get
+
+
+def _refresh(db, end=DAY, reports=None):
+    result = refresh_official_corporate_actions_archive(
+        db, as_of_date=end, request_get=_getter(reports or _reports()))
+    db.commit()
+    return result
+
+
+def test_market_reports_replay_identifiers_and_idempotent_upsert(db):
+    calls = []
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(_reports(), calls))
+    assert not batch.errors
+    assert [params["STK_NO"] for key, params in calls if key == "TWT49UDetail"] == ["2885", "3706", "1234", "1235"]
+    assert dict(calls)["TWTAVUDetail"] == {"response": "json", "STK_NO": "6176", "FILE_DATE": "20261101"}
+    assert dict(calls)["TWT49U"] == {"response": "json", "startDate": "20251106", "endDate": "20261211"}
+    assert dict(calls)["TWTAUU"] == dict(calls)["TWT49U"]
+    assert dict(calls)["exDailyQ"]["startDate"] == "2025/11/06"
+    for _ in range(2):
+        persist_official_corporate_actions_archive(db, batch)
+        db.commit()
+    rows = db.scalars(select(SharedBackgroundContext)).all()
+    assert len(rows) == 2
+    for row in rows:
+        market = row.payload["market"]
+        assert len(row.symbol) <= SharedBackgroundContext.symbol.type.length
+        assert row.payload["symbol"] == CORPORATE_ACTIONS_ARCHIVE_SYMBOLS[market]
+        assert row.replay_key == f"{CORPORATE_ACTIONS_ARCHIVE_CONTEXT}:{market}:latest"
+        assert row.as_of_date == DAY and row.freshness == "fresh"
+        assert row.applicable_consumers == ["daily_radar", "analyze", "*"]
+    archives = load_official_corporate_actions_archives(db)
+    events = {s: v[0] for archive in archives.values() for s, v in archive.events_by_symbol.items()}
+    assert "0050.TW" not in events and "00679B.TWO" not in events
+    assert events["4321.TW"]["kind"] == "face_value"
+    assert events["6173.TWO"]["kind"] == "reduction"
+    for symbol in ("4321.TW", "6173.TWO", "6177.TW", "1235.TW", "6491.TWO"):
+        assert events[symbol]["status"] == "unsupported" and events[symbol]["reason"]
+
+
+@pytest.mark.parametrize("symbol,price,ratio", [
+    (SYMBOL, 97, 1), ("2885.TW", 80, 1.25), ("3706.TW", 90, 1.1), ("1234.TW", 95, 1),
+    ("6176.TW", 122.5, .8), (OTC, 95, 1), ("6489.TWO", 90, 1.1), ("6490.TWO", 95, 1),
+    ("1101.TW", 100, 1),
+])
+def test_adjusted_ohlcv_is_anchored_on_the_last_official_day(symbol, price, ratio):
+    archive = collect_official_corporate_actions_archive(DAY, request_get=_getter(_reports())).archives[symbol.split(".")[1]]
+    bars = [_bar(symbol, DAY-timedelta(days=1)), _bar(symbol, DAY, 92)]
+    adjusted, info = compute_official_adjusted_bars(symbol, bars, archive)
+    assert adjusted is not None, info
+    assert info == {"events_applied": int(price != 100), "archive_start_date": "2025-11-06",
+                    "archive_end_date": str(DAY)}
+    for key in ("open", "high", "low", "close"):
+        assert float(getattr(adjusted[0], key)) == pytest.approx(float(getattr(bars[0], key))*price/100)
+        assert getattr(adjusted[-1], key) == getattr(bars[-1], key)
+    assert adjusted[0].volume == round(1001 * ratio) and adjusted[-1].volume == 1001
+    assert bars[0].close == 100
+
+
+def test_compounds_only_later_events_even_when_archive_is_unsorted():
+    bars = [_bar(day=DAY-timedelta(days=i)) for i in reversed(range(4))]
+    def event(i, factor, ratio):
+        return dict(status="supported", effective_date=str(bars[i].trade_date), previous_close=100,
+                    price_factor=factor, share_ratio=ratio)
+    events = [event(3, .9, 1.1), event(0, .6, 1), event(1, .8, 1.25)]
+    archive = CorporateActionsArchive("TW", bars[0].trade_date, DAY, {SYMBOL: events})
+    adjusted, info = compute_official_adjusted_bars(SYMBOL, bars, archive)
+    assert info["events_applied"] == 2
+    assert [b.close for b in adjusted] == [72, 90, 90, 100]
+    assert [b.volume for b in adjusted] == [1376, 1101, 1101, 1001]
+
+
+def test_coverage_bad_prices_unsupported_and_anchor_disagreement_fail_closed():
+    first = DAY-timedelta(days=1)
+    bars = [_bar(day=first), _bar()]
+    archive = collect_official_corporate_actions_archive(DAY, request_get=_getter(_reports())).archives["TW"]
+    for missing in (None, replace(archive, start_date=DAY), replace(archive, end_date=first)):
+        assert compute_official_adjusted_bars(SYMBOL, bars, missing) == (None, "corporate_actions_archive_not_covered")
+    for invalid in (dict(volume=-1), dict(high=98), dict(low=101), dict(close=float("nan")),
+                    dict(open=0), dict(is_final=False), dict(symbol="1101.TW")):
+        assert compute_official_adjusted_bars(SYMBOL, [replace(bars[0], **invalid), bars[1]], archive)[0] is None
+    for symbol in ("AAPL", "0050.TW", "4321.TW"):
+        assert compute_official_adjusted_bars(symbol, [_bar(symbol, first), _bar(symbol)], archive)[0] is None
+    assert compute_official_adjusted_bars(SYMBOL, [], archive)[0] is None
+    assert compute_official_adjusted_bars(SYMBOL, [_bar(day=first, price=101), bars[1]], archive) == (
+        None, "corporate_action_anchor_mismatch")
+    archive.events_by_symbol[SYMBOL] *= 2
+    assert compute_official_adjusted_bars(SYMBOL, bars, archive) == (None, "corporate_action_anchor_mismatch")
+
+
+@pytest.mark.parametrize("fault", ["timeout", "range", "count", "invalid_status"])
+def test_failed_market_never_replaces_valid_archive(db, fault):
+    assert _refresh(db)["status"] == "completed"
+    reports = _reports()
+    if fault == "count":
+        reports["revivt"]["totalCount"] = 7
+    elif fault == "range":
+        reports["TWT49U"]["endDate"] = "20251201"
+    elif fault == "invalid_status":
+        reports["TWT49U"]["stat"] = "ok"
+    else:
+        reports["TWTB8U"] = TimeoutError("private transport details")
+    result = _refresh(db, DAY+timedelta(days=1), reports)
+    failed = "TWO" if fault == "count" else "TW"
+    assert result["status"] == "partial" and result["errors"][0]["market"] == failed
+    assert "private transport" not in str(result)
+    latest = load_official_corporate_actions_archives(db)
+    assert latest[failed].end_date == DAY
+    assert latest["TW" if failed == "TWO" else "TWO"].end_date == DAY+timedelta(days=1)
+    _refresh(db)
+    assert load_official_corporate_actions_archives(db) == latest
+
+
+@pytest.mark.parametrize("path", ["TWT49U", "TWTAUU", "TWTB8U"])
+def test_undated_empty_report_preserves_tw_archive_and_refreshes_two(db, path):
+    assert _refresh(db)["status"] == "completed"
+    previous = load_official_corporate_actions_archives(db)["TW"]
+    tomorrow = DAY + timedelta(days=1)
+    result = _refresh(db, tomorrow, _reports() | {path: EMPTY_STATUS})
+    assert result["status"] == "partial" and result["markets_written"] == ["TWO"]
+    assert result["errors"][0]["market"] == "TW" and result["errors"][0]["dataset"] == path
+    latest = load_official_corporate_actions_archives(db)
+    assert latest["TW"] == previous
+    assert latest["TWO"].end_date == tomorrow
+
+
+def test_dated_empty_twse_reports_are_valid():
+    reports = _reports()
+    for path in ("TWT49U", "TWTAUU", "TWTB8U"):
+        reports[path]["data"] = []
+    reports["TWT49U"]["params"] = {"startDate": "20251106", "endDate": "20261211"}
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports))
+    assert not batch.errors and batch.archives["TW"].events_by_symbol == {}
+
+
+@pytest.mark.parametrize("field", ["停止買賣前收盤價格", "減資原因", "詳細資料"])
+def test_empty_twse_reduction_report_requires_all_terms(field):
+    reports = _reports()
+    reports["TWTAUU"]["data"] = []
+    reports["TWTAUU"]["fields"].remove(field)
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports))
+    assert "TW" not in batch.archives and batch.errors[0]["dataset"] == "TWTAUU"
+
+
+@pytest.mark.parametrize("path", ["TWT49U", "TWTAUU", "TWTB8U"])
+@pytest.mark.parametrize("params", [None, {"startDate": "20251106", "endDate": "20261210"}])
+def test_invalid_twse_params_override_other_date_echoes(path, params):
+    reports = _reports()
+    reports[path]["params"] = params
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports))
+    assert "TW" not in batch.archives and batch.errors[0]["dataset"] == path
+
+
+@pytest.mark.parametrize("quote", [None, "", "0", "--", "97"])
+def test_tpex_rights_require_verifiable_reference_prices(quote):
+    reports = _reports()
+    report = reports["exDailyQ"]
+    if quote is None:
+        report["fields"].remove("除權息參考價")
+        for row in report["data"]:
+            row.pop()
+    else:
+        for row in report["data"][1:3]:
+            row[-1] = quote
+    archive = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives["TWO"]
+    assert archive.events_by_symbol[OTC][0]["status"] == "supported"
+    for symbol in ("6489.TWO", "6490.TWO"):
+        assert archive.events_by_symbol[symbol][0]["status"] == "unsupported"
+        bars = [_bar(symbol, DAY-timedelta(days=1)), _bar(symbol)]
+        assert compute_official_adjusted_bars(symbol, bars, archive) == (None, "unsupported_corporate_action")
+
+
+@pytest.mark.parametrize("difference,status", [("0.01", "supported"), ("0.02", "unsupported")])
+def test_reference_price_tolerance(difference, status):
+    reports = _reports()
+    reports["TWT49U"]["data"][0][4] = str(97 + Decimal(difference))
+    reports["exDailyQ"]["data"][0][-1] = str(95 + Decimal(difference))
+    archives = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives
+    assert archives["TW"].events_by_symbol[SYMBOL][0]["status"] == status
+    assert archives["TWO"].events_by_symbol[OTC][0]["status"] == status
+
+
+@pytest.mark.parametrize("anchor,previous,accepted", [
+    (5, 5.04, False), (5, 5.01, True), (5, 5.011, False),
+    (4, 4.008, True), (4, 4.009, False), (100, 100.02, False),
+])
+def test_previous_close_must_meet_both_anchor_limits(anchor, previous, accepted):
+    bars = [_bar(day=DAY-timedelta(days=1), price=anchor), _bar(price=anchor)]
+    event = dict(status="supported", effective_date=str(DAY), previous_close=previous,
+                 price_factor=.95, share_ratio=1)
+    archive = CorporateActionsArchive("TW", bars[0].trade_date, DAY, {SYMBOL: [event]})
+    adjusted, info = compute_official_adjusted_bars(SYMBOL, bars, archive)
+    if accepted:
+        assert adjusted and info["events_applied"] == 1
+    else:
+        assert (adjusted, info) == (None, "corporate_action_anchor_mismatch")
+
+
+def test_unverifiable_terms_or_details_block_only_the_affected_stock():
+    reports = _reports()
+    reports["TWT49U"]["data"][0][4] = "95"
+    reports["2885"] = TimeoutError()
+    reports["3706"]["data"][0][0] = "9999"
+    reports["TWTAVUDetail"]["data"][0][5] = "1 股"
+    reports["exDailyQ"]["data"][0][5] = "--"
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports))
+    assert set(batch.archives) == {"TW", "TWO"}
+    for symbol in (SYMBOL, "2885.TW", "3706.TW", "6176.TW", OTC):
+        event = batch.archives[symbol.split(".")[1]].events_by_symbol[symbol][0]
+        assert event["status"] == "unsupported" and event["reason"]
+
+
+@pytest.mark.parametrize("mode", ["official_only", "official_first"])
+def test_radar_prepares_the_full_window_and_never_reads_again(db, mode):
+    _seed(db)
+    _seed(db, OTC, DAY-timedelta(days=1))
+    _refresh(db)
+    fallback = Mock(spec=YFinanceBatchTechnicalFetcher)
+    fetcher = LocalFirstBatchTechnicalFetcher(db, provider_mode=mode, fallback_fetcher=fallback)
+    # The latest official BIGINT volume must survive even above float's exact integer range.
+    latest = replace(_bar(price=94), volume=2**53+1)
+    fetcher.prepare_fetch([SYMBOL, OTC], run_date=DAY, official_bars=[latest, _bar(OTC, price=92)])
+    db.rollback()
+    results = fetcher.fetch([SYMBOL, OTC], run_date=DAY)
+    assert not db.in_transaction()
+    fallback.fetch.assert_not_called()
+    assert results[SYMBOL]["ohlcv"]["volume"] == latest.volume
+    for symbol, close, previous in ((SYMBOL, 94, 97), (OTC, 92, 95)):
+        payload = results[symbol]
+        assert payload["ohlcv"]["close"] == close and payload["ohlcv"]["previous_close"] == previous
+        assert payload["source_provenance"] == {
+            "provider": "taiwan_daily_bars", "adjustment_provider": "official_corporate_actions",
+            "events_applied": 1, "archive_coverage": {"start_date": "2025-11-06", "end_date": str(DAY)}}
+        assert payload["signal_quote"]["price_basis"] == "adjusted_price"
+        assert payload["signal_quote"]["provider"] == _bar(symbol).source_provider
+        assert valid_raw_quote(payload, symbol, DAY)
+
+
+@pytest.mark.parametrize("symbol,reason", [(SYMBOL, "corporate_actions_archive_not_covered"),
+                                           ("4321.TW", "unsupported_corporate_action")])
+def test_radar_only_falls_back_for_ineligible_symbols(db, symbol, reason, monkeypatch):
+    _seed(db, symbol)
+    if symbol != SYMBOL:
+        _refresh(db)
+    else:
+        result = _refresh(db, reports=_reports() | {"TWT49U": EMPTY_STATUS})
+        assert result["markets_written"] == ["TWO"] and result["errors"][0]["dataset"] == "TWT49U"
+    fetch = Mock(return_value={symbol: {"source_provider": "yfinance"}})
+    monkeypatch.setattr(YFinanceBatchTechnicalFetcher, "fetch", fetch)
+    radar = LocalFirstBatchTechnicalFetcher(db, provider_mode="official_first")
+    assert radar.fetch([symbol], run_date=DAY)[symbol]["source_provider"] == "yfinance"
+    fetch.assert_called_once_with([symbol], run_date=DAY)
+    assert radar.diagnostics[symbol]["official_adjustment"] == reason
+    assert not LocalFirstBatchTechnicalFetcher(db, provider_mode="official_only").fetch([symbol], run_date=DAY)
+    assert fetch.call_count == 1
+
+
+@pytest.mark.parametrize("days_after,clock,symbol,covered,official", [
+    (0, "13:30", SYMBOL, True, True), (1, "17:00", OTC, True, True), (2, "17:00", SYMBOL, True, True),
+    (0, "13:29", SYMBOL, True, False), (3, "13:35", SYMBOL, True, False),
+    (0, "17:00", SYMBOL, False, False), (0, "17:00", "4321.TW", True, False),
+    (0, "17:00", "AAPL", True, False),
+])
+def test_analyze_uses_crawl_node_only_on_miss(db, monkeypatch, days_after, clock, symbol, covered, official):
+    if symbol != "AAPL":
+        _seed(db, symbol)
+    if covered:
+        _refresh(db)
+    else:
+        result = _refresh(db, reports=_reports() | {"TWT49U": EMPTY_STATUS})
+        assert result["markets_written"] == ["TWO"] and result["errors"][0]["dataset"] == "TWT49U"
+    today = DAY + timedelta(days=days_after)
+    now = datetime.fromisoformat(f"{today}T{clock}:00+08:00")
+    monkeypatch.setattr(analysis, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(analysis, "_today_taipei", lambda: today)
+    exists = Mock()
+    monkeypatch.setattr(analysis, "_check_symbol_exists", exists)
+    monkeypatch.setattr(analysis, "resolve_symbol_name", lambda _: "甲")
+    monkeypatch.setattr(analysis, "_with_analyze_response_contexts", lambda response, *a, **k: response)
+    monkeypatch.setattr(analysis, "fetch_and_store_raw_data", Mock())
+    monkeypatch.setattr(analysis, "backfill_yesterday_indicators", Mock())
+    monkeypatch.setattr(analysis, "load_yesterday_context", lambda *a: None)
+    crawler = Mock()
+    crawler.fetch_basic_snapshot.return_value = StockSnapshot(
+        symbol, "USD" if symbol == "AAPL" else "TWD", 111, 110, 110, 112, 109, 5, [110, 111], now.isoformat())
+    graph = SimpleNamespace(invoke=lambda state: state | crawl_node(state, crawler=crawler))
+    if symbol == "AAPL":
+        # AnalyzeRequest rejects US tickers at HTTP validation (test_api.py).
+        # Exercise the handler's fallback independently of that public restriction.
+        payload = SimpleNamespace(symbol=symbol, should_persist_result=False)
+        data = analysis.analyze(payload, graph, db, SimpleNamespace(id=1)).model_dump()
+        exists.assert_called_once_with(symbol)
+    else:
+        monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: SimpleNamespace(id=1))
+        monkeypatch.setitem(app.dependency_overrides, analysis.get_graph, lambda: graph)
+        response = TestClient(app).post("/analyze", json={"symbol": symbol, "persist_result": False})
+        assert response.status_code == 200
+        exists.assert_not_called()
+        data = response.json()
+    snapshot = data["snapshot"]
+    if official:
+        crawler.fetch_basic_snapshot.assert_not_called()
+        assert "official_taiwan_bars" in data["data_sources"] and "yfinance" not in data["data_sources"]
+        assert snapshot["history_source"] == "official_adjusted_bars"
+        assert snapshot["history_adjustment"] == "official_corporate_actions"
+        assert snapshot["volume_source"] == "history_fallback"
+        assert snapshot["exchange"] == ("TWSE" if symbol == SYMBOL else "TPEX")
+        assert snapshot["current_price"] == 100 and snapshot["previous_close"] == (97 if symbol == SYMBOL else 95)
+        assert snapshot["data_dates"]["ohlcv"] == str(DAY)
+        for field in ("open", "high", "low", "close", "volume"):
+            assert len(snapshot[f"recent_{field}s"]) == 65
+            assert snapshot[f"recent_{field}_dates"] == snapshot["recent_close_dates"]
+    else:
+        crawler.fetch_basic_snapshot.assert_called_once_with(symbol=symbol)
+        assert snapshot["current_price"] == 111 and "yfinance" in data["data_sources"]
+
+
+def test_non_taiwan_symbols_never_use_official_archives(db):
+    assert not has_local_taiwan_symbol(db, "AAPL")
+    assert build_official_taiwan_snapshot(db, "AAPL", today=DAY) is None
+    assert not db.in_transaction()
+    fallback = Mock(spec=YFinanceBatchTechnicalFetcher)
+    fallback.fetch.return_value = {"AAPL": {"source_provider": "yfinance"}}
+    fetcher = LocalFirstBatchTechnicalFetcher(db, provider_mode="official_first", fallback_fetcher=fallback)
+    assert fetcher.fetch(["AAPL"], run_date=DAY)["AAPL"]["source_provider"] == "yfinance"
+
+
+def test_snapshot_rejects_short_history_or_symbol_behind_the_market(db):
+    _refresh(db)
+    _seed(db, end=DAY-timedelta(days=1))
+    _seed(db, "1101.TW", n=59)
+    for symbol in (SYMBOL, "1101.TW"):
+        assert has_local_taiwan_symbol(db, symbol, today=DAY)
+        assert build_official_taiwan_snapshot(db, symbol, today=DAY) is None
+    assert build_official_taiwan_snapshot(db, SYMBOL, today=DAY+timedelta(days=8)) is None
+
+
+@pytest.mark.parametrize("days_back,proof,accepted", [
+    (0, "none", True), (1, "open", False), (1, "closed", True), (1, "none", False),
+    (1, "incomplete", False), (1, "conflict", False), (2, "closed", False), (7, "week_closed", False),
+])
+def test_weekend_snapshot_requires_friday_or_proven_last_session(db, days_back, proof, accepted):
+    saturday = DAY + timedelta(days=1)
+    latest = DAY - timedelta(days=days_back)
+    _seed(db, end=latest)
+    _refresh(db)
+    if proof != "none":
+        through = DAY - timedelta(days=1) if proof == "incomplete" else DAY
+        closed = (DAY,) if proof == "closed" else ()
+        if proof == "week_closed":
+            closed = tuple(DAY - timedelta(days=i) for i in range(5))
+        calendars = [calendar(DAY-timedelta(days=7), through, closed)]
+        if proof == "conflict":
+            calendars.append(calendar(DAY-timedelta(days=7), saturday, closed=(DAY,)))
+        for evidence in calendars:
+            db.add(DailyRadarPreparedRun(run_date=evidence.through, market="TW", selected_symbols=[],
+                universe=[], symbol_count=0, step_statuses={CALENDAR_STEP: evidence.payload()}))
+        db.commit()
+    snapshot = build_official_taiwan_snapshot(db, SYMBOL, today=saturday)
+    if accepted:
+        assert snapshot and snapshot.data_dates["ohlcv"] == str(latest)
+        profile = build_technical_profile_from_snapshot(asdict(snapshot), is_final=True)
+        context = profile["technical_indicators"]["input_context"]
+        assert context["volume_source"] == "history_fallback"
+        assert context["volume_data_date"] == str(latest)
+        assert context["volume_state"] == "full_day"
+    else:
+        assert snapshot is None
+
+
+def test_stale_symbol_still_requires_existence_check(db, monkeypatch):
+    _seed(db, n=1)
+    today = DAY + timedelta(days=31)
+    assert not has_local_taiwan_symbol(db, SYMBOL, today=DAY-timedelta(days=1))
+    assert has_local_taiwan_symbol(db, SYMBOL, today=today-timedelta(days=1))
+    assert not has_local_taiwan_symbol(db, SYMBOL, today=today)
+    monkeypatch.setattr(analysis, "_today_taipei", lambda: today)
+    exists = Mock(return_value=False)
+    monkeypatch.setattr(analysis, "check_symbol_exists", exists)
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: SimpleNamespace(id=1))
+    monkeypatch.setitem(app.dependency_overrides, analysis.get_graph, lambda: Mock())
+    response = TestClient(app).post("/analyze", json={"symbol": SYMBOL, "persist_result": False})
+    assert response.status_code == 404
+    exists.assert_called_once_with(SYMBOL)
+
+
+def test_future_archive_cannot_replace_latest_or_block_next_refresh(db, monkeypatch):
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.official_adjusted_bars.today_taipei", lambda: DAY)
+    _refresh(db)
+    before = load_official_corporate_actions_archives(db)
+    future = DAY + timedelta(days=15)
+    get = Mock()
+    skipped = refresh_official_corporate_actions_archive(db, as_of_date=future, request_get=get)
+    assert skipped == {"status": "skipped", "reason": "future_as_of_date_rejected",
+                       "markets_written": [], "records_written": 0, "errors": []}
+    get.assert_not_called()
+    batch = collect_official_corporate_actions_archive(future, request_get=_getter(_reports()))
+    # A future second market must also prevent a partial write of the first one.
+    batch.archives["TW"] = replace(before["TW"], events_by_symbol={})
+    assert persist_official_corporate_actions_archive(db, batch, max_as_of_date=DAY) == skipped
+    db.commit()
+    assert load_official_corporate_actions_archives(db) == before
+    tomorrow = DAY + timedelta(days=1)
+    monkeypatch.setattr("ai_stock_sentinel.daily_radar.official_adjusted_bars.today_taipei", lambda: tomorrow)
+    assert _refresh(db, tomorrow)["markets_written"] == ["TW", "TWO"]
+    assert {a.end_date for a in load_official_corporate_actions_archives(db).values()} == {tomorrow}
+
+
+def test_single_day_bars_refresh_only_when_needed_and_outside_the_transaction(db, monkeypatch):
+    calls = []
+    get = _getter(_reports(), calls, db)
+    provider = SimpleNamespace(fetch_market=lambda market, trade_date: [
+        _bar(SYMBOL if market == "TW" else OTC, trade_date)])
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-only")
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, dependencies.get_taiwan_market_bar_provider, lambda: provider)
+    monkeypatch.setitem(app.dependency_overrides, market_events.get_corporate_actions_request_get, lambda: get)
+    client = TestClient(app, headers={"X-Internal-Token": "test-only"})
+    path = "/internal/daily-radar/refresh-market-bars"
+    result = client.post(path, json={"start_date": "2026-12-10", "end_date": str(DAY)})
+    assert result.json()["status"] == "completed" and not calls
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: DAY-timedelta(days=1))
+    future = client.post(path, json={"run_date": str(DAY)}).json()
+    assert future["corporate_actions_archive"]["reason"] == "future_as_of_date_rejected"
+    assert not calls and not load_official_corporate_actions_archives(db)
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: DAY)
+    assert client.post(path, json={"run_date": str(DAY)}).json()["status"] == "completed"
+    assert calls and set(load_official_corporate_actions_archives(db)) == {"TW", "TWO"}
+    calls.clear()
+    assert client.post(path, json={"run_date": str(DAY)}).json()["status"] == "completed"
+    assert not calls
+
+
+def test_events_route_preserves_primary_counts_and_also_commits_archive(db, monkeypatch):
+    from test_market_events import DAY as event_day, PATH, _reports as announcements, _transport
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-only")
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: event_day)
+    monkeypatch.setattr(market_events, "official_request_get", _transport(announcements(), {}))
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, market_events.get_corporate_actions_request_get,
+                        lambda: _getter(_reports(), db=db))
+    response = TestClient(app).post(PATH, headers={"X-Internal-Token": "test-only"})
+    data = response.json()
+    assert data["status"] == "completed" and data["datasets_succeeded"] == 6
+    assert data["corporate_actions_archive"]["markets_written"] == ["TW", "TWO"]
+    db.rollback()
+    assert {a.end_date for a in load_official_corporate_actions_archives(db).values()} == {event_day}
+
+
+def test_archive_deadline_stops_before_overwriting_partial_market(db, monkeypatch):
+    _refresh(db)
+    now = [0]
+    get = _getter(_reports())
+    def slow(url, **kwargs):
+        if url.endswith("TWT49UDetail"):
+            now[0] = 300
+        return get(url, **kwargs)
+    monkeypatch.setattr(market_events, "monotonic", lambda: now[0])
+    monkeypatch.setattr(market_events, "official_request_get", slow)
+    result = refresh_official_corporate_actions_archive(
+        db, as_of_date=DAY+timedelta(days=1), request_get=market_events.get_corporate_actions_request_get())
+    assert result["status"] == "failed" and not result["markets_written"]
+    assert {a.end_date for a in load_official_corporate_actions_archives(db).values()} == {DAY}
+
+
+def test_legacy_adjusted_rows_still_have_priority_over_yahoo(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import raw_data
+    _seed(db)
+    read = raw_data.get_taiwan_daily_bars
+    def legacy(session, **kwargs):
+        rows = read(session, **(kwargs | {"adjustment_mode": "unadjusted"}))
+        if kwargs["adjustment_mode"] == "adjusted":
+            for row in rows:
+                session.expunge(row)
+                row.adjustment_mode = "adjusted"
+                row.close = Decimal(99)
+        return rows
+    monkeypatch.setattr(raw_data, "get_taiwan_daily_bars", legacy)
+    fallback = Mock(spec=YFinanceBatchTechnicalFetcher)
+    radar = LocalFirstBatchTechnicalFetcher(db, provider_mode="official_first", fallback_fetcher=fallback)
+    result = radar.fetch([SYMBOL], run_date=DAY)
+    assert result[SYMBOL]["ohlcv"]["close"] == 99
+    assert "source_provenance" not in result[SYMBOL]
+    fallback.fetch.assert_not_called()
+
+
+def test_missing_optional_tables_leave_caller_session_usable():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session:
+        assert not has_local_taiwan_symbol(session, SYMBOL)
+        assert build_official_taiwan_snapshot(session, SYMBOL, today=DAY) is None
+        assert load_official_corporate_actions_archives(session) == {}
+        assert session.scalar(select(1)) == 1
+    engine.dispose()
+
+
+def test_postgres_upsert_uses_the_existing_replay_constraint():
+    from sqlalchemy.dialects import postgresql
+    session = Mock()
+    session.get_bind.return_value.dialect.name = "postgresql"
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(_reports()))
+    persist_official_corporate_actions_archive(session, batch)
+    assert session.execute.call_count == 2
+    for call in session.execute.call_args_list:
+        statement = call.args[0].compile(dialect=postgresql.dialect())
+        assert "ON CONFLICT (symbol, context_type, replay_key) DO UPDATE" in str(statement)
+        assert len(statement.params["symbol"]) <= 20
