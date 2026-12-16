@@ -260,7 +260,7 @@ def test_api_combines_all_reasons_and_batches_wave_one_signals(db, client, monke
 
 @pytest.mark.parametrize("missing", [None, "ma20", "avwap", "support", "flow", "signals"])
 def test_watch_requires_all_checks_and_digest_distinguishes_gaps(db, monkeypatch, missing):
-    from ai_stock_sentinel.daily_radar.discord_digest import build_sentinel_digest
+    from ai_stock_sentinel.daily_radar.discord_digest import build_sentinel_digest, build_sentinel_digest_payload
     from ai_stock_sentinel.sentinel import evaluator
 
     db.add_all(bar(i) for i in range(19 if missing == "ma20" else 20))
@@ -275,6 +275,12 @@ def test_watch_requires_all_checks_and_digest_distinguishes_gaps(db, monkeypatch
     assert item["alerts"] == []
     assert item["status"] == ("data_gap" if missing else "watch")
     content = build_sentinel_digest(db, run_date=DAY, owner_symbols=[SYMBOL])
+    payload = build_sentinel_digest_payload(db, run_date=DAY, owner_symbols=[SYMBOL])
+    assert payload["username"] == "🚨 釘選哨兵警報"
+    card, = payload["embeds"]
+    assert card["color"] == 0x10B981 and "追蹤 1 檔｜觸發 0 檔" in card["title"]
+    assert card["fields"][0]["value"] in content
+    assert (SYMBOL in card.get("description", "")) == bool(missing)
     assert "均守住" not in content
     if missing:
         assert "今日釘選 1 檔皆有核心盤後資料待補，尚未完成防守檢查。" in content

@@ -242,7 +242,7 @@ jobs:
           try:
               request = urllib.request.Request(
                   webhook,
-                  data=json.dumps({"content": content}, ensure_ascii=False).encode("utf-8"),
+                  data=json.dumps({"username": "📊 月度校準報表", "content": content}, ensure_ascii=False).encode("utf-8"),
                   headers={
                       "Content-Type": "application/json",
                       "User-Agent": "ai-stock-sentinel-calibration-notifier/1.0",

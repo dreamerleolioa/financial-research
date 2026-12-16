@@ -120,6 +120,19 @@ def test_local_snapshot_idempotent_calendar_and_breadth_without_formal_writes(db
     assert (row["foreign_buy_days"], row["investment_trust_buy_days"]) == (5, 2)
     assert row["institutional_net_shares_5d"] == 750_000 and row["institutional_volume_ratio"] == .075
     assert 0 <= row["early_score"] <= 100
+    from ai_stock_sentinel.daily_radar.discord_digest import build_early_digest, build_early_digest_payload
+
+    preview = build_early_digest(stored, "TW")
+    assert all(term in preview for term in (f"{row['early_score']} 分", "150 張", "外資連買 5 日", "投信連買 2 日"))
+    assert "大盤 100%" in preview and "櫃買 0%" in preview
+    stress = SharedBackgroundContext(as_of_date=DAY, payload={**stored.payload, "candidates": [
+        dict(row, symbol=f"{i}.TW", institutional_net_shares=net, warnings=["🌟" * 2000])
+        for i, net in enumerate([-999, 999, -1500, 1000, 0], 1000)
+    ]})
+    focus = build_early_digest_payload(stress, "TW")["embeds"][0]["fields"][0]["value"]
+    assert all(word in focus for word in ("賣超 999 股", "買超 999 股", "賣超 2 張", "買超 1 張", "1004.TW"))
+    assert len(focus.encode("utf-16-le")) <= 2048
+    assert focus in build_early_digest(stress, "TW")
     assert client.get("/daily-radar/latest").status_code == 404
     for model in (DailyRadarRun, DailyRadarCandidate, DailyRadarPreparedRun):
         assert db.scalar(select(model)) is None
