@@ -16,7 +16,8 @@ from ai_stock_sentinel.analysis.application.official_snapshot import (
 from ai_stock_sentinel.api import app
 from ai_stock_sentinel.auth.dependencies import get_current_user
 from ai_stock_sentinel.daily_radar import dependencies, market_events
-from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
+from ai_stock_sentinel.daily_radar.collection_transactions import read_only_collection
+from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar, OfficialTaiwanMarketBarProvider
 from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
 from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
     CORPORATE_ACTIONS_ARCHIVE_CONTEXT, CORPORATE_ACTIONS_ARCHIVE_SYMBOLS,
@@ -24,10 +25,16 @@ from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
     compute_official_adjusted_bars, load_official_corporate_actions_archives,
     persist_official_corporate_actions_archive, refresh_official_corporate_actions_archive,
 )
-from ai_stock_sentinel.daily_radar.raw_data import LocalFirstBatchTechnicalFetcher, YFinanceBatchTechnicalFetcher
+from ai_stock_sentinel.daily_radar.raw_data import (
+    LocalFirstBatchTechnicalFetcher, YFinanceBatchTechnicalFetcher, prepare_daily_radar_raw_payloads,
+)
 from ai_stock_sentinel.daily_radar.signal_quote import valid_raw_quote
+from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 from ai_stock_sentinel.daily_radar.trading_calendar import CALENDAR_STEP
-from ai_stock_sentinel.db.models import DailyRadarPreparedRun, SharedBackgroundContext
+from ai_stock_sentinel.daily_radar.work_handlers import WorkHandlers
+from ai_stock_sentinel.db.models import (
+    DailyRadarPreparedRun, RadarSourceSnapshot, SharedBackgroundContext, StockRawData, TaiwanDailyBar,
+)
 from ai_stock_sentinel.db.session import get_db
 from ai_stock_sentinel.graph.nodes import crawl_node
 from ai_stock_sentinel.models import StockSnapshot
@@ -125,6 +132,69 @@ def _refresh(db, end=DAY, reports=None):
         db, as_of_date=end, request_get=_getter(reports or _reports()))
     db.commit()
     return result
+
+
+def _run_durable_stage(db, stage, scope, *, handlers=None):
+    from ai_stock_sentinel.daily_radar.jobs import stage_time
+    from ai_stock_sentinel.daily_radar.work_executor import _execute_claim
+    from ai_stock_sentinel.daily_radar.work_queue import claim_work, ensure_work
+
+    now = stage_time(DAY, stage)
+    identity = {"stage": stage, "date": str(DAY), **scope}
+    work = ensure_work(db, identity=identity, stage=stage, run_date=DAY, scope=scope,
+                       lane="auxiliary" if stage == "managed-raw" else "publication",
+                       input_revision=fingerprint(identity), retry_at=now)
+    claim = claim_work(db, work_id=work.id, now=now)
+    assert claim is not None
+    db.commit()
+    _execute_claim(db, claim, handlers, now)
+    assert work.state == "ready", (work.state, work.reason, work.result)
+    return work.result
+
+
+@pytest.mark.parametrize("schema", ["complete", "missing", "partial"])
+def test_archive_load_in_read_only_collection(schema):
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import Session
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session:
+        if schema == "complete":
+            SharedBackgroundContext.__table__.create(engine)
+            _refresh(session)
+        elif schema == "partial":
+            session.execute(text("CREATE TABLE shared_background_contexts "
+                                 "(symbol, context_type, replay_key, as_of_date, payload)"))
+            session.commit()
+        statements = []
+        event.listen(engine, "before_cursor_execute", lambda conn, cursor, sql, *rest: statements.append(sql))
+        with read_only_collection(session):
+            archives = load_official_corporate_actions_archives(session)
+            assert session.scalar(select(1)) == 1
+        if schema == "complete":
+            assert set(archives) == {"TW", "TWO"}
+            assert archives["TW"].end_date == DAY
+        else:
+            assert archives == {}
+            assert not any("FROM shared_background_contexts" in sql for sql in statements)
+        assert not any("SAVEPOINT" in sql for sql in statements)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("missing", [None, "symbol", "context_type", "replay_key", "as_of_date", "freshness", "payload"])
+def test_postgres_archive_metadata_prevents_invalid_select(missing):
+    session = Mock()
+    session.get_bind.return_value.dialect.name = "postgresql"
+    columns = {"symbol", "context_type", "replay_key", "as_of_date", "freshness", "payload"}
+    session.execute.return_value.all.side_effect = [[(c,) for c in columns if c != missing], []]
+    assert load_official_corporate_actions_archives(session) == {}
+    session.begin_nested.assert_not_called()
+    queries = [" ".join(str(call.args[0]).split()) for call in session.execute.call_args_list]
+    assert queries[0] == ("SELECT a.attname FROM pg_attribute a WHERE a.attrelid = "
+                          "to_regclass('shared_background_contexts') AND a.attnum > 0 AND NOT a.attisdropped")
+    assert len(queries) == (1 if missing else 2)
+    if not missing:
+        assert "FROM shared_background_contexts" in queries[1]
 
 
 def test_market_reports_replay_identifiers_and_idempotent_upsert(db):
@@ -355,6 +425,82 @@ def test_radar_prepares_the_full_window_and_never_reads_again(db, mode):
         assert valid_raw_quote(payload, symbol, DAY)
 
 
+@pytest.mark.parametrize("stage,symbol", [("ohlcv", SYMBOL), ("managed-raw", OTC)])
+def test_durable_technical_stage_persists_official_adjustments(db, monkeypatch, stage, symbol):
+    from ai_stock_sentinel.daily_radar import pipeline_support
+    from ai_stock_sentinel.daily_radar.jobs import prepared_generation
+
+    monkeypatch.setenv("DAILY_RADAR_TW_OHLCV_PROVIDER_MODE", "official_first")
+    monkeypatch.setenv("DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED", "true")
+    monkeypatch.setenv("DAILY_RADAR_DURABLE_EXECUTION_ENABLED", "true")
+    monkeypatch.setattr(pipeline_support, "resolve_symbol_industry", lambda symbol: "半導體")
+    monkeypatch.setattr(YFinanceBatchTechnicalFetcher, "fetch", lambda *a, **kw: pytest.fail("unexpected fallback"))
+    _seed(db, symbol)
+    _refresh(db)
+    prepared = DailyRadarPreparedRun(run_date=DAY, market="TW", selected_symbols=[SYMBOL], universe=[], symbol_count=1)
+    db.add(prepared)
+    db.flush()
+    scope = {"symbol": symbol, "generation": prepared_generation(prepared)}
+    if stage == "managed-raw":
+        scope["managed_symbols"] = [symbol]
+    result = _run_durable_stage(db, stage, scope)
+    assert result["target_ready"] is True
+    row = db.scalar(select(StockRawData).where(StockRawData.symbol == symbol, StockRawData.record_date == DAY))
+    assert row.raw_data_is_final
+    assert row.technical["source_provenance"]["adjustment_provider"] == "official_corporate_actions"
+    assert row.technical["ohlcv"]["previous_close"] == (97 if symbol == SYMBOL else 95)
+
+
+def test_durable_technical_cache_tracks_archive_coverage_and_symbol_events(db, monkeypatch):
+    monkeypatch.setenv("DAILY_RADAR_TW_OHLCV_PROVIDER_MODE", "official_first")
+    _seed(db)
+    fallback = Mock(spec=YFinanceBatchTechnicalFetcher)
+    fallback.fetch.return_value = {SYMBOL: {"source_provider": "yfinance"}}
+    claim = SimpleNamespace(scope={"symbol": SYMBOL}, run_date=DAY)
+
+    def capture():
+        fetcher = LocalFirstBatchTechnicalFetcher(db, fallback_fetcher=fallback)
+        collection = prepare_daily_radar_raw_payloads(db, DAY, [SYMBOL], technical_fetcher=fetcher)
+        db.rollback()
+        payloads, _ = WorkHandlers(db)._capture_technical_payloads(collection, claim)
+        return payloads[SYMBOL]
+
+    assert capture()["source_provider"] == "yfinance"
+    _refresh(db)
+    official = capture()
+    assert official["source_provenance"]["adjustment_provider"] == "official_corporate_actions"
+    assert official["ohlcv"]["previous_close"] == 97
+    reports = _reports()
+    reports["TWT49U"]["data"][0][3:5] = ["4", "96"]
+    _refresh(db, reports=reports)
+    assert capture()["ohlcv"]["previous_close"] == 96
+    fallback.fetch.assert_called_once_with([SYMBOL], run_date=DAY)
+    snapshots = db.scalars(select(RadarSourceSnapshot).order_by(RadarSourceSnapshot.id)).all()
+    assert len({row.request_hash for row in snapshots}) == 3
+    assert snapshots[0].request["params"]["corporate_actions_archive"] == {"covered": False}
+    latest = load_official_corporate_actions_archives(db)["TW"]
+    assert snapshots[-1].request["params"]["corporate_actions_archive"] == {
+        "covered": True, "start_date": str(latest.start_date), "end_date": str(DAY),
+        "events_sha256": fingerprint(latest.events_by_symbol[SYMBOL]),
+    }
+
+
+def test_durable_technical_cache_requires_archive_coverage_from_first_bar(db):
+    _seed(db)
+    fallback = Mock(spec=YFinanceBatchTechnicalFetcher)
+    fallback.fetch.return_value = {SYMBOL: {"source_provider": "yfinance"}}
+    fetcher = LocalFirstBatchTechnicalFetcher(db, provider_mode="official_first", fallback_fetcher=fallback)
+    collection = prepare_daily_radar_raw_payloads(db, DAY, [SYMBOL], technical_fetcher=fetcher)
+    db.rollback()
+    first_date = fetcher._history.unadjusted[SYMBOL][0].trade_date
+    fetcher._history.archives["TW"] = CorporateActionsArchive("TW", first_date + timedelta(days=1), DAY, {})
+    claim = SimpleNamespace(scope={"symbol": SYMBOL}, run_date=DAY)
+    payloads, _ = WorkHandlers(db)._capture_technical_payloads(collection, claim)
+    assert payloads[SYMBOL]["source_provider"] == "yfinance"
+    snapshot = db.scalars(select(RadarSourceSnapshot)).one()
+    assert snapshot.request["params"]["corporate_actions_archive"] == {"covered": False}
+
+
 @pytest.mark.parametrize("symbol,reason", [(SYMBOL, "corporate_actions_archive_not_covered"),
                                            ("4321.TW", "unsupported_corporate_action")])
 def test_radar_only_falls_back_for_ineligible_symbols(db, symbol, reason, monkeypatch):
@@ -527,6 +673,40 @@ def test_future_archive_cannot_replace_latest_or_block_next_refresh(db, monkeypa
     assert {a.end_date for a in load_official_corporate_actions_archives(db).values()} == {tomorrow}
 
 
+@pytest.mark.parametrize("endpoint", ["refresh-market-events", "refresh-market-bars"])
+def test_archive_budget_is_not_an_http_query_parameter(endpoint):
+    operation = app.openapi()["paths"][f"/internal/daily-radar/{endpoint}"]["post"]
+    query = {p["name"] for p in operation.get("parameters", []) if p["in"] == "query"}
+    assert query.isdisjoint({"budget_seconds", "max_attempts"})
+
+
+def test_only_durable_archive_caps_timeout_and_attempts_to_remaining_budget(monkeypatch):
+    clock = Mock(return_value=0.0)
+    request = Mock()
+    monkeypatch.setattr(market_events, "monotonic", clock)
+    monkeypatch.setattr(market_events, "official_request_get", request)
+    durable_get = market_events.build_corporate_actions_request_get(budget_seconds=90.0, max_attempts=1)
+    endpoint_get = market_events.get_corporate_actions_request_get()
+
+    durable_get("archive", timeout=5)
+    request.assert_called_once_with("archive", timeout=5, max_attempts=1)
+    clock.return_value = 89.5
+    durable_get("archive", timeout=15)
+    request.assert_called_with("archive", timeout=0.5, max_attempts=1)
+    clock.return_value = 90.0
+    with pytest.raises(market_events.ArchiveDeadlineExceeded):
+        durable_get("archive")
+    assert request.call_count == 2
+
+    clock.return_value = 239.5
+    endpoint_get("archive", timeout=15)
+    request.assert_called_with("archive", timeout=15)
+    clock.return_value = 240.0
+    with pytest.raises(market_events.ArchiveDeadlineExceeded):
+        endpoint_get("archive")
+    assert request.call_count == 3
+
+
 def test_single_day_bars_refresh_only_when_needed_and_outside_the_transaction(db, monkeypatch):
     calls = []
     get = _getter(_reports(), calls, db)
@@ -550,6 +730,62 @@ def test_single_day_bars_refresh_only_when_needed_and_outside_the_transaction(db
     calls.clear()
     assert client.post(path, json={"run_date": str(DAY)}).json()["status"] == "completed"
     assert not calls
+
+
+@pytest.mark.parametrize("case,status", [
+    ("missing", "refreshed"), ("covered", "reused"), ("historical", "skipped"),
+    ("future", "skipped"), ("timeout", "failed"), ("exception", "failed"),
+])
+def test_durable_market_bars_archive_refresh(db, monkeypatch, case, status, caplog):
+    scope = {"market": "TWO"}
+    trade_date = DAY
+    if case == "historical":
+        trade_date -= timedelta(days=1)
+        scope["trade_date"] = str(trade_date)
+    if case == "covered":
+        _refresh(db)
+    today = DAY - timedelta(days=1) if case == "future" else DAY
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: today)
+    calls = []
+    clock = [0.0]
+    get = _getter(_reports(), calls, db)
+
+    def fetch_bars(self, *, market, trade_date):
+        assert not db.in_transaction() and not calls
+        return [_bar(OTC, trade_date)]
+
+    def request(url, *, max_attempts, **kwargs):
+        assert max_attempts == 1
+        if case == "timeout":
+            clock[0] += 90
+        return get(url, **kwargs)
+
+    factory = Mock(wraps=market_events.build_corporate_actions_request_get)
+    if case == "exception":
+        factory.side_effect = TimeoutError("transport unavailable")
+    monkeypatch.setattr(OfficialTaiwanMarketBarProvider, "fetch_market", fetch_bars)
+    monkeypatch.setattr(market_events, "build_corporate_actions_request_get", factory)
+    monkeypatch.setattr(market_events, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(market_events, "official_request_get", request)
+    result = _run_durable_stage(db, "market-bars", scope, handlers=WorkHandlers(db))
+    assert result["records_written"] == 1
+    bar = db.scalar(select(TaiwanDailyBar))
+    assert (bar.symbol, bar.trade_date, bar.is_final) == (OTC, trade_date, True)
+    assert result["corporate_actions_archive"] == status
+    archives = load_official_corporate_actions_archives(db)
+    if case in {"covered", "historical", "future"}:
+        factory.assert_not_called()
+        assert not calls
+        assert set(archives) == ({"TW", "TWO"} if case == "covered" else set())
+    else:
+        factory.assert_called_once_with(budget_seconds=90.0, max_attempts=1)
+        if case == "missing":
+            assert [endpoint for endpoint, _ in calls] == ["exDailyQ", "revivt"]
+            assert set(archives) == {"TWO"} and archives["TWO"].end_date == trade_date
+        else:
+            assert not archives
+            assert len(calls) == (1 if case == "timeout" else 0)
+            assert any(record.levelname == "WARNING" for record in caplog.records)
 
 
 def test_events_route_preserves_primary_counts_and_also_commits_archive(db, monkeypatch):

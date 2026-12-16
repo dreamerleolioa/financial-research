@@ -3,9 +3,9 @@ import pytest
 from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import Session
 from test_radar_work_queue import jsonb
-from ai_stock_sentinel.db.models import Base, DailyRadarPreparedRun, RadarJob, RadarWorkItem, RadarJobWork
-from ai_stock_sentinel.daily_radar.work_queue import claim_work, finish_work
-from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job, job_status, due_jobs, stage_time
+from ai_stock_sentinel.db.models import Base, DailyRadarPreparedRun, RadarJob, RadarWorkItem, RadarJobWork, StockAnalysisCache
+from ai_stock_sentinel.daily_radar.work_queue import aware, claim_work, finish_work
+from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job, job_status, due_jobs, resume_jobs, stage_time
 
 NOW = datetime(2026, 11, 7, 2, tzinfo=timezone.utc)
 
@@ -25,6 +25,163 @@ def test_idempotent_intent_and_cross_midnight_resume_keep_date(db):
     assert due_jobs(db, now=NOW + timedelta(days=2))[0]['run_date'] == '2026-11-06'
     assert job_status(db, job.id)['data_ready'] is False
     assert db.scalar(select(func.count()).select_from(RadarJob)) == 1
+
+
+@pytest.fixture
+def failed_radar_job(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import readiness
+
+    day = date(2026, 11, 6)
+    db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=['2330.TW'],
+                                 universe=[], symbol_count=1))
+    db.add(StockAnalysisCache(symbol='2317.TW', record_date=day))
+    db.commit()
+    job = create_job(db, run_date=day, lanes=['auxiliary', 'publication'], owner='radar', now=NOW)
+    work = {}
+    for item in db.scalars(select(RadarWorkItem)):
+        item.state, item.retry_at = 'ready', None
+        if item.stage in {'ohlcv', 'managed-raw'}:
+            item.state, item.reason = 'failed_internal', 'radar_collection_mutated_domain'
+        elif item.stage == 'scoring':
+            item.state, item.reason = 'waiting_dependency', 'prerequisite_data_invalidated'
+        work[item.stage] = item
+    job.next_attempt_at = NOW + timedelta(hours=1)
+    db.commit()
+    # Keep the publication audit focused on the one missing OHLCV input.
+    steps = {step: {'status': 'completed'} for step in
+             ('refresh-lending', 'refresh-full-margin', 'refresh-market-context')}
+    monkeypatch.setattr(readiness, 'scoring_prerequisite_inputs',
+                        lambda db, run_date: (None, steps, [{'step': 'refresh-ohlcv'}], [], {}))
+    return job, work
+
+
+def test_scheduled_resume_and_advance_do_not_retry_internal_failures(db, failed_radar_job):
+    from ai_stock_sentinel.daily_radar.work_executor import advance_job
+
+    job, work = failed_radar_job
+    reconcile_job(db, job.id, now=NOW, recheck_publication=False)
+    later = NOW + timedelta(hours=1)
+    assert resume_jobs(db, owner='radar', now=later, publication_schedule=True) == [
+        {'job_id': job.id, 'run_date': str(job.run_date), 'service_class': 'maintenance'}]
+    assert claim_work(db, job_id=job.id, owner='radar', now=later) is None
+    assert advance_job(db, job.id, owner='radar', now=later)['advanced_count'] == 0
+    for stage in ('ohlcv', 'managed-raw'):
+        item = work[stage]
+        assert (item.state, item.reason, item.retry_at) == ('failed_internal', 'radar_collection_mutated_domain', None)
+        assert claim_work(db, work_id=item.id, now=later) is None
+
+
+def test_only_explicit_recheck_reopens_failed_scoring_with_complete_inputs(db, failed_radar_job, monkeypatch):
+    from ai_stock_sentinel.daily_radar import readiness
+
+    job, work = failed_radar_job
+    for stage in ('ohlcv', 'managed-raw'):
+        work[stage].state, work[stage].reason = 'ready', None
+    scoring = work['scoring']
+    scoring.state, scoring.reason = 'failed_internal', 'scoring_internal_error'
+    db.commit()
+
+    steps = {step: {'status': 'completed'} for step in readiness.DAILY_RADAR_REQUIRED_REFRESH_STEPS}
+    monkeypatch.setattr(readiness, 'scoring_prerequisite_inputs',
+                        lambda db, run_date: (None, steps, [], [], {}))
+    reconcile_job(db, job.id, now=NOW, audit=True, recheck_publication=False)
+    assert work['ohlcv'].state == 'ready'
+    assert (scoring.state, scoring.reason, scoring.retry_at) == ('failed_internal', 'scoring_internal_error', None)
+    assert claim_work(db, work_id=scoring.id, now=NOW) is None
+
+    reconcile_job(db, job.id, now=NOW, audit=True, recheck_publication=True)
+    assert (scoring.state, scoring.reason) == ('pending', 'internal_failure_recheck')
+    assert aware(scoring.retry_at) == NOW
+    assert claim_work(db, work_id=scoring.id, now=NOW).work_id == scoring.id
+
+
+def test_publication_recheck_recovers_shared_and_auxiliary_failures_then_scoring(db, failed_radar_job):
+    sibling, work = failed_radar_job
+    day = sibling.run_date
+    previous = create_job(db, run_date=day - timedelta(days=1), lanes=['publication'], owner='radar', now=NOW)
+    other_day = db.scalar(select(RadarWorkItem).where(RadarWorkItem.run_date == previous.run_date,
+                                                     RadarWorkItem.stage == 'market-session'))
+    validation = create_job(db, run_date=day, lanes=['signal_close', 'next_open'], owner='validation', now=NOW)
+    calendar = db.scalar(select(RadarWorkItem).where(RadarWorkItem.lane == 'validation'))
+    for item in (calendar, other_day):
+        item.state, item.reason, item.retry_at = 'failed_internal', 'unchanged', None
+    held = work['avwap']
+    held.state, held.lease_token, held.lease_expires_at = 'running', 'held', NOW + timedelta(minutes=3)
+    db.commit()
+
+    repair = create_job(db, run_date=day, lanes=['publication'], owner='radar', recheck_publication=True, now=NOW)
+    assert repair.id != sibling.id
+    assert db.get(RadarJobWork, (repair.id, work['managed-raw'].id)) is None
+    for stage in ('ohlcv', 'managed-raw'):
+        item = work[stage]
+        assert (item.state, item.reason) == ('pending', 'internal_failure_recheck')
+        assert aware(item.retry_at) == NOW
+    assert aware(sibling.next_attempt_at) == NOW
+    assert sibling.id in {row['job_id'] for row in resume_jobs(db, owner='radar', now=NOW)}
+    assert db.get(RadarJobWork, (validation.id, calendar.id)).active
+    for item in (calendar, other_day):
+        assert (item.state, item.reason, item.retry_at) == ('failed_internal', 'unchanged', None)
+    assert (held.state, held.lease_token, aware(held.lease_expires_at)) == ('running', 'held', NOW + timedelta(minutes=3))
+    assert work['scoring'].state == 'waiting_dependency'
+
+    for stage in ('ohlcv', 'scoring'):
+        assert work[stage].state == 'pending'
+        claim = claim_work(db, job_id=repair.id, owner='radar', now=NOW)
+        assert claim.work_id == work[stage].id
+        finish_work(db, claim, state='ready', now=NOW)
+        db.commit()
+        reconcile_job(db, repair.id, now=NOW)
+        assert work[stage].state == 'ready'
+    assert claim_work(db, job_id=sibling.id, owner='radar', now=NOW).stage == 'managed-raw'
+
+
+def test_recheck_only_wakes_active_unsplit_radar_siblings_in_the_same_market(db):
+    from ai_stock_sentinel.daily_radar.jobs import unit
+
+    day = date(2026, 11, 6)
+    repair = create_job(db, run_date=day, lanes=['publication'], owner='radar', now=NOW)
+    earlier, later = NOW - timedelta(hours=1), NOW + timedelta(hours=1)
+
+    def sibling(name, *, market='TW', active=True, scope=None, due=later):
+        job = RadarJob(job_key=name, run_date=day, market=market, lanes=['auxiliary'],
+                       scope=scope or {}, next_attempt_at=due)
+        db.add(job)
+        db.flush()
+        work = unit(db, job, 'managed-raw', scope={'symbol': name}, lane='auxiliary', required=False, now=NOW)
+        work.state, work.retry_at = 'failed_internal', None
+        db.get(RadarJobWork, (job.id, work.id)).active = active
+        return job, work
+
+    dormant = sibling('dormant', due=None)
+    overdue = sibling('overdue', due=earlier)
+    excluded = [sibling('inactive', active=False), sibling('other-market', market='US'),
+                sibling('split', scope={'successors': {'radar': repair.id}})]
+    db.commit()
+    reconcile_job(db, repair.id, now=NOW, recheck_publication=True)
+    assert dormant[1].state == overdue[1].state == 'pending'
+    assert aware(dormant[0].next_attempt_at) == NOW
+    assert aware(overdue[0].next_attempt_at) == earlier
+    for job, work in excluded:
+        assert work.state == 'failed_internal' and aware(job.next_attempt_at) == later
+
+
+def test_finishing_an_inherited_audit_does_not_implicitly_retry_failures(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import jobs
+
+    day = date(2026, 11, 6)
+    create_job(db, run_date=day, lanes=['publication', 'next_open'], now=NOW)
+    session = db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'market-session'))
+    session.state, session.retry_at = 'failed_internal', None
+    db.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, 'INHERIT_PAGE_SIZE', 1)
+        child = create_job(db, run_date=day, lanes=['publication'], owner='radar', now=NOW, recheck_publication=True)
+    assert child.scope['recheck_after_inherit']
+    reconcile_job(db, child.id, now=NOW, recheck_publication=False)
+    assert 'recheck_after_inherit' not in child.scope
+    assert session.state == 'failed_internal'
+    reconcile_job(db, child.id, now=NOW, recheck_publication=True)
+    assert session.state == 'pending'
 
 
 def test_publication_reconcile_reads_existing_queue_in_batches(db):
