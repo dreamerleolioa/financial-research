@@ -655,6 +655,7 @@ interface ApiMockOptions {
   usersByToken?: Record<string, unknown>;
   googleCodeDelayMs?: number;
   dailyRadar?: unknown | null;
+  earlyFlash?: unknown;
   sentinelItems?: SentinelItem[];
   activeEtfDaily?: unknown | null;
   analyzeResult?: unknown;
@@ -710,6 +711,12 @@ export async function installApiMocks(page: Page, options: ApiMockOptions = {}) 
       return symbolResponse
         ? json(route, symbolResponse.body, symbolResponse.status ?? 200, symbolResponse.headers)
         : json(route, analyzeResult);
+    }
+    if (method === "GET" && pathname === "/daily-radar/early-flash") {
+      return json(route, options.earlyFlash ?? {
+        status: "none", market: "TW", run_date: null, generated_at: null, market_overview: {},
+        candidates: [], formal_published: false, formal_run_id: null, evening_review: null,
+      });
     }
     if (method === "GET" && pathname === "/daily-radar/latest") {
       return dailyRadar

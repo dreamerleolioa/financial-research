@@ -898,6 +898,9 @@ def _summary_outcome(column, dialect):
 
 def _public_outcome_columns(column, dialect):
     fields = ('forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
+              'entry_price', 'target_price', 'benchmark_return_pct', 'cash_dividends_excluded',
+              'cash_dividend_in_window', 'corporate_action_sources',
+              'total_return_pct', 'total_excess_return_vs_benchmark_pct', 'stop_loss_simulation',
               'return_basis', 'price_basis', 'entry_date', 'validation_input', 'validation_window',
               'observation_diagnostic')
     if dialect == 'postgresql':
@@ -945,6 +948,12 @@ def persisted_forward_validation_outcomes(
     dialect = session.get_bind().dialect.name
     payload_columns = (_public_outcome_columns(model.outcome, dialect) if summary_fields_only
                        else (_summary_outcome(model.outcome, dialect).label('outcome'),))
+    if summary_fields_only and validation_version == rights.RESEARCH_VERSION:
+        # Keep event dates and adjustment evidence without loading the frozen price arrays.
+        proof = model.outcome['validation_price_evidence']
+        payload_columns += (proof['events'].label('locked_price_events'),
+                            proof['factors'].label('locked_price_factors'),
+                            proof['rights_terms'].label('locked_rights_terms'))
     query = (
         select(model.candidate_id, model.signal_date, model.window_days, model.validation_version,
                model.benchmark_symbol, model.evaluation_as_of_date, model.status, model.target_date,
@@ -997,6 +1006,14 @@ def persisted_forward_validation_outcomes(
                 payload.pop('validation_window')
             legacy_sessions = [days for days in (result.rights_sessions, result.action_sessions) if days is not None]
             extra = {'additional_window_session_dates': legacy_sessions} if legacy_sessions else {}
+            # Preserve the original public projection for rows without these optional fields.
+            for key in ('cash_dividend_in_window', 'corporate_action_sources'):
+                if payload.get(key) is None:
+                    payload.pop(key, None)
+            if validation_version == rights.RESEARCH_VERSION:
+                extra.update(locked_price_events=result.locked_price_events,
+                             locked_price_factors=result.locked_price_factors,
+                             locked_rights_terms=result.locked_rights_terms)
         else:
             extra = {'candidate_snapshot': dict(DAILY_RADAR_FORWARD_ADAPTER.candidate_snapshot(candidate))}
         outcomes.append(

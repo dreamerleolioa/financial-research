@@ -534,6 +534,24 @@ def _has_veto(flags: list[dict]) -> bool:
     return any(flag["severity"] == "veto" for flag in flags)
 
 
+EVENT_FLAG_PENALTIES = {"disposal_stock": -15, "attention_stock": -5, "upcoming_ex_dividend_10d": -4}
+
+
+def _distribution_detail(event: dict) -> str:
+    day = event.get("ex_dividend_date") or "日期待確認"
+    remaining = event.get("days_to_ex_dividend")
+    detail = f"預定 {day} 除{event.get('rights_type') or '權息'}"
+    if remaining is not None:
+        detail += f"（剩餘 {remaining} 天）"
+    cash = number(event.get("cash_dividend_per_share"))
+    ratio = number(event.get("stock_dividend_ratio"))
+    if cash is not None:
+        detail += f"，每股現金股利 {cash:g} 元"
+    if ratio is not None:
+        detail += f"，配股率 {ratio:g}"
+    return detail + "，留意價格調整與稅費影響"
+
+
 def evaluate_red_flags(
     *, local_signals: dict, market_context: dict, fundamental_data: dict,
     bias: float | None, stop_loss_basis: str | None,
@@ -557,6 +575,23 @@ def evaluate_red_flags(
         fundamental.get("revenue_contracting") is True or (yoy is not None and yoy <= -20)
     ):
         add("revenue_severe_contraction", "veto", -12, "月營收重摔", "月營收較去年同期下滑至少 20%")
+
+    event = local_signals.get("event_risk") or {}
+    if event.get("is_disposal") is True:
+        status = "已公告即將進入" if event.get("disposal_status") == "upcoming" else "目前處於"
+        start = event.get("disposal_start_date") or "起日待確認"
+        end = event.get("disposal_end_date") or "迄日待確認"
+        measures = str(event.get("disposal_measures") or "請依公告確認交易限制")[:160]
+        add("disposal_stock", "veto", EVENT_FLAG_PENALTIES["disposal_stock"], "處置股交易管制",
+            f"{status}處置期間（{start} 至 {end}），{measures}")
+    elif event.get("is_attention") is True:
+        day = event.get("attention_date") or "近期"
+        reason = str(event.get("attention_reason") or "交易異常")[:120]
+        add("attention_stock", "warning", EVENT_FLAG_PENALTIES["attention_stock"], "注意股異常波動警示",
+            f"{day} 公告列為注意股，{reason}")
+    if event.get("upcoming_ex_dividend") is True:
+        add("upcoming_ex_dividend_10d", "warning", EVENT_FLAG_PENALTIES["upcoming_ex_dividend_10d"],
+            "近 10 日除權息預告", _distribution_detail(event))
 
     etf = local_signals.get("active_etf") or {}
     sells = number(etf.get("active_sell_fund_count"))

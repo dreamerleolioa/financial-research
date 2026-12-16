@@ -108,6 +108,8 @@ export function formatRiskLabel(value: string): string {
 export type CandidateRiskBadge = { text: string; tone: "critical" | "warning" };
 
 const PENALTY_BADGES = new Map<string, CandidateRiskBadge>([
+  ["risk_attention_stock", { text: "注意股警示", tone: "warning" }],
+  ["risk_upcoming_ex_dividend", { text: "近 10 日除權息", tone: "warning" }],
   ["risk_core_operating_loss_or_revenue_slump", { text: "本業或營收警訊", tone: "critical" }],
   ["risk_lending_pressure", { text: "借券壓力偏高", tone: "warning" }],
   ["risk_market_breadth_divergence", { text: "市場廣度背離", tone: "warning" }],

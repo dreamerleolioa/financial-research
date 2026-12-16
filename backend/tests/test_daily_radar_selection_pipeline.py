@@ -128,7 +128,7 @@ def test_local_selection_reaches_prefilter_scoring_and_projection(db, prepared, 
     if snapshots:
         inputs = _manifest(db, run_id).payload["inputs"]
         assert inputs["versions"] == {
-            "scoring": "daily-radar-scoring-v3.1", "rules": "daily-radar-rules-v3.1",
+            "scoring": "daily-radar-scoring-v3.2", "rules": "daily-radar-rules-v3.2",
             "config": "daily-radar-scoring-config-v3", "selection": "quality-selection-v2",
         }
         frozen = inputs["records"]
@@ -139,13 +139,39 @@ def test_local_selection_reaches_prefilter_scoring_and_projection(db, prepared, 
     assert snapshot["ohlcv"]["close"] == 106
     assert [snapshot["indicators"][k] for k in ("support_level", "resistance_level", "ma20", "ma60")] == [
         95, 110, 101, 96]
-    assert snapshot["versions"] == {"scoring_version": "daily-radar-scoring-v3.1",
-        "rule_version": "daily-radar-rules-v3.1", "config_version": "daily-radar-scoring-config-v3"}
+    assert snapshot["versions"] == {"scoring_version": "daily-radar-scoring-v3.2",
+        "rule_version": "daily-radar-rules-v3.2", "config_version": "daily-radar-scoring-config-v3"}
     assert snapshot["selection_version"] == "quality-selection-v2"
     assert snapshot["market_context"]["regime"] == breakdown["market_context"]["details"]["regime"] == "constructive"
     assert replay["market_context"]["benchmark"]["symbol"] == "TAIEX"
     assert breakdown["relative_strength"]["freshness"] == "fresh"
     assert breakdown["relative_strength"]["relative_value"] > 0
+
+
+def test_prepared_scoring_freezes_event_risk_for_shadow_and_warning_replay(db, prepared, monkeypatch):
+    monkeypatch.setenv("DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED", "true")
+    initial = _score(db)
+    db.add_all([
+        _context(GROWTH, 0, {"disposals": [
+            dict(announce_date=str(RUN), start_date=str(RUN), end_date=str(RUN)),
+        ]}, kind="market_surveillance"),
+        _context(NEW, 0, {"attentions": [dict(notice_date=str(RUN))]}, kind="market_surveillance"),
+        _context(NEW, 0, {"events": [dict(ex_date=str(RUN))]}, kind="upcoming_ex_rights"),
+    ])
+    db.commit()
+    revised = _score(db)
+    assert revised != initial
+    candidates = {c.symbol: c for c in db.scalars(select(DailyRadarCandidate).where(
+        DailyRadarCandidate.run_id == revised))}
+    assert candidates[GROWTH].selection_status == "shadow" and candidates[GROWTH].shadow_cohort == "comparable"
+    assert [r["code"] for r in candidates[GROWTH].prefilter_reasons] == ["disposal_stock"]
+    assert candidates[NEW].selection_status == "selected"
+    replay = candidates[NEW].input_snapshot["replay_input"]
+    assert replay["record"]["selection_signals"]["event_risk"]["days_to_ex_dividend"] == 0
+    breakdown = candidates[NEW].score_breakdown
+    assert {"risk_attention_stock", "risk_upcoming_ex_dividend"} <= set(breakdown["selection_rule_codes"])
+    assert score_daily_radar_record(replay["record"], market_context=replay["market_context"],
+        prefilter_result=replay["prefilter_result"])["score_breakdown"] == breakdown
 
 
 def test_readiness_reuses_identical_inputs_and_detects_local_revisions(db, prepared, monkeypatch):

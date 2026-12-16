@@ -78,7 +78,8 @@ def test_public_snapshot_hit_and_source_change(storage):
     assert session.scalar(select(table.c.source_watermark)) == before
 
 
-def test_v2_snapshot_is_bypassed_and_v3_preserves_recent_examples(storage):
+@pytest.mark.parametrize("version", ["v2", "v3"])
+def test_legacy_snapshot_is_bypassed_and_v4_preserves_recent_examples(storage, version):
     session, client, _ = storage
     table.create(session.connection())
     add_result(session, add_candidate(session, add_run(session)))
@@ -87,7 +88,7 @@ def test_v2_snapshot_is_bypassed_and_v3_preserves_recent_examples(storage):
 
     legacy = read_observation_validation(session, **SCOPE).model_dump(mode="json")
     legacy["cohorts"][0].pop("recent_examples", None)
-    old_version = "daily-radar-validation-read-v2"
+    old_version = f"daily-radar-validation-read-{version}"
     session.execute(table.insert().values(
         snapshot_key=f"TW:{AS_OF}:90:{old_version}", market="TW", as_of_date=str(AS_OF), lookback_days=90,
         schema_version=old_version, source_watermark=snapshots.compute_validation_source_watermark(session, **SCOPE),
@@ -100,7 +101,7 @@ def test_v2_snapshot_is_bypassed_and_v3_preserves_recent_examples(storage):
     warm = snapshots.warm_validation_read_snapshots(session, as_of_date=AS_OF, lookback_days_list=[90])
     assert warm["warmed"] == [90]
     session.commit()
-    assert session.scalar(select(table.c.payload).where(table.c.schema_version == "daily-radar-validation-read-v3")) == live
+    assert session.scalar(select(table.c.payload).where(table.c.schema_version == "daily-radar-validation-read-v4")) == live
     with patch.object(snapshots, "read_observation_validation", side_effect=AssertionError("snapshot missed")):
         assert client.get("/daily-radar/validation").json() == live
 
@@ -506,3 +507,181 @@ def test_failed_warm_rolls_back_only_its_own_transaction(storage, monkeypatch, c
     assert session.scalar(select(DailyRadarRun.run_date)) == AS_OF
     assert session.scalar(select(func.count()).select_from(table)) == 0
     assert "Validation snapshot warm failed" in caplog.text
+
+
+def test_historical_stop_replay_batches_final_bars_and_leaves_saved_rows_untouched(storage):
+    from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+    from ai_stock_sentinel.db.models import TaiwanDailyBar
+    from test_daily_radar_validation_read import certify_results
+
+    session, _, engine = storage
+    TaiwanDailyBar.__table__.create(session.connection())
+    add_calendar(session)
+    run = add_run(session, count=2)
+    saved = []
+    bars = []
+    for symbol in ("2330.TW", "2331.TW"):
+        candidate = add_candidate(session, run, symbol)
+        candidate.input_snapshot = candidate.input_snapshot | {
+            "ohlcv": {"close": 100}, "indicators": {"support_level": 98}}
+        session.flush()
+        row = add_result(session, candidate, version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+        row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+            "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1,
+            "cash_dividends_excluded": 0, "corporate_action_sources": ["official_reports"],
+            "excess_return_vs_benchmark_pct": 1}
+        saved.append(row)
+        for day in (1, 2, 3, 4, 5, 8):
+            bar = TaiwanDailyBar(symbol=symbol, market="TW", trade_date=date(2026, 6, day),
+                open=100, high=104, low=97 if day == 3 else 99, close=102 if day == 8 else 100, volume=100,
+                dataset=DEFAULT_MARKET_BAR_DATASET, adjustment_mode="unadjusted", is_final=True,
+                source_provider="fixture", source_dataset="fixture")
+            session.add(bar)
+            bars.append(bar)
+    certify_results(session, saved)
+    session.commit()
+
+    def read():
+        return read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    queries = []
+    event.listen(engine, "before_cursor_execute", lambda c, cur, sql, p, ctx, many: queries.append(sql.lower()))
+    comparison = read()
+    assert len([q for q in queries if "from taiwan_daily_bars" in q]) == 1
+    stop = comparison.stop_loss_scenarios["0"].selected
+    assert stop.stop_triggered_count == 2 and stop.stop_triggered_rate == 1
+    assert stop.median_return_pct == -2
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 2
+    assert not session.dirty and all("stop_loss_simulation" not in row.outcome for row in saved)
+    # Price-only locks exclude entry cash from earned dividends. The official event
+    # still shifts the support reference, for this symbol and this window only.
+    saved[0].outcome = saved[0].outcome | {
+        "entry_date": "2026-06-02", "validation_price_evidence": {"events": [
+            {"family": "rights", "notice": "息", "effective_date": "2026-06-02", "cash_dividend": 2}]}}
+    session.commit()
+    replay = read().stop_loss_scenarios["0"].selected
+    assert replay.stop_triggered_count == 1 and replay.median_return_pct == 0
+    watermark = snapshots.compute_validation_source_watermark(session, **SCOPE)
+    bars[0].close = 101
+    bars[-1].is_final = False
+    session.commit()
+    assert snapshots.compute_validation_source_watermark(session, **SCOPE) != watermark
+    stop = read().stop_loss_scenarios["0"].selected
+    assert stop.missing_reasons == {"stop_basis_mismatch": 1, "missing_stop_simulation_bars": 1}
+    assert stop.coverage_status == "insufficient" and stop.stop_triggered_rate is None
+    saved[0].outcome = saved[0].outcome | {"cash_dividends_excluded": 2}
+    session.commit()
+    comparison = read()
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 3
+    assert comparison.stop_loss_scenarios["0"].selected.missing_reasons["missing_stop_dividend_dates"] == 1
+
+
+@pytest.mark.parametrize("dividend_day,expected", [(3, -4), (4, -4), (5, -6)])
+def test_historical_cash_replay_earns_only_through_the_gap_stop(storage, dividend_day, expected):
+    from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+    from ai_stock_sentinel.db.models import TaiwanDailyBar
+
+    session, _, _ = storage
+    TaiwanDailyBar.__table__.create(session.connection())
+    add_calendar(session)
+    candidate = add_candidate(session, add_run(session))
+    candidate.input_snapshot = candidate.input_snapshot | {
+        "ohlcv": {"close": 100}, "indicators": {"support_level": 98}}
+    session.flush()
+    row = add_result(session, candidate, version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+        "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1, "cash_dividends_excluded": 2,
+        "validation_price_evidence": {"events": [{"family": "rights", "notice": "除息",
+            "effective_date": str(date(2026, 6, dividend_day)), "cash_dividend": 2}]}}
+    for day in (1, 2, 3, 4, 5, 8):
+        # On June 3 only an ex-dividend candle trades below the original support.
+        low = 93 if day == 4 else 97 if day == dividend_day == 3 else 99
+        session.add(TaiwanDailyBar(symbol=candidate.symbol, market="TW", trade_date=date(2026, 6, day),
+            open=94 if day == 4 else 100, high=104, low=low, close=102 if day == 8 else 100, volume=100,
+            dataset=DEFAULT_MARKET_BAR_DATASET, adjustment_mode="unadjusted", is_final=True,
+            source_provider="fixture", source_dataset="fixture"))
+    session.commit()
+    comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    stop = comparison.stop_loss_scenarios["0"].selected
+    assert stop.stop_triggered_count == 1 and stop.median_return_pct == expected
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 4
+    assert "stop_loss_simulation" not in row.outcome and not session.dirty
+
+
+@pytest.mark.parametrize("excluded,dividends", [
+    (None, []), (-1, []), (0, [(3, 2)]), (0, [(2, 2)]), (3, [(2, 2), (3, 1)]),
+])
+def test_historical_stop_reconciles_legacy_cash_before_replay(storage, excluded, dividends):
+    from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+    from ai_stock_sentinel.db.models import TaiwanDailyBar
+
+    session, _, _ = storage
+    TaiwanDailyBar.__table__.create(session.connection())
+    add_calendar(session)
+    candidate = add_candidate(session, add_run(session))
+    candidate.input_snapshot = candidate.input_snapshot | {
+        "ohlcv": {"close": 100}, "indicators": {"support_level": 98}}
+    session.flush()
+    row = add_result(session, candidate, version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    events = [{"family": "rights", "notice": "息", "effective_date": str(date(2026, 6, day)),
+               "cash_dividend": cash} for day, cash in dividends]
+    row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+        "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1,
+        "corporate_action_sources": ["yfinance"], "validation_price_evidence": {"events": events}}
+    if excluded is not None:
+        row.outcome = row.outcome | {"cash_dividends_excluded": excluded}
+    for day in (1, 2, 3, 4, 5, 8):
+        session.add(TaiwanDailyBar(symbol=candidate.symbol, market="TW", trade_date=date(2026, 6, day),
+            open=100, high=104, low=96 if day == 3 else 99, close=102 if day == 8 else 100, volume=100,
+            dataset=DEFAULT_MARKET_BAR_DATASET, adjustment_mode="unadjusted", is_final=True,
+            source_provider="fixture", source_dataset="fixture"))
+    session.commit()
+    comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    stop = comparison.stop_loss_scenarios["0"].selected
+    if excluded == 3:
+        # Both dividends shift support to 95, but only the second is earned.
+        assert comparison.total_return_scenarios["0"].selected.median_return_pct == 3
+        assert stop.stop_triggered_count == 0 and stop.median_return_pct == 3
+    else:
+        assert stop.missing_reasons == {"missing_stop_dividend_dates": 1}
+        assert stop.median_return_pct is None
+    assert "stop_loss_simulation" not in row.outcome and not session.dirty
+
+
+def test_legacy_non_official_cash_reconciles_entry_and_holding_dates_without_overwriting_stop(storage):
+    session, _, _ = storage
+    add_calendar(session)
+    row = add_result(session, add_candidate(session, add_run(session)),
+                     version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+        "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1, "cash_dividends_excluded": 3,
+        "corporate_action_sources": ["yfinance"], "stop_loss_simulation": {"status": "reference_missing"},
+        "validation_price_evidence": {"events": [
+            {"family": "rights", "notice": "息", "effective_date": "2026-06-02", "cash_dividend": 2},
+            {"family": "rights", "notice": "息", "effective_date": "2026-06-03", "cash_dividend": 1}]}}
+    session.commit()
+    comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 3
+    assert comparison.stop_loss_scenarios["0"].selected.missing_reasons == {"reference_missing": 1}
+    assert "cash_dividend_in_window" not in row.outcome and not session.dirty
+
+
+@pytest.mark.parametrize("proof,reason", [
+    ({"events": [{"family": "rights", "notice": "權息", "effective_date": "2026-06-02",
+                  "cash_dividend": 2, "stock_dividend": .1}]}, "stop_basis_mismatch"),
+    ({"factors": [1.05]}, "stop_basis_mismatch"),
+    ({"rights_terms": [{"kind": "cash_rights_issue"}]}, "stop_basis_mismatch"),
+    ({"events": [{"family": "rights", "notice": "息", "effective_date": "2026-06-06",
+                  "cash_dividend": 2}]}, "missing_stop_dividend_dates"),
+])
+def test_historical_stop_rejects_non_cash_or_non_session_evidence(storage, proof, reason):
+    session, _, _ = storage
+    add_calendar(session)
+    row = add_result(session, add_candidate(session, add_run(session)),
+                     version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+        "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1, "cash_dividends_excluded": 2,
+        "cash_dividend_in_window": 0, "validation_price_evidence": proof}
+    session.commit()
+    comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    assert comparison.stop_loss_scenarios["0"].selected.missing_reasons == {reason: 1}
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 2

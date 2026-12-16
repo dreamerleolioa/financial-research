@@ -19,6 +19,9 @@ from sqlalchemy.orm import Session, selectinload
 from ai_stock_sentinel.active_etf_holdings.service import _changes_for_snapshots
 from ai_stock_sentinel.clock import TAIPEI_TZ
 from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+from ai_stock_sentinel.daily_radar.market_events import (
+    RECEIPT, RECEIPT_SYMBOLS, RIGHTS, RIGHTS_SNAPSHOT_DAYS, SURVEILLANCE, SURVEILLANCE_DAYS,
+)
 from ai_stock_sentinel.daily_radar.universe import is_daily_radar_supported_tw_stock_id
 from ai_stock_sentinel.data_sources.fundamental.normalizers import official_financial_number
 from ai_stock_sentinel.data_sources.fundamental.official_provider import _periods_are_contiguous
@@ -60,6 +63,7 @@ def build_local_selection_signals(
     fundamentals = _fundamentals(session, periods, closes, run_date, revenues)
     etfs = _active_etfs(session, normalized, run_date)
     chips = _chips(session, normalized, run_date, background_contexts_by_symbol, consumer=consumer)
+    events = _event_risks(session, normalized, run_date, consumer=consumer)
     if avwap_contexts_by_symbol is None:
         avwap_contexts_by_symbol = read_phase1_avwap_contexts_for_daily_radar(
             session, symbols=normalized, data_date=run_date,
@@ -72,6 +76,7 @@ def build_local_selection_signals(
             "fundamental": fundamentals[symbol],
             "active_etf": etfs[symbol],
             "chip": chips[symbol],
+            "event_risk": events[symbol],
             "avwap": _avwap(avwaps.get(symbol, {}), run_date),
             "peer_strength": peers[symbol],
         }
@@ -149,6 +154,133 @@ class _MonthlyRevenue:
 
 def _applies_to_consumer(consumers: Any, consumer: str) -> bool:
     return isinstance(consumers, list) and bool({consumer, "*"}.intersection(consumers))
+
+
+def _event_contexts(session: Session, symbols: list[str], run_date: date, consumer: str):
+    row = SharedBackgroundContext
+    surveillance_since = run_date - timedelta(days=SURVEILLANCE_DAYS)
+    rights_since = run_date - timedelta(days=RIGHTS_SNAPSHOT_DAYS)
+    statement = (
+        select(row.symbol, row.context_type, row.as_of_date, row.payload, row.applicable_consumers, row.source)
+        .where(
+            row.symbol.in_([*symbols, *RECEIPT_SYMBOLS.values()]), row.freshness == "fresh",
+            row.as_of_date <= run_date,
+            (row.context_type.in_([SURVEILLANCE, RECEIPT]) & (row.as_of_date >= surveillance_since))
+            | ((row.context_type == RIGHTS) & (row.as_of_date >= rights_since)),
+        )
+        # Read all market receipts first, then stream symbol snapshots newest first.
+        .order_by((row.context_type == RECEIPT).desc(), row.as_of_date.desc(), row.updated_at.desc(), row.id.desc())
+        .execution_options(yield_per=500)
+    )
+    for symbol, kind, day, payload, consumers, source in session.execute(statement):
+        if not _applies_to_consumer(consumers, consumer) or not isinstance(payload, Mapping):
+            continue
+        dates = payload.get("data_dates", [])
+        if not isinstance(dates, list) or any((_date(item) or date.max) > day for item in dates):
+            continue
+        yield symbol, kind, day, payload, source
+
+
+def _event_rows(payload: Mapping, key: str):
+    rows = payload.get(key)
+    if isinstance(rows, list):
+        yield from (row for row in rows if isinstance(row, Mapping))
+
+
+def _nearest_distribution(payload: Mapping, run_date: date) -> tuple[date | None, Mapping]:
+    nearest, rights = None, {}
+    for event in _event_rows(payload, "events"):
+        ex_date = _date(event.get("ex_date"))
+        if ex_date and 0 <= (ex_date - run_date).days <= 10 and (not nearest or ex_date < nearest):
+            nearest, rights = ex_date, event
+    return nearest, rights
+
+
+def _event_risks(session: Session, symbols: list[str], run_date: date, *, consumer: str) -> dict[str, dict]:
+    rights_since = run_date - timedelta(days=RIGHTS_SNAPSHOT_DAYS)
+    disposal_dates, attention_dates = {}, {}
+    direct_dates = {}
+    rights_dates = {}
+    latest_rights = {}
+    observed = set()
+    disposals, attentions = {}, {}
+    for symbol, kind, day, payload, source in _event_contexts(session, symbols, run_date, consumer):
+        if kind == RECEIPT:
+            datasets = payload.get("datasets")
+            if not isinstance(datasets, list) or not all(isinstance(item, str) for item in datasets):
+                continue
+            if "disposals" in datasets:
+                disposal_dates.setdefault(symbol, day)
+            if "attentions" in datasets:
+                attention_dates.setdefault(symbol, day)
+            if "events" in datasets and day >= rights_since:
+                rights_dates.setdefault(symbol, day)
+            continue
+        if kind == RIGHTS:
+            latest_rights.setdefault(symbol, (day, payload))
+            continue
+        observed.add(symbol)
+        receipt = RECEIPT_SYMBOLS.get(symbol.partition(".")[2])
+        # Only a complete report clears earlier evidence. Later partial reports
+        # can add notices without retracting the last complete report.
+        selected = {}
+        for key, dates in (("disposals", disposal_dates), ("attentions", attention_dates)):
+            latest = dates.get(receipt)
+            if latest is not None:
+                include = day >= latest
+            else:
+                include = (key in payload and (not source or key in source)
+                           and direct_dates.setdefault((symbol, key), day) == day)
+            if include:
+                selected[key] = payload.get(key)
+        for event in _event_rows(selected, "disposals"):
+            announce = _date(event.get("announce_date"))
+            start, end = _date(event.get("start_date")), _date(event.get("end_date"))
+            if not announce or announce > day or not start or not end or end < start:
+                continue
+            active = start <= run_date <= end
+            if not active and not (announce == run_date and 0 <= (start - run_date).days <= 5):
+                continue
+            rank = (active, announce)
+            if symbol not in disposals or rank > disposals[symbol][0]:
+                disposals[symbol] = (rank, event)
+        for event in _event_rows(selected, "attentions"):
+            notice = _date(event.get("notice_date"))
+            if not notice or notice > day or (run_date - notice).days > 5:
+                continue
+            if symbol not in attentions or notice > attentions[symbol][0]:
+                attentions[symbol] = (notice, event)
+
+    result = {}
+    for symbol in symbols:
+        receipt = RECEIPT_SYMBOLS.get(symbol.partition(".")[2])
+        fresh = symbol in observed or receipt in disposal_dates or receipt in attention_dates or receipt in rights_dates
+        nearest, rights = None, {}
+        if symbol in latest_rights:
+            day, payload = latest_rights[symbol]
+            # A newer complete market list may have withdrawn this forecast.
+            if day >= rights_dates.get(receipt, day):
+                fresh = True
+                nearest, rights = _nearest_distribution(payload, run_date)
+        disposal_status = None
+        disposal = {}
+        if symbol in disposals:
+            (active, _), disposal = disposals[symbol]
+            disposal_status = "active" if active else "upcoming"
+        attention = attentions[symbol][1] if symbol in attentions else {}
+        result[symbol] = {
+            "freshness": "fresh" if fresh else "missing",
+            "is_disposal": symbol in disposals, "disposal_status": disposal_status,
+            "disposal_start_date": disposal.get("start_date"), "disposal_end_date": disposal.get("end_date"),
+            "disposal_measures": disposal.get("measures"), "disposal_reason": disposal.get("reason"),
+            "is_attention": symbol in attentions, "attention_date": attention.get("notice_date"),
+            "attention_reason": attention.get("reason"), "attention_count": attention.get("count"),
+            "upcoming_ex_dividend": nearest is not None, "ex_dividend_date": nearest.isoformat() if nearest else None,
+            "days_to_ex_dividend": (nearest - run_date).days if nearest else None,
+            "rights_type": rights.get("rights_type"), "cash_dividend_per_share": rights.get("cash_dividend_per_share"),
+            "stock_dividend_ratio": rights.get("stock_dividend_ratio"),
+        }
+    return result
 
 
 def _latest_monthly_revenue(

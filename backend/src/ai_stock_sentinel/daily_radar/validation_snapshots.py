@@ -9,6 +9,7 @@ from sqlalchemy import BigInteger, Text, case, cast, func, inspect, literal_colu
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
+from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
 from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
 from ai_stock_sentinel.daily_radar.schemas import DailyRadarValidationResponse
@@ -17,11 +18,11 @@ from ai_stock_sentinel.daily_radar.validation_read import read_observation_valid
 from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
 from ai_stock_sentinel.db.models import (
     DailyRadarCandidate as Candidate, DailyRadarForwardValidationResult as Result,
-    DailyRadarPreparedRun as Prepared, DailyRadarRun as Run, RadarWorkItem as Work,
+    DailyRadarPreparedRun as Prepared, DailyRadarRun as Run, RadarWorkItem as Work, TaiwanDailyBar as Bar,
     daily_radar_validation_read_snapshots as snapshots,
 )
 
-VALIDATION_READ_SNAPSHOT_SCHEMA_VERSION = "daily-radar-validation-read-v3"
+VALIDATION_READ_SNAPSHOT_SCHEMA_VERSION = "daily-radar-validation-read-v4"
 DEFAULT_WARM_LOOKBACK_DAYS = (90, 180, 365, 1095)
 _cache: OrderedDict[tuple, DailyRadarValidationResponse] = OrderedDict()
 _cache_lock = Lock()
@@ -67,6 +68,15 @@ def compute_validation_source_watermark(session: Session, *, market: str, as_of_
             Result.validation_version.in_((FORWARD_VALIDATION_VERSION, RESEARCH_VALIDATION_VERSION)),
             Result.candidate_id.in_(window_candidate_ids)),
     ]
+    if inspector.has_table(Bar.__tablename__):
+        # A newly finalized or corrected local candle can change legacy stop coverage.
+        symbols = select(Candidate.symbol).join(Result, Result.candidate_id == Candidate.id).where(
+            Candidate.run_id.in_(window_run_ids), Result.validation_version == RESEARCH_VALIDATION_VERSION,
+            Result.status == "validated", Result.target_date <= as_of_date)
+        parts.append(aggregate(Bar, func.max(Bar.fetched_at), func.sum(Bar.open), func.sum(Bar.low),
+                               func.sum(Bar.close)).where(
+            Bar.symbol.in_(symbols), Bar.trade_date.between(start, as_of_date),
+            Bar.dataset == DEFAULT_MARKET_BAR_DATASET, Bar.adjustment_mode == "unadjusted", Bar.is_final.is_(True)))
     if inspector.has_table(Prepared.__tablename__):
         # The live reader uses the TW calendar even for a different market filter.
         calendar = Prepared.step_statuses["validation-calendar"]

@@ -9,6 +9,7 @@ from threading import Event, Lock, Thread
 from types import ModuleType
 
 import pytest
+import yaml
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, event, select
@@ -1172,6 +1173,7 @@ def test_daily_radar_workflow_splits_data_fetching_steps_by_taipei_schedule() ->
     context = workflow.with_name('daily-radar-context.yml').read_text()
     validation = workflow.with_name('daily-radar-validation.yml').read_text()
     assert "GitHub cron uses UTC. Taiwan time = UTC+8." in text
+    assert 'cron: "45 8 * * 1-5"' in text  # 16:45 TWT early radar flash
     assert 'cron: "0 10 * * 1-5"' in text  # 18:00 TWT prepare universe
     assert 'cron: "45 9 * * 1-5"' in text  # 17:45 TWT market bar archive
     assert 'cron: "0 11 * * 1-5"' in text  # 19:00 TWT AVWAP
@@ -1191,7 +1193,16 @@ def test_daily_radar_workflow_splits_data_fetching_steps_by_taipei_schedule() ->
     assert "resolve_daily_radar_run_date.py" in context
     assert "/internal/daily-radar/market-session" in context
     assert 'market_open == \'true\'' in text
-    assert text.count("needs: resolve-run-context") == 15
+    assert text.count("needs: resolve-run-context") == 14
+    jobs = yaml.load(text, Loader=yaml.BaseLoader)["jobs"]
+    for name, job in jobs.items():
+        # Manual forward validation passes inputs.run_date directly to its own workflow.
+        if name in {"resolve-run-context", "run-forward-validation"}:
+            continue
+        needs = job["needs"]
+        if isinstance(needs, str):
+            needs = [needs]
+        assert "resolve-run-context" in needs, name
     assert "/internal/daily-radar/refresh-institutional-flows" in text
     assert "/internal/daily-radar/refresh-market-bars" in text
     assert "market_bar_start_date" in text

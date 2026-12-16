@@ -191,6 +191,10 @@ RULE_REGISTRY: Final[dict[str, RuleRegistryEntry]] = {
                          "fundamental_signals", "risk_modifier", first_version="daily-radar-rules-v3.1"),
         _selection_entry("risk_lending_pressure", "借券壓力偏高且收盤仍低於壓力區。", "major_holders_and_lending", "risk_modifier"),
         _selection_entry("risk_active_etf_exit", "主動式 ETF 同步減持風險。", "active_etf_consensus", "risk_modifier"),
+        _selection_entry("risk_attention_stock", "近期列為注意有價證券，留意異常波動。",
+                         "event_risk", "risk_modifier", first_version="daily-radar-rules-v3.2"),
+        _selection_entry("risk_upcoming_ex_dividend", "近 10 日內預定除權息，留意跳空與稅費。",
+                         "event_risk", "risk_modifier", first_version="daily-radar-rules-v3.2"),
         _entry("news_sentiment_context", "新聞情緒目前僅作背景脈絡。", "context_only", "daily_radar.explanations", "insufficient_sample", ablation_group="news_sentiment"),
         _entry("fundamental_valuation_context", "基本面估值目前僅作背景脈絡。", "context_only", "daily_radar.explanations", "insufficient_sample", ablation_group="fundamental_valuation"),
     ]

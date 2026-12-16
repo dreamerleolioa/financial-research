@@ -1473,7 +1473,7 @@ def test_calibration_notification_payload(notify, discord_server, monkeypatch, s
             f"⚠️ [Daily Radar] {month or '（未解析月份）'} 月度校準報表執行失敗，"
             f"請至 GitHub Actions 檢視並補跑：{_RUN_URL}"
         )
-    assert payload == {"content": expected}
+    assert payload == {"username": "📊 月度校準報表", "content": expected}
 
 
 @pytest.mark.parametrize("url", [None, "", "  "])

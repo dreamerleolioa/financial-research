@@ -346,3 +346,79 @@ test("Missing quotes stay unknown and a flat price range has labels only", async
   await expect(priceMap.locator("[aria-hidden=true]")).toHaveCount(0);
   await expect(priceMap).not.toContainText(/123|NaN|Infinity/);
 });
+
+const earlyFlash = {
+  status: "completed", market: "TW", run_date: radarRun.run_date, formal_published: false,
+  market_overview: { TW: { above_ma20: 6, total: 10, pct_above_ma20: .6 },
+    TWO: { above_ma20: 3, total: 10, pct_above_ma20: .3 } },
+  candidates: [
+    { symbol: "2330.TW", name: "台積電", primary_bucket: "support_retest",
+      early_score: 83, close: 1080, ma20: 1055, consecutive_buy_days: 3, institutional_net_shares: 31000,
+      warnings: ["注意股警示", "近 4 日除權息", "unmapped_warning"] },
+    { symbol: "2317.TW", name: "鴻海", primary_bucket: "support_retest",
+      early_score: 75, close: 101, ma20: 104, prior_low_20d: 99, consecutive_buy_days: 3,
+      institutional_net_shares: -20000, foreign_buy_days: 3, investment_trust_buy_days: 0, warnings: [] },
+  ],
+};
+
+test("Early radar remains useful before any formal run, even at 320px", async ({ page }) => {
+  await authenticate(page);
+  await installApiMocks(page, { earlyFlash });
+  await page.setViewportSize({ width: 320, height: 830 });
+  await page.goto("/daily-radar");
+  const card = page.getByTestId("early-flash-card");
+  await expect(card.getByRole("heading", { level: 2 })).toHaveText("16:45 法人＋量價初版快報（待 21:30 融資覆核定版）");
+  for (const text of ["60.0%", "30.0%", "支撐回測", "83", "1080", "1055", "連買 3 日", "31,000", "注意股警示", "近 4 日除權息"]) {
+    await expect(card).toContainText(text);
+  }
+  await expect(card).not.toContainText("unmapped_warning");
+  const positive = card.getByRole("link", { name: /2330\.TW/ });
+  await expect(positive).toContainText("法人淨買超 31,000 股 · 法人連買 3 日");
+  await expect(positive).toContainText("MA20 防守位 1055");
+  const retest = card.getByRole("link", { name: /2317\.TW/ });
+  await expect(retest).toContainText("收盤 101 · 前低防守位 99");
+  await expect(retest).toContainText("法人淨賣超 20,000 股 · 外資連買 3 日");
+  await expect(retest).not.toContainText(/淨買超|法人連買|投信連買|MA20 防守位/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await positive.click();
+  await expect(page).toHaveURL(/\/analyze\?symbol=2330\.TW$/);
+});
+
+test("Published radar shows official warnings and collapses the same-day evening review", async ({ page }) => {
+  await authenticate(page);
+  const base = radarRun.candidates[0];
+  const selection = { symbol: "2330.TW", name: "台積電", formal_rank: 1, formal_score: 88, margin_crowding: false };
+  await installApiMocks(page, {
+    dailyRadar: { ...radarRun, candidates: [{ ...base, score_breakdown: {
+      ...base.score_breakdown, risk_penalties: [{ rule_code: "risk_attention_stock" }, { rule_code: "risk_upcoming_ex_dividend" }],
+    } }] },
+    earlyFlash: { ...earlyFlash, formal_published: true, evening_review: {
+      retained: [selection], dropped: [{ symbol: "2317.TW", name: "鴻海", reason: "融資偏擁擠剔除" },
+        { symbol: "2308.TW", name: "台達電", reason: "初篩未過" }],
+      newly_promoted: [{ ...selection, symbol: "2454.TW", name: "聯發科", formal_rank: 2 }],
+    } },
+  });
+  await page.goto("/daily-radar");
+  const row = page.locator('[data-daily-radar-candidate="2330.TW"]');
+  await expect(row).toContainText("注意股警示");
+  await expect(row).toContainText("近 10 日除權息");
+  await expect(row).not.toContainText(/risk_attention_stock|risk_upcoming_ex_dividend/);
+  const card = page.getByTestId("early-flash-card");
+  await expect(card.getByText("融資偏擁擠剔除", { exact: false })).toBeHidden();
+  await card.getByText("查看今日 16:45 初版快報與 21:30 融資覆核差異").click();
+  for (const text of ["通過覆核續留", "融資偏擁擠剔除", "初篩未過", "晚間新進 Top 5", "聯發科"]) {
+    await expect(card.getByText(text, { exact: false }).first()).toBeVisible();
+  }
+  await page.setViewportSize({ width: 320, height: 830 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+test("Evening differences never attach to another formal date", async ({ page }) => {
+  await authenticate(page);
+  await installApiMocks(page, { dailyRadar: radarRun, earlyFlash: {
+    ...earlyFlash, formal_published: true, run_date: "2026-07-15",
+  } });
+  await page.goto("/daily-radar");
+  await expect(page.getByRole("heading", { name: "候選觀察清單" })).toBeVisible();
+  await expect(page.getByTestId("early-flash-card")).toHaveCount(0);
+});

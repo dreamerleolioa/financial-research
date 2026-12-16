@@ -260,7 +260,7 @@ def test_api_combines_all_reasons_and_batches_wave_one_signals(db, client, monke
 
 @pytest.mark.parametrize("missing", [None, "ma20", "avwap", "support", "flow", "signals"])
 def test_watch_requires_all_checks_and_digest_distinguishes_gaps(db, monkeypatch, missing):
-    from ai_stock_sentinel.daily_radar.discord_digest import build_sentinel_digest
+    from ai_stock_sentinel.daily_radar.discord_digest import build_sentinel_digest, build_sentinel_digest_payload
     from ai_stock_sentinel.sentinel import evaluator
 
     db.add_all(bar(i) for i in range(19 if missing == "ma20" else 20))
@@ -275,6 +275,12 @@ def test_watch_requires_all_checks_and_digest_distinguishes_gaps(db, monkeypatch
     assert item["alerts"] == []
     assert item["status"] == ("data_gap" if missing else "watch")
     content = build_sentinel_digest(db, run_date=DAY, owner_symbols=[SYMBOL])
+    payload = build_sentinel_digest_payload(db, run_date=DAY, owner_symbols=[SYMBOL])
+    assert payload["username"] == "🚨 釘選哨兵警報"
+    card, = payload["embeds"]
+    assert card["color"] == 0x10B981 and "追蹤 1 檔｜觸發 0 檔" in card["title"]
+    assert card["fields"][0]["value"] in content
+    assert (SYMBOL in card.get("description", "")) == bool(missing)
     assert "均守住" not in content
     if missing:
         assert "今日釘選 1 檔皆有核心盤後資料待補，尚未完成防守檢查。" in content
@@ -299,6 +305,27 @@ def test_optional_signal_query_failure_keeps_prices_and_session_usable(db, monke
     assert item["close"] == 100 and item["status"] == "alert"
     assert [alert["code"] for alert in item["alerts"]] == ["below_ma20"]
     assert db.scalar(select(TaiwanDailyBar.symbol)) == SYMBOL
+
+
+@pytest.mark.parametrize("disposal", [False, True])
+def test_official_event_alerts_share_local_flags_and_prioritize_disposal(db, disposal):
+    for kind, payload in [
+        ("market_surveillance", {
+            "disposals": [dict(announce_date=str(DAY), start_date=str(DAY), end_date=str(DAY))] if disposal else [],
+            "attentions": [dict(notice_date=str(DAY), reason="波動")],
+        }),
+        ("upcoming_ex_rights", {"events": [dict(ex_date=str(DAY), rights_type="息")]}),
+    ]:
+        db.add(SharedBackgroundContext(
+            symbol=SYMBOL, context_type=kind, applicable_consumers=["*"], as_of_date=DAY,
+            freshness="fresh", source={}, replay_key=kind, payload=payload,
+        ))
+    item = evaluate(db)
+    assert item["status"] == "alert"
+    assert [(alert["code"], alert["severity"]) for alert in item["alerts"]] == [
+        ("red_flag_disposal_stock", "critical") if disposal else ("red_flag_attention_stock", "warning"),
+        ("red_flag_upcoming_ex_dividend_10d", "warning"),
+    ]
 
 
 def test_local_revenue_veto_takes_precedence_over_missing_close(db):

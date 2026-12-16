@@ -41,6 +41,7 @@ from ai_stock_sentinel.daily_radar.institutional_universe_provider import (
 from ai_stock_sentinel.daily_radar.market_bar_provider import OfficialTaiwanMarketBarProvider, OfficialMarketBarProviderError
 from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
 from ai_stock_sentinel.daily_radar.market_bar_service import refresh_taiwan_market_bars
+from ai_stock_sentinel.daily_radar.market_events import collect_market_events, persist_market_events
 from ai_stock_sentinel.daily_radar.market_context import (
     MarketIndexContextProvider,
     market_context_refresh_error,
@@ -78,6 +79,8 @@ from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarInstitutionalFlowsRefreshResponse,
     DailyRadarMarketBarsRefreshRequest,
     DailyRadarMarketBarsRefreshResponse,
+    DailyRadarMarketEventsRefreshRequest,
+    DailyRadarMarketEventsRefreshResponse,
     DailyRadarPreparedRunRequest,
     DailyRadarPreparedRunResponse,
     DailyRadarRefreshStepRequest,
@@ -101,6 +104,29 @@ router = APIRouter()
 
 
 logger = logging.getLogger(__name__)
+
+
+@router.post(
+    "/internal/daily-radar/refresh-market-events",
+    response_model=DailyRadarMarketEventsRefreshResponse,
+    dependencies=[Depends(require_daily_radar_internal_auth)],
+)
+def refresh_market_events_endpoint(
+    payload: DailyRadarMarketEventsRefreshRequest | None = None,
+    db: Session = Depends(get_db),
+) -> DailyRadarMarketEventsRefreshResponse:
+    request = payload or DailyRadarMarketEventsRefreshRequest()
+    today = dependencies._backend_today()
+    run_date = request.run_date or today
+    db.rollback()
+    batch = collect_market_events(run_date=run_date, observed_date=today)
+    try:
+        result = DailyRadarMarketEventsRefreshResponse(**persist_market_events(db, batch))
+        db.commit()
+        return result
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.post(

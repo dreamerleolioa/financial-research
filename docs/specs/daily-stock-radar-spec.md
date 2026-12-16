@@ -189,7 +189,7 @@ Bucket 判定需可重現。同一標的若同時命中多個 bucket，primary b
 
 ## 7. 評分模型
 
-Stage 2 使用 `daily-radar-scoring-v3.1`、`daily-radar-rules-v3.1`、`daily-radar-scoring-config-v3` 與 `quality-selection-v2`。前瞻驗證依這四個版本分組，同一檔股票在 v3.0 與 v3.1 的首次入選分開統計。
+Stage 2 使用 `daily-radar-scoring-v3.2`、`daily-radar-rules-v3.2`、`daily-radar-scoring-config-v3` 與 `quality-selection-v2`。前瞻驗證依這四個版本分組，同一檔股票在 v3.0 與 v3.1 的首次入選分開統計。
 
 - 以 ATR% 或布林帶寬的 60 日低分位配合收盤回升與放量突破，另看 MACD 柱狀體及 MA20 斜率、有效 AVWAP 支撐。分位優先取 `technical_profile.temporal_evidence`，缺值時讀 `indicators`，兩者皆缺就不加分。
 - 交叉確認納入獲利成長、主動式 ETF 建倉共識，以及本地 20 日報酬相對同市場和產業的強弱。產業至少需 3 檔有效樣本，台股大盤相對強度基準仍為 `TAIEX`。高估且短線乖離擴大、ETF 同步撤出、大戶持股分散或借券壓力高且未突破壓力區會扣分。
@@ -470,8 +470,8 @@ Daily Radar 以現有 FastAPI 為後端基礎，並與既有端點共存。
       "risk_labels": ["market_weakness"],
       "repeat_status": "new",
       "explanation": "量價轉強觀察...",
-      "scoring_version": "daily-radar-scoring-v3.1",
-      "rule_version": "daily-radar-rules-v3.1",
+      "scoring_version": "daily-radar-scoring-v3.2",
+      "rule_version": "daily-radar-rules-v3.2",
       "bucket_scores": {},
       "score_breakdown": {
         "relative_strength": {
@@ -569,7 +569,7 @@ Wave 2 在候選清單及明細抽屜提供一鍵釘選與移除。每人最多 
 
 Wave 1 的 `StockStructureChart` 位於抽屜價位座標條下方。目前 `input_snapshot.replay_input.record.price_history` 只存日期與收盤價，抽屜依既有快照顯示歷史收盤折線。資料足夠時疊加 MA20／60、`phase1_avwap_context` 中新鮮可用的 AVWAP 與 `indicators` 的支撐壓力線。少於兩筆有效日線時保留關鍵價位文字。只有快照提供完整開高低收時才畫日 K，缺量的日期不補零。使用者可前往單股完整分析查看日 K 與量能。
 
-單股分析的 `STRATEGY_VERSION = "3.0.0"`、`position_risk_plan`、`red_flags`、`technical_indicators.chart_bars` 與 `redTeamPrompt` 複製功能由 `/analyze` 提供。開啟雷達抽屜只讀此次候選快照，不另查單股分析，也不改動雷達評分版本。
+Wave 3 單股分析將 `STRATEGY_VERSION = "3.0.0"` 升為 `STRATEGY_VERSION = "3.1.0"`。`position_risk_plan`、`red_flags`、`technical_indicators.chart_bars` 與 `redTeamPrompt` 複製功能由 `/analyze` 提供。開啟雷達抽屜只讀此次候選快照，不另查單股分析，也不改動雷達評分版本。
 
 1. 保留後端排序及 bucket 篩選。列表與抽屜研究卡直接顯示四捨五入的綜合評分，主列不顯示 `bucket_scores` 子分數或規則代碼。
 2. 高風險標籤需在列表直接可見，不能只藏在詳情。
@@ -590,7 +590,10 @@ Wave 1 的 `StockStructureChart` 位於抽屜價位座標條下方。目前 `inp
 1. 台股收盤且資料源更新後，GitHub Actions 以 cron 觸發。
 2. Scheduled run 用 Actions run API 的原始 `created_at` 回推 `github.event.schedule` 對應的 UTC cron slot，得到不受啟動延遲或 Re-run 時間影響的 immutable `run_date`。手動執行可指定 `run_date`，未指定時則使用原始 `created_at` 對應的台北日期，保證 Re-run 不改日。
 3. Workflow 一般 step 先呼叫 `/internal/daily-radar/market-session`。週末、國定假日、颱風停市等明確 closed 結果會讓 scheduled pipeline 與一般手動 step skip；provider 異常或無法判斷時 fail closed。手動 `refresh-market-bars`、`backfill-institutional-flows` 與唯讀 `replay-institutional-universe` 是 maintenance exceptions，可在目前 `run_date` 休市時依明確歷史日期執行；replay 的完整 JSON response 以 14 日 GitHub artifact 保存，即使 calibration gate 因資料不足失敗仍可下載診斷。
-4. 開市時 Action 才以分段 schedule 呼叫正式後端 internal endpoints，所有 step 都明確傳入同一個 intended `run_date`。排程為 17:30 `refresh-institutional-flows`、17:45 `refresh-market-bars`、18:00 `prepare-universe`、19:00 `refresh-avwap`、20:00 `refresh-lending`。21:30 `refresh-full-margin` 成功後由 `evening-close-and-publish` 接續 `refresh-ohlcv` → `refresh-managed-raw-data`（失敗仍繼續）→ `refresh-market-context` → `run-scoring` → 發布就緒檢查。另保留 22:30 `refresh-raw-data`、23:30 `refresh-market-context` 與隔日 00:30 `run-scoring` 作為補跑。
+4. Wave 3 在開市日 16:45 嘗試初版快報，同一交易日的上市與上櫃法人、最終行情必須齊備。17:45 補位先等傳統模式的 `refresh-market-bars` 或 durable 模式的 `durable-radar` 結束，再檢查雙市場歸檔是否齊備。初版 Discord 收據獨立去重。初版不建立 `DailyRadarRun` 或 `DailyRadarPreparedRun`，不列入正式就緒檢查、歷史排名或驗證。21:30 融資覆核發布後，以初版前五檔對照正式入池名單並列出退榜原因與新進前五檔。
+   - 16:45 由初版快報先刷新一次市場事件，21:30 由獨立工作刷新。上市、上櫃的處置及注意公告各自採用最近一次成功的 35 日區間報表。完整更新後，撤回或更正立即生效。單一來源失敗時，只有該來源沿用有效期內的舊證據。除權息預告只提供當下清單，重刷其他日期時跳過兩個預告來源，保留原日快照與成功收據。
+   - 處置股由 `disposal_stock` 排除，單股分析降為觀望且部位為 0%，哨兵顯示嚴重警報。注意股與近 10 個日曆日除權息預告屬警示，雷達分別以 `risk_attention_stock`、`risk_upcoming_ex_dividend` 扣 4、3 分。預告不作為已實現股息。
+   - 開市時 Action 才以分段 schedule 呼叫正式後端 internal endpoints，所有 step 都明確傳入同一個 intended `run_date`。排程為 17:30 `refresh-institutional-flows`、17:45 `refresh-market-bars`、18:00 `prepare-universe`、19:00 `refresh-avwap`、20:00 `refresh-lending`。21:30 `refresh-full-margin` 成功後由 `evening-close-and-publish` 接續 `refresh-ohlcv` → `refresh-managed-raw-data`（失敗仍繼續）→ `refresh-market-context` → `run-scoring` → 發布就緒檢查。另保留 22:30 `refresh-raw-data`、23:30 `refresh-market-context` 與隔日 00:30 `run-scoring` 作為補跑。
 5. 核心刷新步驟共用 `daily_radar_prepared_runs` 中的選股結果，不得重選。AVWAP 快照限支援的上市、上櫃股票，只保存市場證據。
    - Wave 2 的 `phase1_avwap` 在 `refresh-avwap` 與佇列的 AVWAP 工作合併所有活躍、未刪除帳號的台股釘選。額外標的缺資料不阻擋雷達發布，也不擴大借券、融資融券或評分範圍。`/analyze` 僅額外讀取本人釘選的快照。
 6. `run-scoring` 只讀 DB cache/snapshot；若 institutional-flow archive、lending、full-margin、OHLCV、market context 任一步未完成，回 `409` 並拒絕發佈 candidate。AVWAP 是 optional evidence step，失敗時不阻塞 scoring，但 `phase1_avwap_context` 必須保留 `freshness = missing` 與具體 `missing_reason`。
@@ -686,12 +689,17 @@ GET 會依市場、查詢日、樣本期間、回應版本及來源資料指紋�
 
 ### 12.4 次日開盤候選池研究
 
-驗證頁提供「次日開盤起算（價格報酬）」及「訊號日收盤起算（歷史口徑）」切換。新 API 的研究欄位可用時預設次日開盤；舊 API 沒有研究欄位時繼續顯示歷史比較。樣本期間可選最近 90／180／365／1095 個日曆天。查看、切換與重新整理只讀已保存結果，不觸發正式環境補算。
+驗證頁提供「次日開盤起算」及「訊號日收盤起算（歷史口徑）」切換。新 API 的研究欄位可用時預設次日開盤；舊 API 沒有研究欄位時繼續顯示歷史比較。樣本期間可選最近 90／180／365／1095 個日曆天。查看、切換與重新整理只讀已保存結果，不觸發正式環境補算。
 
 - 新結果以 `daily-radar-next-open-price-v2` 保存；既有 candidate／window／validation_version 唯一鍵足以隔離兩種口徑，兩種 outcome 共用既有資料表，不覆寫 signal_close 的 `daily-radar-forward-validation-v2`，也不變更 scoring、選股名額、排序或月度 5／10／20 日治理 gate。
-- 起點為訊號後第一個基準交易日真實開盤，終點為訊號後第 N 個交易日收盤。股票與基準使用同一起訖日，均明確請求 `auto_adjust=False` 的 OHLC；不使用入選 technical snapshot，不加入現金股息。資料來源與口徑、起訖價格／日期及成本模型隨 outcome 保存。
+- 起點為訊號後第一個基準交易日真實開盤，終點為訊號後第 N 個交易日收盤。股票與基準使用同一起訖日，均明確請求 `auto_adjust=False` 的 OHLC；純價格報酬不使用入選 technical snapshot，也不加入現金股息。資料來源與口徑、起訖價格／日期及成本模型隨 outcome 保存。
 - 已準備的 benchmark calendar 完整涵蓋時，以日期作為獨立交易日證據，缺 benchmark session 不得把終點順延；無完整 reference 時使用 provider 的 index calendar。開盤缺值、OHLC 衝突／無效、價格口徑或 corporate-action evidence 不明皆保留缺資料原因；不以收盤補開盤。期間含拆併股時暫不比較。未滿期不寫入失敗 outcome；行情年代明顯不足時保留 missing reason，不能冒充未滿期。
-- 固定總成本情境為 0／0.5／1 **個百分點**：每筆股票價格報酬與超額報酬扣除相同假設成本，基準維持未扣成本的價格報酬。成本情境並非個人費率、稅率、實際滑價或成交績效。公司股息未納入，因此此頁不是總報酬研究。
+- 固定總成本情境為 0／0.5／1 **個百分點**：每筆股票價格報酬與超額報酬扣除相同假設成本，基準維持未扣成本的價格報酬。成本情境並非個人費率、稅率、實際滑價或成交績效。三種口徑各自統計有效樣本、覆蓋率及配對信賴區間。
+- 純價格持有到期沿用 `cost_scenarios`。含現金股息總報酬 `total_return_scenarios` 將進場次日至期末已驗證的現金股息 `cash_dividend_in_window` 加到期末收盤價，再減進場價、除以進場價。所有來源一律排除進場當日股息，原欄位 `cash_dividends_excluded` 的計算維持不變。持有到期兩組都按盤中低價計算價格回撤。
+- 觸及防守停損對照 `stop_loss_scenarios` 的支撐價須介於 0 與訊號日收盤價之間。必須有訊號日未還原行情或保存的未還原收盤價錨點，與候選收盤價差不得超過 0.005。缺少錨點、尺度不符，或進場日至期末有配股、除權、混合除權息等無法用現金平移的事件時，僅停損對照列為 `stop_basis_mismatch`。
+- 防守位從進場日起隨純現金除息下調，從進場次日起累計股息。開盤觸及或跌破按開盤價退場，盤中觸及按平移後的防守位退場，其餘持有至期末。股息計至退場當日，退場後不累計股息或跌幅，回撤計入已取得股息。超額報酬仍與完整窗口的大盤價格報酬比較。
+- 舊 `validated` 樣本缺含息結果時，優先採用 `cash_dividend_in_window` 或可核對的已鎖定股息明細。只有排除金額為零或來源全為 `official_reports` 時才直接採用 `cash_dividends_excluded`。正股息無法區分進場日與持有期時，含息組列為 `missing_total_return_dividend_dates`。
+- 停損回放先核對交易日曆、訊號日與窗口內全部本地未還原定版行情，依 `validation_price_evidence.events` 逐日套用純現金除息。進場日股息只平移防守位。事件日期不在窗口交易日內，或非零排除金額與進場後股息合計不符，列為 `missing_stop_dividend_dates`。缺行情列為 `missing_stop_simulation_bars`，缺支撐列為 `reference_missing`。回放不改寫已保存結果。
 - 對全部入池、每日前 3／5 檔、可比較未入選組別，按原始固定每日排名統計。顯示報酬／超額報酬中位數、超越基準比例、期間最深跌幅及跌幅中位數；跌幅相對次日開盤價，涵蓋窗口內盤中低點，最高為 0，不稱為峰值到谷值的最大回撤。最差 10% 平均報酬至少需 10 筆有效樣本，取 `ceil(n * 0.1)` 筆。缺資料不改為零，也不遞補缺結果的前順位。
 - 表格上方列出全部入池的有效覆蓋率、完整度、未滿期／事件排除／異常缺漏數及可信度區塊進度。各組依第 12.2 節同一口徑計算，合法市場事件單獨排除。排名與基準可比較時，`complete` 和 `partial`（≥85%）揭露描述統計，部分樣本同時標上覆蓋率。跌幅另需足夠的風險資料覆蓋。低於 85% 或不可比較時保留空值，全部未滿期顯示「尚待滿期」，可揭露但未滿 10 筆時，最差 10% 平均報酬顯示「需至少 10 筆樣本」。
 - 可信度針對「入池減可比較未入選的每日平均超額報酬差」。只用兩組皆有有效資料的同日，先對同日同股票重複觀察取平均，再股票等權、日期等權；與表格中各組不同日期組成的中位數是不同統計量。按 N 個連續基準交易日 moving blocks 同步抽樣 500 次，固定 seed 1729，以線性插值的 2.5／97.5 百分位給出 95% 估計區間。兩組皆為 `complete` 或 `partial` 且基準一致時，即顯示已配對日數、累積區塊數及可計算的每日平均超額差點估計。任一組為部分樣本時，以 `coverage_basis=partial` 標註估計基礎。發布 95% 區間另需至少 10 個完整且不重疊的配對日期區塊，且配對日期占期間交易日比例至少 80%。未達門檻時只顯示進度與已取得的點估計。相同固定成本在兩組差值中抵銷。策略版本不完整時保留描述統計，但不發布可信區間；缺交易日證據時，完整區塊數為 null，不冒充 0。

@@ -4,9 +4,10 @@ from math import ceil
 from random import Random
 from statistics import mean
 
+from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.daily_radar.pool_quality import pool_report, pool_window_samples
 from ai_stock_sentinel.daily_radar.research_validation import (
-    RESEARCH_COSTS, RESEARCH_PRICE_BASIS, RESEARCH_VALIDATION_VERSION,
+    RESEARCH_COSTS, RESEARCH_PRICE_BASIS, RESEARCH_VALIDATION_VERSION, total_return_metrics,
 )
 from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar
 
@@ -15,7 +16,27 @@ MIN_CONFIDENCE_BLOCKS = 10
 BOOTSTRAP_ITERATIONS = 500
 
 
-def _research_outcomes(outcomes):
+def _total_metrics(data):
+    total = number(data.get("total_return_pct"))
+    excess = number(data.get("total_excess_return_vs_benchmark_pct"))
+    if total is None and data.get("total_return_pct") is None:
+        entry, target, excluded, benchmark = (number(data.get(key)) for key in
+            ("entry_price", "target_price", "cash_dividends_excluded", "benchmark_return_pct"))
+        cash = number(data.get("cash_dividend_in_window"))
+        if cash is None:
+            if excluded == 0 or data.get("corporate_action_sources") == ["official_reports"]:
+                cash = excluded
+            elif excluded is not None and excluded > 0:
+                return None
+        if (entry is not None and entry > 0 and target is not None and target > 0
+                and cash is not None and cash >= 0 and benchmark is not None):
+            metrics = total_return_metrics(entry, target, cash, benchmark)
+            total, excess = metrics["total_return_pct"], metrics["total_excess_return_vs_benchmark_pct"]
+    return {"forward_return_pct": total, "excess_return_vs_benchmark_pct": excess,
+            "max_adverse_excursion_pct": data.get("max_adverse_excursion_pct")}
+
+
+def _research_outcomes(outcomes, scenario):
     for row in outcomes:
         if row.get("validation_version") != RESEARCH_VALIDATION_VERSION:
             continue
@@ -24,6 +45,25 @@ def _research_outcomes(outcomes):
             data.get("return_basis") != "next_open" or data.get("price_basis") != RESEARCH_PRICE_BASIS
         ):
             row = row | {"status": "skipped", "skip_reason": "research_basis_mismatch"}
+        if row["status"] == "validated" and scenario == "total_return_scenarios":
+            metrics = _total_metrics(data)
+            if metrics is None:
+                row = row | {"status": "skipped", "skip_reason": "missing_total_return_dividend_dates"}
+            else:
+                row = row | {"outcome": metrics}
+        elif row["status"] == "validated" and scenario == "stop_loss_scenarios":
+            stop = data.get("stop_loss_simulation")
+            stop = stop if isinstance(stop, dict) else {}
+            if stop.get("status") == "evaluated" and isinstance(stop.get("triggered"), bool):
+                row = row | {"stop_triggered": stop["triggered"], "outcome": {
+                    "forward_return_pct": stop.get("return_pct"),
+                    "excess_return_vs_benchmark_pct": stop.get("excess_return_vs_benchmark_pct"),
+                    "max_adverse_excursion_pct": stop.get("max_adverse_excursion_pct")}}
+            else:
+                reason = stop.get("status")
+                if reason not in ("reference_missing", "stop_basis_mismatch", "missing_stop_dividend_dates"):
+                    reason = "missing_stop_simulation_bars"
+                row = row | {"status": "skipped", "skip_reason": reason}
         yield row
 
 
@@ -31,17 +71,20 @@ def research_pool_comparisons(candidates, outcomes, windows, *, calendar=None):
     calendar = MaturityCalendar.for_sessions(calendar)
     through = str(calendar.days[-1]) if calendar is not None and calendar.days else None
     comparisons = {}
-    for cohort, window, samples, last_evaluated in pool_window_samples(
-            candidates, _research_outcomes(outcomes), windows, calendar, research=True):
-        confidence = _confidence(samples, window, calendar, strategy=cohort)
-        scenarios = {format(cost, "g"): pool_report(samples, cost, research=True) | {"confidence": confidence}
-                     for cost in RESEARCH_COSTS}
-        comparisons.setdefault(cohort, {})[str(window)] = {
-            "validation_version": RESEARCH_VALIDATION_VERSION, "return_basis": "next_open",
-            "price_basis": RESEARCH_PRICE_BASIS, "dividends_included": False,
-            "cost_model": "assumed_total_cost_percentage_points", "cost_scenarios": scenarios,
-            "calendar_through_date": through, "last_evaluated_date": last_evaluated,
-        }
+    outcomes = list(outcomes)
+    for scenario in ("cost_scenarios", "total_return_scenarios", "stop_loss_scenarios"):
+        for cohort, window, samples, last_evaluated in pool_window_samples(
+                candidates, _research_outcomes(outcomes, scenario), windows, calendar, research=True):
+            confidence = _confidence(samples, window, calendar, strategy=cohort)
+            comparison = comparisons.setdefault(cohort, {}).setdefault(str(window), {
+                "validation_version": RESEARCH_VALIDATION_VERSION, "return_basis": "next_open",
+                "price_basis": RESEARCH_PRICE_BASIS, "dividends_included": False,
+                "cost_model": "assumed_total_cost_percentage_points",
+                "calendar_through_date": through, "last_evaluated_date": last_evaluated,
+            })
+            comparison[scenario] = {
+                format(cost, "g"): pool_report(samples, cost, research=True) | {"confidence": confidence}
+                for cost in RESEARCH_COSTS}
     return comparisons
 
 

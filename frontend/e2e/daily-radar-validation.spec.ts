@@ -868,3 +868,47 @@ test("Empty examples mention waiting only with immature observations and a confi
   await page.getByRole("button", { name: "重新整理", exact: true }).click();
   await expect(message).toHaveText(empty);
 });
+
+test("Next-open comparison follows scope and cost and explains dividends and support stops", async ({ page }) => {
+  const body = partialValidation();
+  const research = body.cohorts[0].research_pool_comparison!["5"];
+  const report = research.cost_scenarios["0"];
+  const total = { ...report.top_3, median_return_pct: 5.5, median_excess_return_pct: 4.5,
+    missing_reasons: { missing_total_return_dividend_dates: 1 } };
+  const stop = { ...report.top_3, median_return_pct: 1.5, median_excess_return_pct: .5,
+    median_adverse_excursion_pct: -2, stop_triggered_count: 19, stop_triggered_rate: .5,
+    missing_reasons: { missing_stop_simulation_bars: 2, stop_basis_mismatch: 1 } };
+  research.total_return_scenarios = { "0": { ...report, top_3: total } };
+  research.stop_loss_scenarios = { "0": { ...report, top_3: stop },
+    "0.5": { ...report, top_5: { ...stop, median_return_pct: 1, median_excess_return_pct: 0 } } };
+  await setup(page, body);
+  await page.getByRole("tab", { name: "驗證結果", exact: true }).click();
+  await page.getByRole("button", { name: "5 日", exact: true }).click();
+  await riskTab(page).click();
+  const tabs = page.getByTestId("next-open-mode-tabs");
+  const panel = page.getByTestId("research-pool-quality");
+  const summary = page.getByTestId("next-open-comparison");
+  await expect(tabs.getByRole("button", { name: "純價格持有到期" })).toHaveAttribute("aria-pressed", "true");
+  await expect(panel).toContainText("不含股息");
+  for (const text of ["3.5%", "5.5%", "1.5%", "觸及停損比例", "50.0%"]) await expect(summary).toContainText(text);
+  await tabs.getByRole("button", { name: "含現金股息總報酬" }).click();
+  await expect(panel).not.toContainText("不含股息");
+  await expect(panel.getByRole("row").filter({ hasText: "目前關注" })).toContainText("5.5%");
+  await audit(page).click();
+  await expect(page.getByText("缺少可核對的持有期間除息日期或金額 1 筆", { exact: true })).toBeVisible();
+  await audit(page).click();
+  await tabs.getByRole("button", { name: "觸及防守停損對照" }).click();
+  await expect(panel).not.toContainText("不含股息");
+  await expect(panel).toContainText("停損退場模擬");
+  await expect(panel.getByRole("row").filter({ hasText: "目前關注" })).toContainText("-2.0%");
+  await audit(page).click();
+  await expect(page.getByText(/缺少停損回放日線 2 筆/).first()).toBeVisible();
+  await expect(page.getByText(/防守價尺度不一致 1 筆/).first()).toBeVisible();
+  await page.getByRole("button", { name: "延伸範圍（前 5 檔）" }).click();
+  await page.getByText("進階口徑", { exact: true }).click();
+  await page.getByLabel("假設總成本").selectOption("0.5");
+  await expect(summary).toContainText("1.0%");
+  await expect(panel.getByRole("row").filter({ hasText: "目前關注" })).toContainText("1.0%");
+  await page.setViewportSize({ width: 320, height: 850 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});

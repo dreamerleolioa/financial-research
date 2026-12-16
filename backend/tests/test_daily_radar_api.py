@@ -4610,6 +4610,30 @@ def test_public_daily_radar_no_data_cases_are_explicit_and_do_not_require_intern
     assert history_response.json() == []
 
 
+def test_early_flash_auth_session_and_public_empty_state(monkeypatch, daily_radar_db_session):
+    provider = FakeMarketSessionProvider("closed")
+    client = _api_client(monkeypatch, daily_radar_db_session, market_session_provider=provider)
+    path = "/internal/daily-radar/run-early-flash"
+    headers = {"Authorization": "Bearer test-token"}
+    day = date(2026, 6, 19)
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: day)
+    try:
+        assert client.post(path, json={}).status_code == 401
+        assert client.post("/internal/daily-radar/notify-early-discord", json={"run_date": str(day)}).status_code == 401
+        assert not provider.calls
+        assert client.post(path, headers=headers, json={}).json() == {
+            "market": "TW", "run_date": str(day), "status": "market_closed",
+            "candidate_count": 0, "missing_archives": [],
+        }
+        assert provider.calls == [(day, "TW")]
+        assert client.get("/daily-radar/early-flash").json()["status"] == "none"
+        assert client.get("/daily-radar/latest").status_code == 404
+        api.app.dependency_overrides[dependencies.get_daily_radar_market_session_provider] = RaisingMarketSessionProvider
+        assert client.post(path, headers=headers, json={}).status_code == 503
+    finally:
+        _clear_daily_radar_api_overrides()
+
+
 def test_closed_session_blocks_both_prepare_and_legacy_run(monkeypatch, daily_radar_db_session):
     provider = FakeMarketSessionProvider(status="closed")
     client = _api_client(monkeypatch,daily_radar_db_session,market_session_provider=provider)

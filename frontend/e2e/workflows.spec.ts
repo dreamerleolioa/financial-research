@@ -722,19 +722,20 @@ test("Analyze deterministic research supports copy without retired feature reque
 
 });
 
-test("Analyze combines chart titles at the same displayed price but keeps both legend items", async ({ page }) => {
+test("Analyze keeps precise legend items and omits overlapping axis prices and canvas titles", async ({ page }) => {
   await authenticate(page);
   await installApiMocks(page, { analyzeResult: {
     ...quickAnalyzeResult,
     position_risk_plan: { ...quickAnalyzeResult.position_risk_plan, chase_limit_price: 3080.004 },
   } });
-  // The chart draws its titles on canvas, outside the DOM legend.
+  // Observe real canvas labels, including a distant stop and two prices near the latest close.
   await page.addInitScript(() => {
     const titles = new Set<string>();
     Object.assign(window, { priceLineTitles: titles });
     const fillText = CanvasRenderingContext2D.prototype.fillText;
     CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
-      if (/觀察買區|跳空勿追/.test(text)) titles.add(text);
+      const sticker = this.fillStyle === "#000000" || this.fillStyle === "#ffffff";
+      if (/觀察買區|跳空勿追|硬性停損|AVWAP/.test(text) || (sticker && /^(2914|3080|3090|3100)\.00$/.test(text))) titles.add(text);
       fillText.call(this, text, ...args);
     };
   });
@@ -746,7 +747,9 @@ test("Analyze combines chart titles at the same displayed price but keeps both l
   await expect(legend.filter({ hasText: "跳空勿追上限" })).toContainText("3080.004");
   await expect.poll(() => page.evaluate(() =>
     [...(window as typeof window & { priceLineTitles: Set<string> }).priceLineTitles].sort()
-  )).toEqual(["觀察買區上緣 · 跳空勿追上限", "觀察買區下緣"]);
+  )).toEqual(["2914.00", "3100.00"]);
+  await expect(legend.filter({ hasText: "20 日突破 AVWAP" }).locator("svg")).toBeVisible();
+  await expect(legend.filter({ hasText: "硬性停損" }).locator("svg")).toBeVisible();
 });
 
 test("Analyze veto overrides a positive position and keeps only readable warnings and sparse price levels", async ({ page }) => {

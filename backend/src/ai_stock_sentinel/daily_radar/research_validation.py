@@ -2,6 +2,7 @@
 from dataclasses import replace
 from collections import Counter
 from datetime import date
+from decimal import Decimal
 from math import isclose
 from collections import defaultdict
 from sqlalchemy import and_, func, or_, select
@@ -20,7 +21,7 @@ from ai_stock_sentinel.calibration.forward_validation import (
 )
 from ai_stock_sentinel.calibration.forward_validation_planning import FORWARD_PRICE_FETCH_BATCH_SIZE
 from ai_stock_sentinel.daily_radar.forward_validation import (
-    default_due_start_date, exclude_persisted_daily_radar_windows,
+    _mapping, default_due_start_date, exclude_persisted_daily_radar_windows,
     forward_validation_candidates_from_runs, persisted_forward_validation_outcomes,
     load_benchmark_prices_from_prepared_market_context,
     validate_forward_validation_benchmark,
@@ -129,6 +130,110 @@ def _index(rows):
     return {parse_date(row["date"]): row for row in merged}
 
 
+def total_return_metrics(entry, target, cash, benchmark_return):
+    total = round((target + cash - entry) / entry * 100, 4)
+    return {"cash_dividend_in_window": round(float(cash), 6), "total_return_pct": total,
+            "total_excess_return_vs_benchmark_pct": round(total - benchmark_return, 4)}
+
+
+def _retain_replay_signal_closes(tape, candidates, calendar):
+    """The repair archive freezes calculation_stock from entry, omitting the signal bar.
+
+    Carry its close on the corresponding entry candle in the detached calculation
+    copy only. Leave captured provider calls and original vendor prices intact.
+    """
+    following = {str(day): str(next_day) for day, next_day in zip(calendar.sessions, calendar.sessions[1:])}
+    signals = defaultdict(set)
+    for candidate in candidates:
+        signals[candidate["symbol"]].add(candidate["record_date"])
+    for symbol, dates in signals.items():
+        rows = tape.repaired.get(symbol, tape.fetched.get(symbol, []))
+        anchors = {following[r["date"]]: {"date": r["date"], "close": r.get("close"),
+                    "price_basis": r.get("price_basis"), "ohlc_conflict_fields": r.get("ohlc_conflict_fields")}
+                   for r in rows if r.get("date") in dates and r["date"] in following}
+        if anchors:
+            tape.repaired[symbol] = [
+                r | {"stop_signal_anchor": anchors[r["date"]]} if r.get("date") in anchors else r for r in rows]
+
+
+def _is_pure_cash_dividend_event(event):
+    event = _mapping(event)
+    return (event.get("family") == "rights" and event.get("notice") in ("息", "除息")
+            and (cash := number(event.get("cash_dividend"))) is not None and cash >= 0
+            and number(event.get("stock_dividend")) in (None, 0)
+            and _mapping(event.get("action")).get("type") not in ("stock_distribution", "cash_rights_issue"))
+
+
+def simulate_support_stop(candidate, signal, days, prices, entry, target, benchmark_return):
+    """Compare to the same horizon benchmark. The stop only changes the stock leg."""
+    if any(prices[d].get("stop_non_cash_action")
+           or prices[d].get("corporate_action_source") == "twse_official_rights_window" for d in days):
+        return {"status": "stop_basis_mismatch"}
+    snapshot = _mapping(candidate.get("input_snapshot"))
+    projection = _mapping(candidate.get("validation_projection"))
+    close = number(_mapping(snapshot.get("ohlcv")).get("close", projection.get("close")))
+    support = number(_mapping(snapshot.get("indicators")).get("support_level", projection.get("support_level")))
+    if close is None or support is None or not 0 < support < close:
+        return {"status": "reference_missing"}
+    anchor = _mapping(snapshot.get("official_signal_anchor"))
+    raw_closes = []
+    first = prices[days[0]]
+    bar = prices.get(signal)
+    if bar is None and "stop_signal_anchor" in first:
+        bar = _mapping(first["stop_signal_anchor"])
+        if bar.get("date") != str(signal):
+            return {"status": "stop_basis_mismatch"}
+    if bar is not None:
+        if bar.get("ohlc_conflict_fields") or bar.get("price_basis") not in (None, RESEARCH_PRICE_BASIS):
+            return {"status": "stop_basis_mismatch"}
+        raw_closes.append(number(bar.get("close")))
+    if "raw_ohlcv" in anchor:
+        raw_closes.append(number(_mapping(anchor.get("raw_ohlcv")).get("close")))
+    if (not raw_closes or any(raw is None or round(abs(close - raw), 10) > .005 for raw in raw_closes)
+            or any(prices[d].get("price_basis") != RESEARCH_PRICE_BASIS for d in days)):
+        return {"status": "stop_basis_mismatch"}
+
+    # Keep exact quote units when translating a stop. Binary subtraction can
+    # otherwise miss an opening print exactly at the adjusted reference.
+    active_stop = Decimal(str(support))
+    if (entry_div := number(first.get("dividends"))) is not None and entry_div > 0:
+        active_stop -= Decimal(str(entry_div))
+    if active_stop <= 0:
+        return {"status": "reference_missing"}
+    earned_cash = 0.0
+    minimum = entry
+    exit_day, exit_price, reason = days[-1], target, "held_to_target"
+    for index, day in enumerate(days):
+        bar = prices[day]
+        if index and (cash := number(bar.get("dividends"))):
+            active_stop -= Decimal(str(cash))
+            earned_cash += cash
+        stop_price = float(active_stop)
+        opening, low = number(bar.get("open")), number(bar.get("low"))
+        if opening is not None and opening <= stop_price:
+            exit_day, exit_price, reason = day, opening, "gap_below_stop"
+            minimum = min(minimum, opening + earned_cash)
+            break
+        if low is None or low <= 0:
+            return {"status": "missing_stop_simulation_bars"}
+        if low <= stop_price:
+            if opening is None:
+                return {"status": "missing_stop_simulation_bars"}
+            exit_day, exit_price, reason = day, round(stop_price, 4), "intraday_stop_hit"
+            minimum = min(minimum, stop_price + earned_cash)
+            break
+        minimum = min(minimum, low + earned_cash)
+    total = round((exit_price + earned_cash - entry) / entry * 100, 4)
+    return {
+        "status": "evaluated", "support_reference": support, "triggered": reason != "held_to_target",
+        "exit_date": exit_day.isoformat(), "exit_price": exit_price, "exit_reason": reason,
+        "earned_cash_dividend": round(earned_cash, 6), "return_pct": total,
+        "price_return_pct": round((exit_price - entry) / entry * 100, 4),
+        "excess_return_vs_benchmark_pct": round(total - benchmark_return, 4),
+        "max_adverse_excursion_pct": min(0.0, round((minimum - entry) / entry * 100, 4)),
+    }
+
+
 def evaluate_research_window(candidate, *, price_series, benchmark_prices,
                              window_days, as_of_date, benchmark_symbol, trading_calendar=None, validate_signal_session=False):
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
@@ -218,6 +323,9 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
     target = prices[days[-1]]["close"]
     gross = pct_return(entry, target)
     benchmark_return = pct_return(benchmark_entry, benchmark[days[-1]]["close"])
+    cash = sum(number(prices[d]["dividends"]) for d in days
+               if d != days[0] or prices[d].get("corporate_action_source") != "official_reports")
+    earned_cash = sum(number(prices[d]["dividends"]) for d in days[1:])
     payload = {
         "return_basis": "next_open", "price_basis": RESEARCH_PRICE_BASIS,
         "entry_date": days[0].isoformat(), "entry_price": entry,
@@ -227,8 +335,9 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
         "max_adverse_excursion_pct": min(0.0, pct_return(entry, min(prices[d]["low"] for d in days))),
         "max_favorable_excursion_pct": max(0.0, pct_return(entry, max(prices[d]["high"] for d in days))),
         "dividends_included": False,
-        "cash_dividends_excluded": sum(prices[d]["dividends"] for d in days
-                                       if d != days[0] or prices[d].get("corporate_action_source") != "official_reports"),
+        "cash_dividends_excluded": cash,
+        **total_return_metrics(entry, target, earned_cash, benchmark_return),
+        "stop_loss_simulation": simulate_support_stop(candidate, signal, days, prices, entry, target, benchmark_return),
         "price_sources": sorted({prices[d]["price_source"] for d in days}),
         "benchmark_price_sources": sorted({benchmark[d]["price_source"] for d in days}),
         "corporate_action_sources": sorted({prices[d].get("corporate_action_source", prices[d]["price_source"]) for d in days}),
@@ -558,8 +667,19 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
                 official = replace(official, rights_terms=official.rights_terms | {str(day): term})
         accepted = (accept_rights_prices(candidate, days, yahoo, official, basis='next_open',
                                          vendor_benchmark=benchmark) or accepted)
+    # Only the calculation copy may carry a stop marker or the entry dividend.
+    # The accepted stock bars are also part of the immutable price lock.
+    window_events = [e for e in official.events or () if str(days[0]) < e["effective_date"] <= str(days[-1])]
+    non_cash_window = any(not _is_pure_cash_dividend_event(e) for e in window_events)
+    stock = accepted.stock
+    if not accepted.reason and (non_cash_window or accepted.proof.get("factors") or accepted.proof.get("rights_terms")):
+        stock = [bar | {"stop_non_cash_action": True} if bar["date"] == entry_date else bar for bar in stock]
+    elif not accepted.reason and len(entering) == 1 and _is_pure_cash_dividend_event(entering[0]):
+        entry_cash = number(entering[0].get("cash_dividend"))
+        if entry_cash is not None and entry_cash > 0:
+            stock = [bar | {"dividends": entry_cash} if bar["date"] == entry_date else bar for bar in stock]
     base = evaluate_research_window(
-        candidate, price_series=accepted.stock, benchmark_prices=accepted.benchmark,
+        candidate, price_series=stock, benchmark_prices=accepted.benchmark,
         window_days=len(days) - 1, as_of_date=as_of_date, benchmark_symbol=benchmark_symbol,
         trading_calendar=calendar.sessions, validate_signal_session=True,
     )
@@ -615,7 +735,10 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
                                        recovered, calendar=calendar, provider=tape)
                 _verify_after(candidate, proof, calendar)
                 if _recovery_matches_official_events(proof, official.events, days, rights_terms=official.rights_terms):
-                    return lock_reviewed_next_open(proof, official)
+                    result = lock_reviewed_next_open(proof, official)
+                    if non_cash_window:
+                        result["outcome"]["stop_loss_simulation"] = {"status": "stop_basis_mismatch"}
+                    return result
             except (SourceDependencyBusy, LostLease):
                 raise
             except (ValueError, RuntimeError, OSError):
@@ -874,6 +997,9 @@ def run_research_validation(session, request, *, as_of_date: date, price_provide
         outcomes.append(resolved if resolved is not None else row)
     from ai_stock_sentinel.daily_radar.validation_preparation import ValidationPreparation, accept_validation_results
     if prepare_only:
+        from ai_stock_sentinel.daily_radar.next_open_history_repair import _Tape
+        if isinstance(price_provider, _Tape) and official_calendar is not None:
+            _retain_replay_signal_closes(price_provider, active, official_calendar)
         return ValidationPreparation(candidates=candidates, outcomes=outcomes,
             calendar=official_calendar,
             as_of_date=as_of_date, return_basis="next_open", diagnostics=list(getattr(price_provider, "diagnostics", [])))

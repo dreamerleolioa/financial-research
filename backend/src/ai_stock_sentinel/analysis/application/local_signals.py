@@ -44,11 +44,16 @@ def _project_signals(signals: dict[str, Any], day: date) -> dict[str, Any] | Non
     etf = signals.get("active_etf") or {}
     avwap = signals.get("avwap") or {}
     peer = signals.get("peer_strength") or {}
+    event = signals.get("event_risk") or {}
+    has_event_snapshot = event.get("freshness") == "fresh" or any(
+        event.get(key) is True for key in ("is_disposal", "is_attention", "upcoming_ex_dividend")
+    )
     if (
         fundamental.get("status") == "unavailable" and fundamental.get("revenue_status") == "unavailable"
         and etf.get("freshness") == "missing" and avwap.get("freshness") == "missing"
         and chip.get("major_holders_freshness") == "missing" and chip.get("lending_pressure") == "missing"
         and peer.get("return_20d") is None and not peer.get("industry_name")
+        and not has_event_snapshot
     ):
         return None
     if etf.get("freshness") == "missing":
@@ -57,6 +62,7 @@ def _project_signals(signals: dict[str, Any], day: date) -> dict[str, Any] | Non
     return {
         "as_of_date": day.isoformat(), "fundamental": fundamental, "active_etf": etf,
         "chip": chip, "avwap": avwap, "peer_strength": peer,
+        **({"event_risk": event} if has_event_snapshot else {}),
     }
 
 
@@ -67,6 +73,15 @@ def _conditions(signals: dict[str, Any]) -> tuple[list[str], list[str]]:
         observations.append("當月營收年增加速")
     if fundamental.get("non_operating_earnings_reliance") is True:
         risks.append("稅後有盈餘但本業未獲利，留意業外依賴")
+
+    event = signals.get("event_risk") or {}
+    if event.get("is_disposal") is True:
+        status = "即將進入" if event.get("disposal_status") == "upcoming" else "目前處於"
+        risks.append(f"{status}處置交易管制期間，暫停建立新部位")
+    if event.get("is_attention") is True:
+        risks.append("近期列為注意股，留意異常波動與後續處置公告")
+    if event.get("upcoming_ex_dividend") is True:
+        risks.append("近 10 日內預定除權息，留意價格調整與稅費影響")
 
     etf = signals.get("active_etf") or {}
     if etf.get("freshness") == "fresh":

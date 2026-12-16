@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import time
 from unittest.mock import MagicMock
 
+import pytest
+
 from ai_stock_sentinel.analysis.application.analysis_cache import (
     build_analysis_response,
     handle_cache_hit,
@@ -91,10 +93,11 @@ def test_legacy_news_strategy_cache_is_invalidated() -> None:
     assert result is None
 
 
-def test_pre_risk_budget_cache_requires_fresh_analysis():
+@pytest.mark.parametrize("old_version", ["2.0.0", "3.0.0"])
+def test_pre_event_risk_cache_requires_fresh_analysis(old_version):
     cache = _make_mock_cache(is_final=True)
-    cache.strategy_version = "2.0.0"
-    assert STRATEGY_VERSION == "3.0.0"
+    cache.strategy_version = old_version
+    assert STRATEGY_VERSION == "3.1.0"
     assert handle_cache_hit(cache, now_time=time(14, 0)) is None
 
 

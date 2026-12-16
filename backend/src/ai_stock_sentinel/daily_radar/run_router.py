@@ -12,7 +12,9 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from ai_stock_sentinel.daily_radar.market_session import MarketSessionProvider, require_open_session, require_prepared_open_session
+from ai_stock_sentinel.daily_radar.market_session import (
+    MarketSessionProvider, MarketSessionProviderError, require_open_session, require_prepared_open_session,
+)
 from ai_stock_sentinel.daily_radar import dependencies
 from ai_stock_sentinel.daily_radar.auth import require_daily_radar_internal_auth
 from ai_stock_sentinel.daily_radar.background_context import (
@@ -30,7 +32,8 @@ from ai_stock_sentinel.daily_radar.dependencies import (
     get_daily_radar_universe_provider,
     get_phase1_avwap_daily_price_provider,
 )
-from ai_stock_sentinel.daily_radar.discord_digest import notify_discord
+from ai_stock_sentinel.daily_radar.discord_digest import notify_discord, notify_early_discord
+from ai_stock_sentinel.daily_radar.early_flash import run_early_flash
 from ai_stock_sentinel.daily_radar.market_context import MarketIndexContextProvider, with_taiwan_market_breadth
 from ai_stock_sentinel.daily_radar.price_acceptance import current_signal_bars
 from ai_stock_sentinel.daily_radar.pipeline_support import (
@@ -61,6 +64,7 @@ from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarRunRequest,
     DailyRadarRunTriggerResponse,
     DiscordDigestRequest,
+    EarlyFlashRunResponse,
 )
 from ai_stock_sentinel.daily_radar.service import run_daily_radar
 from ai_stock_sentinel.daily_radar.source_snapshots import snapshots_enabled
@@ -76,6 +80,36 @@ router = APIRouter()
 
 
 logger = logging.getLogger(__name__)
+
+
+@router.post(
+    "/internal/daily-radar/run-early-flash",
+    dependencies=[Depends(require_daily_radar_internal_auth)],
+)
+def run_early_flash_endpoint(
+    payload: DailyRadarRefreshStepRequest | None = None,
+    db: Session = Depends(get_db),
+    provider: MarketSessionProvider = Depends(dependencies.get_daily_radar_market_session_provider),
+) -> EarlyFlashRunResponse:
+    request = payload or DailyRadarRefreshStepRequest()
+    if request.market != "TW":
+        raise HTTPException(status_code=422, detail="Unsupported early flash market")
+    try:
+        return run_early_flash(db, market=request.market, run_date=request.run_date or dependencies._backend_today(),
+                               provider=provider)
+    except MarketSessionProviderError as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code}) from exc
+
+
+@router.post(
+    "/internal/daily-radar/notify-early-discord",
+    dependencies=[Depends(require_daily_radar_internal_auth)],
+)
+def notify_early_discord_endpoint(payload: DiscordDigestRequest, db: Session = Depends(get_db)) -> dict:
+    return notify_early_discord(
+        db, market=payload.market, run_date=payload.run_date, force=payload.force,
+        webhook_url=payload.webhook_url.get_secret_value() if payload.webhook_url else None,
+    )
 
 
 @router.post(

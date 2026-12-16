@@ -107,6 +107,7 @@ DEFAULT_ABLATION_GROUPS = (
     "avwap_structure",
     "volatility_and_slope",
     "peer_strength",
+    "event_risk",
 )
 _OUTCOME_FIELDS = (
     "forward_return_pct",

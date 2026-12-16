@@ -296,7 +296,8 @@ def test_resume_after_target_does_not_discard_a_halt_that_overlaps_the_window(db
     assert tool.result_snapshot(row) == before
 
 
-@pytest.mark.parametrize('defect', ['remove_scope', 'range', 'excluded', 'report_hash', 'extra_call', 'bad_shape', 'wrong_host', 'metrics'])
+@pytest.mark.parametrize('defect', ['remove_scope', 'range', 'excluded', 'report_hash', 'extra_call',
+                                    'bad_shape', 'wrong_host', 'metrics', 'total_return'])
 def test_apply_replays_scope_proof_even_when_manifest_is_rehashed(db, defect):
     cal, provider, row, before, request = synthetic_case(db)
     evidence = tool.capture_evidence(db.get_bind(), request, calendar=cal, provider=provider)
@@ -313,6 +314,7 @@ def test_apply_replays_scope_proof_even_when_manifest_is_rehashed(db, defect):
         source = scope['calls'][0]['value'][1]
         source['source_url'] = source['source_url'].replace('www.twse.com.tw', 'www.tpex.org.tw')
     if defect == 'metrics':payload['cost_scenarios']['0']['net_return_pct'] += 1
+    if defect == 'total_return':payload['total_return_pct'] += 1
     changed['sha256'] = tool.fingerprint({k:v for k,v in changed.items() if k != 'sha256'})
     with pytest.raises(ValueError, match='next_open_prior_action_scope|next_open_official'):
         tool.apply_repair_plan(db, changed, expected_sha256=changed['sha256'])
@@ -543,16 +545,9 @@ def test_replayed_cash_rights_after_target_is_compatible_with_verified_prior_sco
         result_matches(scope | {"current_events": [{"effective_date": target}]}, result)
 
 
-def test_pre_scope_v2_manifest_can_only_rollback_an_exact_applied_snapshot(db):
+def _seed_applied_results(db, plan):
     from ai_stock_sentinel.daily_radar.history_repair import MUTABLE_FIELDS
-    cal, provider, row, before, request = synthetic_case(db, kind='split', current='split')
-    evidence = tool.capture_evidence(db.get_bind(), request, calendar=cal, provider=provider)
-    plan = tool.build_repair_plan(db.get_bind(), request, calendar=cal, evidence=evidence)
-    plan['results'][0]['after']['outcome']['reviewed_official_window'].pop('prior_action_scope')
-    plan['sha256'] = tool.fingerprint({k:v for k,v in plan.items() if k != 'sha256'})
-    with pytest.raises(ValueError, match='next_open_prior_action_scope'):
-        tool.apply_repair_plan(db, plan, expected_sha256=plan['sha256'])
-    db.rollback()
+
     for entry in plan['results']:
         applied = db.get(Result, entry['id'])
         for field in MUTABLE_FIELDS:
@@ -561,6 +556,52 @@ def test_pre_scope_v2_manifest_can_only_rollback_an_exact_applied_snapshot(db):
                 value = date.fromisoformat(value)
             setattr(applied, field, value)
     db.commit()
+
+
+@pytest.mark.parametrize('current', [None, 'rights'])
+def test_pre_wave3_action_scope_rollback_checks_original_metrics_and_evidence(db, current):
+    cal, provider, row, before, request = synthetic_case(db, window=5, current=current)
+    evidence = tool.capture_evidence(db.get_bind(), request, calendar=cal, provider=provider)
+    plan = tool.build_repair_plan(db.get_bind(), request, calendar=cal, evidence=evidence)
+    after = plan['results'][0]['after']
+    assert after['status'] == 'validated'
+    assert 'prior_action_scope' in after['outcome']['reviewed_official_window']
+    for key in ('cash_dividend_in_window', 'total_return_pct', 'total_excess_return_vs_benchmark_pct',
+                'stop_loss_simulation'):
+        after['outcome'].pop(key)
+    plan['sha256'] = tool.fingerprint({k:v for k,v in plan.items() if k != 'sha256'})
+    _seed_applied_results(db, plan)
+    assert tool.result_snapshot(row) == after
+
+    for defect in ('metrics', 'evidence'):
+        changed = deepcopy(plan)
+        payload = changed['results'][0]['after']['outcome']
+        if defect == 'metrics':
+            payload['cost_scenarios']['0']['net_return_pct'] += 1
+        else:
+            scope = payload['reviewed_official_window']['prior_action_scope']
+            scope['calls'][0]['value'][1]['snapshot_sha256'] = '0'*64
+        changed['sha256'] = tool.fingerprint({k:v for k,v in changed.items() if k != 'sha256'})
+        with pytest.raises(ValueError, match='next_open_prior_action_scope|next_open_official'):
+            tool.apply_repair_plan(db, changed, expected_sha256=changed['sha256'], rollback=True)
+        db.rollback()
+        assert tool.result_snapshot(row) == after
+
+    tool.apply_repair_plan(db, plan, expected_sha256=plan['sha256'], rollback=True)
+    db.commit(); db.refresh(row)
+    assert tool.result_snapshot(row) == before
+
+
+def test_pre_scope_v2_manifest_can_only_rollback_an_exact_applied_snapshot(db):
+    cal, provider, row, before, request = synthetic_case(db, kind='split', current='split')
+    evidence = tool.capture_evidence(db.get_bind(), request, calendar=cal, provider=provider)
+    plan = tool.build_repair_plan(db.get_bind(), request, calendar=cal, evidence=evidence)
+    plan['results'][0]['after']['outcome']['reviewed_official_window'].pop('prior_action_scope')
+    plan['sha256'] = tool.fingerprint({k:v for k,v in plan.items() if k != 'sha256'})
+    with pytest.raises(ValueError, match='next_open_prior_action_scope'):
+        tool.apply_repair_plan(db, plan, expected_sha256=plan['sha256'])
+    db.rollback()
+    _seed_applied_results(db, plan)
     tool.apply_repair_plan(db, plan, expected_sha256=plan['sha256'], rollback=True)
     db.commit(); db.refresh(row)
     assert tool.result_snapshot(row) == before

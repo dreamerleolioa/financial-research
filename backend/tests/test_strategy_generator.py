@@ -1183,6 +1183,32 @@ def test_fundamental_veto_overrides_bullish_setup(fundamental, code, points):
     assert [(item["code"], item["severity"]) for item in result.red_flags] == [(code, "veto")]
 
 
+def test_event_warnings_and_disposal_veto_do_not_double_count_attention():
+    from ai_stock_sentinel.graph.nodes import score_node, strategy_node
+
+    events = dict(is_attention=True, attention_date="2026-12-15", attention_reason="成交量異常",
+                  upcoming_ex_dividend=True, ex_dividend_date="2026-12-25", days_to_ex_dividend=10,
+                  rights_type="權息", cash_dividend_per_share=2.5, stock_dividend_ratio=0.1)
+    state = {"local_signals": {"event_risk": events}, "is_final": True,
+             "snapshot": {"recent_closes": list(range(81, 101))}}
+    warnings = score_node(state)
+    assert warnings["red_flag_penalty"] == -9
+    attention, rights = warnings["red_flags"]
+    assert attention["code"] == "attention_stock" and attention["severity"] == "warning"
+    assert "2026-12-15" in attention["detail"] and "成交量異常" in attention["detail"]
+    assert rights["code"] == "upcoming_ex_dividend_10d" and rights["severity"] == "warning"
+    assert all(text in rights["detail"] for text in ("2026-12-25", "10", "2.5", "0.1"))
+    events.update(is_disposal=True, disposal_status="upcoming", disposal_start_date="2026-12-16",
+                  disposal_end_date="2026-12-21", disposal_measures="分盤撮合")
+    state.update(score_node(state))
+    assert state["red_flag_penalty"] == -19
+    disposal, other = state["red_flags"]
+    assert other == rights and disposal["code"] == "disposal_stock" and disposal["severity"] == "veto"
+    assert all(text in disposal["detail"] for text in ("即將", "2026-12-16", "2026-12-21", "分盤撮合"))
+    result = strategy_node(state)
+    assert result["strategy_type"] == "defensive_wait" and result["action_plan"]["max_position_pct"] == 0
+
+
 def test_warnings_stack_without_double_counting_or_using_missing_evidence():
     from ai_stock_sentinel.graph.nodes import score_node
 
