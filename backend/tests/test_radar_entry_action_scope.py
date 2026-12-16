@@ -30,12 +30,16 @@ def test_entry_distribution_is_in_the_lock_but_outside_the_next_open_return():
     evidence = OfficialPriceEvidence(dict(zip(dates, stock)), dict(zip(dates, stock)), [event],
                                      event_coverage=frozenset(dates))
     yahoo = [bar(days[0], 128.5712128), stock[1] | {"stock_splits": 1.0500017, "dividends": .500017}, stock[2]]
-    candidate = {"symbol": "1815.TWO", "record_date": dates[0], "data_dates": {"ohlcv": dates[0]}}
+    candidate = {"symbol": "1815.TWO", "record_date": dates[0], "data_dates": {"ohlcv": dates[0]},
+                 "validation_projection": {"close": 135, "support_level": 130}}
     row = _evaluate_locked_next_open(candidate, days, yahoo=yahoo, benchmark=stock, official=evidence,
         provider=SimpleNamespace(), calendar=SimpleNamespace(sessions=days), as_of_date=days[-1], benchmark_symbol="TAIEX")
     assert row["status"] == "validated"
     assert row["outcome"]["entry_price"] == 134
     assert row["outcome"]["cash_dividends_excluded"] == 0
+    assert row["outcome"]["total_return_pct"] == row["outcome"]["forward_return_pct"]
+    assert row["outcome"]["stop_loss_simulation"] == {"status": "stop_basis_mismatch"}
+    assert all("stop_non_cash_action" not in bar for bar in row["outcome"][PRICE_EVIDENCE]["stock"])
     assert row["outcome"][PRICE_EVIDENCE]["events"] == [event]
     verify_price_lock(row, symbol=candidate["symbol"], basis="next_open")
     assert accept_next_open_prices(candidate, days, yahoo, replace(evidence, event_coverage={dates[2]})).reason
@@ -65,6 +69,7 @@ def test_entry_distribution_and_november_issue_replay_as_one_held_issue(raw_pric
     assert row["outcome"]["cash_dividends_excluded"] == 0
     assert row["outcome"][twse.PROVENANCE_KEY]["event"]["ex_date"] == "2026-11-27"
     assert len(row["outcome"][PRICE_EVIDENCE]["events"]) == 2
+    assert row["outcome"]["stop_loss_simulation"] == {"status": "stop_basis_mismatch"}
     verify_price_lock(row, symbol=candidate["symbol"], basis="next_open")
     tampered = deepcopy(row)
     lock = tampered["outcome"][PRICE_EVIDENCE]

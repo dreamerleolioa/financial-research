@@ -1,5 +1,6 @@
 import type {
   DailyRadarBucket,
+  DailyRadarEarlyFlashResponse,
   DailyRadarRunResponse,
   DailyRadarSymbolHistoryItem,
   DailyRadarValidationResponse,
@@ -58,6 +59,10 @@ export function isNoPublicDailyRadarRunUnavailableError(error: unknown): boolean
 export async function fetchDailyRadarValidation(signal?: AbortSignal, lookbackDays = 90): Promise<DailyRadarValidationResponse> {
   return requestDailyRadar<DailyRadarValidationResponse>(
     apiUrl("/daily-radar/validation", lookbackDays === 90 ? {} : { lookback_days: lookbackDays }), signal);
+}
+
+export function fetchDailyRadarEarlyFlash(signal?: AbortSignal) {
+  return requestDailyRadar<DailyRadarEarlyFlashResponse>(apiUrl("/daily-radar/early-flash"), signal);
 }
 
 export async function fetchLatestDailyRadarRun(

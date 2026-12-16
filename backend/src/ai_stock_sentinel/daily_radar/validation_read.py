@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from datetime import date, timedelta
 
+from sqlalchemy import inspect, select, tuple_
 from sqlalchemy.orm import Session
 
-from ai_stock_sentinel.calibration.forward_validation import parse_date
+from ai_stock_sentinel.calibration.forward_validation import number, parse_date
+from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+from ai_stock_sentinel.db.models import TaiwanDailyBar
 from ai_stock_sentinel.daily_radar.forward_validation import (
     persisted_forward_validation_outcomes, forward_validation_candidates_from_runs,
 )
@@ -20,12 +24,109 @@ from ai_stock_sentinel.daily_radar.trading_calendar import (
 from ai_stock_sentinel.daily_radar.pool_quality import pool_comparisons
 from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_VALIDATION_WINDOWS
 from ai_stock_sentinel.daily_radar.research_quality import research_pool_comparisons
-from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
+from ai_stock_sentinel.daily_radar.research_validation import (
+    RESEARCH_PRICE_BASIS, RESEARCH_VALIDATION_VERSION, _is_pure_cash_dividend_event, simulate_support_stop,
+)
 from ai_stock_sentinel.daily_radar.schemas import (
     DailyRadarObservationStats, DailyRadarValidationCohort, DailyRadarValidationResponse,
 )
 
 MAX_EFFECTIVE_CALENDAR_LAG_DAYS = 14
+
+
+def _replay_support_stops(session, candidates, outcomes, evidence):
+    """Enrich the checked read projection only. Never repair or persist a historical row."""
+    by_id = {c["candidate_id"]: c for c in candidates}
+    pending, keys = [], set()
+    for row in outcomes:
+        data = row["outcome"]
+        if (row["status"] != "validated" or data.get("return_basis") != "next_open"
+                or data.get("price_basis") != RESEARCH_PRICE_BASIS):
+            continue
+        replay = data.get("stop_loss_simulation") is None
+        events = row.get("locked_price_events") or ()
+        if not replay and (not events or data.get("total_return_pct") is not None):
+            continue
+        if (row.get("locked_price_factors") or row.get("locked_rights_terms")
+                or not isinstance(events, (list, tuple)) or any(not _is_pure_cash_dividend_event(e) for e in events)):
+            if replay:
+                data["stop_loss_simulation"] = {"status": "stop_basis_mismatch"}
+            continue
+        signal = parse_date(row["signal_date"])
+        # check_outcome_calendars has verified these sessions against the stored
+        # window identity (or the complete legacy session dates) for this signal.
+        calendar = evidence.for_signal(signal)
+        start = bisect_right(calendar.sessions, signal)
+        days = calendar.sessions[start:start + row["window_days"]]
+        cash_by_day = {}
+        for event in events:
+            day = parse_date(event.get("effective_date"))
+            cash_by_day[day] = cash_by_day.get(day, 0.0) + number(event["cash_dividend"])
+        if any(day not in days for day in cash_by_day):
+            if replay:
+                data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
+            continue
+        excluded = number(data.get("cash_dividends_excluded"))
+        if excluded is None or excluded < 0:
+            if replay:
+                data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
+            continue
+        post_entry_sum = sum(cash for day, cash in cash_by_day.items() if day != days[0])
+        all_cash_sum = sum(cash_by_day.values())
+        official = data.get("corporate_action_sources") == ["official_reports"]
+        official_match = round(abs(post_entry_sum - excluded), 6) == 0
+        legacy_total_match = bool(events) and not official and round(abs(all_cash_sum - excluded), 6) == 0
+        matched_events = bool(events) and (official_match or legacy_total_match)
+        # Older non-official totals may include the entry dividend. Only a
+        # reconciled event list can separate that amount from earned cash.
+        if matched_events and not official and data.get("cash_dividend_in_window") is None:
+            data["cash_dividend_in_window"] = post_entry_sum
+        if not replay:
+            continue
+        if excluded == 0:
+            reconciled = post_entry_sum == 0 and (official or all_cash_sum == 0)
+        else:
+            reconciled = matched_events
+        if not reconciled:
+            data["stop_loss_simulation"] = {"status": "missing_stop_dividend_dates"}
+            continue
+        data["stop_loss_simulation"] = {"status": "missing_stop_simulation_bars"}
+        candidate = by_id[row["candidate_id"]]
+        keys.update((candidate["symbol"], day) for day in (signal, *days))
+        pending.append((candidate, signal, days, data, cash_by_day))
+    if not keys or not inspect(session.connection()).has_table(TaiwanDailyBar.__tablename__):
+        return
+    bar = TaiwanDailyBar
+    query = select(bar.symbol, bar.trade_date, bar.open, bar.low, bar.close).where(
+        bar.dataset == DEFAULT_MARKET_BAR_DATASET, bar.adjustment_mode == "unadjusted", bar.is_final.is_(True))
+    # Keep long lookbacks below driver bind limits even when many windows overlap.
+    if len(keys) <= 10_000:
+        query = query.where(tuple_(bar.symbol, bar.trade_date).in_(keys))
+    else:
+        query = query.where(bar.symbol.in_({s for s, _ in keys}), bar.trade_date.in_({d for _, d in keys}))
+    prices = {}
+    for symbol, day, opening, low, close in session.execute(query.execution_options(yield_per=2000)):
+        if (symbol, day) in keys and 0 < low <= min(opening, close):
+            prices.setdefault(symbol, {})[day] = {"open": float(opening), "low": float(low), "close": float(close),
+                "price_basis": RESEARCH_PRICE_BASIS, "dividends": 0.0}
+    for candidate, signal, days, data, cash_by_day in pending:
+        series = prices.get(candidate["symbol"], {})
+        if signal not in series or any(d not in series for d in days):
+            continue
+        entry, target, benchmark = (number(data.get(key)) for key in
+            ("entry_price", "target_price", "benchmark_return_pct"))
+        if entry is None or target is None or benchmark is None or min(entry, target) <= 0:
+            continue
+        if (round(abs(series[days[0]]["open"] - entry), 10) > .005
+                or round(abs(series[days[-1]]["close"] - target), 10) > .005):
+            data["stop_loss_simulation"] = {"status": "stop_basis_mismatch"}
+            continue
+        if cash_by_day:
+            series = {day: series[day] for day in (signal, *days)}
+            for day, cash in cash_by_day.items():
+                series[day] = series[day] | {"dividends": cash}
+        data["stop_loss_simulation"] = simulate_support_stop(
+            candidate, signal, days, series, entry, target, benchmark)
 
 
 def read_observation_validation(session: Session, *, market: str, as_of_date: date,
@@ -58,6 +159,8 @@ def read_observation_validation(session: Session, *, market: str, as_of_date: da
                 if calendar_usable else None)
     outcomes, close_invalid = check_outcome_calendars(outcomes, evidence)
     research_outcomes, research_invalid = check_outcome_calendars(research_outcomes, evidence)
+    with session.no_autoflush:
+        _replay_support_stops(session, candidates, research_outcomes, evidence)
     calendar_invalid = close_invalid + research_invalid
     report = observation_report(candidates, outcomes, windows, as_of_date=as_of_date,
                                 calendar=calendar, research_outcomes=research_outcomes)

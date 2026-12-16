@@ -97,6 +97,81 @@ class DailyRadarRefreshStepRequest(BaseModel):
     market: str = Field(default="TW", min_length=1, max_length=20)
 
 
+class EarlyFlashRunResponse(BaseModel):
+    status: Literal["completed", "market_closed", "waiting_official_archive"]
+    market: str
+    run_date: date
+    candidate_count: int = 0
+    missing_archives: list[str] = Field(default_factory=list)
+
+
+class EarlyFlashBreadth(BaseModel):
+    total: int
+    above_ma20: int
+    pct_above_ma20: float | None
+
+
+class EarlyFlashCandidate(BaseModel):
+    symbol: str
+    name: str
+    close: float
+    previous_close: float
+    change_pct: float
+    ma20: float
+    ma60: float | None
+    bias20: float
+    prior_low_20d: float
+    prior_high_20d: float
+    volume: int
+    avg_volume_20: float
+    volume_ratio: float
+    avg_turnover_value_million: float
+    total_net_shares: int
+    institutional_net_shares: int
+    foreign_net_shares: int
+    investment_trust_net_shares: int
+    institutional_net_shares_5d: int | None
+    institutional_volume_ratio: float
+    consecutive_buy_days: int
+    foreign_buy_days: int
+    investment_trust_buy_days: int
+    early_score: int = Field(ge=0, le=100)
+    primary_bucket: DailyRadarBucket
+    warnings: list[str]
+
+
+class EveningReviewSelection(BaseModel):
+    symbol: str
+    name: str
+    formal_rank: int
+    formal_score: int
+    margin_crowding: bool
+
+
+class EveningReviewDrop(BaseModel):
+    symbol: str
+    name: str
+    reason: str
+
+
+class EveningReview(BaseModel):
+    retained: list[EveningReviewSelection]
+    dropped: list[EveningReviewDrop]
+    newly_promoted: list[EveningReviewSelection]
+
+
+class DailyRadarEarlyFlashResponse(BaseModel):
+    status: Literal["completed", "none"]
+    market: str
+    run_date: date | None = None
+    generated_at: datetime | None = None
+    market_overview: dict[str, EarlyFlashBreadth] = Field(default_factory=dict)
+    candidates: list[EarlyFlashCandidate] = Field(default_factory=list)
+    formal_published: bool = False
+    formal_run_id: int | None = None
+    evening_review: EveningReview | None = None
+
+
 class DailyRadarRefreshStepResponse(BaseModel):
     status: Literal["completed", "failed"]
     step: str
@@ -135,6 +210,22 @@ class DailyRadarManagedRawDataRefreshResponse(BaseModel):
     missing_record_count: int = Field(default=0, ge=0)
     deferred_recent_symbol_count: int = Field(default=0, ge=0)
     error_codes: list[str] = Field(default_factory=list)
+
+
+class DailyRadarMarketEventsRefreshRequest(BaseModel):
+    run_date: date | None = None
+    market: Literal["TW"] = "TW"
+
+
+class DailyRadarMarketEventsRefreshResponse(BaseModel):
+    status: Literal["completed", "partial", "failed"]
+    run_date: date
+    surveillance_symbol_count: int
+    upcoming_ex_rights_symbol_count: int
+    records_written: int
+    datasets_succeeded: int
+    datasets_failed: int
+    errors: list[dict[str, Any]]
 
 
 class DailyRadarMarketBarsRefreshRequest(BaseModel):
@@ -335,6 +426,8 @@ class DailyRadarPoolComparison(BaseModel):
 
 
 class DailyRadarResearchQualityStats(DailyRadarPoolQualityStats):
+    stop_triggered_count: int = 0
+    stop_triggered_rate: float | None = None
     median_return_pct: float | None
     worst_decile_mean_return_pct: float | None
     worst_adverse_excursion_pct: float | None
@@ -375,6 +468,8 @@ class DailyRadarResearchComparison(BaseModel):
     last_evaluated_date: date | None
     calendar_through_date: date | None
     cost_scenarios: dict[str, DailyRadarResearchPoolComparison]
+    total_return_scenarios: dict[str, DailyRadarResearchPoolComparison] = Field(default_factory=dict)
+    stop_loss_scenarios: dict[str, DailyRadarResearchPoolComparison] = Field(default_factory=dict)
 
 
 class DailyRadarValidationExample(BaseModel):

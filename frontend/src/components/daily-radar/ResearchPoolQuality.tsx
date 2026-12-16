@@ -1,13 +1,19 @@
 import type { DailyRadarResearchComparison } from "../../lib/dailyRadarTypes";
 import { PoolAssumptions, PoolBasis, PoolTable } from "./PoolQuality";
-import { coveragePercent, marketEventReasons, panel, percent, poolDataGaps, poolGroups, poolUnavailable, riskPartialLabel } from "./ValidationHelpers";
-import { confidenceProgress, confidenceVerdict, scopes, type ValidationScope } from "./ValidationNarrative";
+import { coveragePercent, drawdownMetric, marketEventReasons, panel, percent, poolDataGaps, poolGroups,
+  poolMetric, poolPartialLabel, poolUnavailable, riskPartialLabel, tailMetric } from "./ValidationHelpers";
+import { confidenceProgress, confidenceVerdict, nextOpenModes, scopes, type NextOpenMode, type ValidationScope } from "./ValidationNarrative";
 
 const reasons: Record<string, string> = {
   missing_entry_open: "缺少股票次日開盤價",
   missing_benchmark_entry_open: "缺少大盤次日開盤價",
   price_basis_mismatch: "價格口徑不一致",
   research_basis_mismatch: "保存結果口徑不一致",
+  reference_missing: "缺少有效防守價",
+  stop_basis_mismatch: "防守價尺度不一致",
+  missing_stop_simulation_bars: "缺少停損回放日線",
+  missing_stop_dividend_dates: "缺少可核對的除息日期或金額",
+  missing_total_return_dividend_dates: "缺少可核對的持有期間除息日期或金額",
   price_provenance_missing: "價格來源不明",
   corporate_action_provenance_missing: "除權息資料待確認",
   ...marketEventReasons,
@@ -25,10 +31,44 @@ const reasons: Record<string, string> = {
   signal_date_missing: "訊號日期不明",
   future_signal_date: "訊號日期尚未到達",
 };
-export function ResearchPoolQuality({ comparison, windowDays, cost, scope }: {
-  comparison: DailyRadarResearchComparison; windowDays: number; cost: string; scope: ValidationScope;
-}) {
-  const report = comparison.cost_scenarios[cost];
+type ResearchSelection = {
+  comparison: DailyRadarResearchComparison; cost: string; mode: NextOpenMode; scope: ValidationScope;
+};
+
+export function NextOpenComparison({ comparison, cost, scope, mode }: ResearchSelection) {
+  return (
+    <section data-testid="next-open-comparison" aria-label="次日開盤三種口徑對照" className="space-y-2">
+      <p className="text-xs text-text-secondary">{scopes[scope].short} · 假設總成本 {cost}% · 各口徑依可用樣本分別統計</p>
+      <div className="grid gap-2 md:grid-cols-3">
+        {nextOpenModes.map(([key, label]) => {
+          const stats = comparison[key]?.[cost]?.[scopes[scope].pool];
+          const unavailable = poolUnavailable(stats);
+          return (
+            <section key={key} className={`min-w-0 rounded-xl border p-3 text-xs ${key === mode
+              ? "border-accent bg-accent-soft" : "border-border bg-surface-raised"}`}>
+              <h4 className="font-semibold text-text-primary">{label}</h4>
+              {!stats || unavailable ? <p className="mt-2 text-text-muted">{unavailable}</p> : <>
+                <p className="mt-1 text-text-muted">{stats.evaluated_count} 筆有效 · {poolPartialLabel(stats) ?? "完整覆蓋"}</p>
+                <dl className="mt-2 space-y-1.5 tabular-nums text-text-secondary">
+                  <div className="flex flex-wrap justify-between gap-1"><dt>超額報酬中位數</dt><dd className="font-semibold">{poolMetric(stats, stats.median_excess_return_pct)}</dd></div>
+                  <div className="flex flex-wrap justify-between gap-1"><dt>總報酬中位數</dt><dd>{poolMetric(stats, stats.median_return_pct)}</dd></div>
+                  <div className="flex flex-wrap justify-between gap-1"><dt>最差 10% 平均</dt><dd>{tailMetric(stats)}</dd></div>
+                  <div className="flex flex-wrap justify-between gap-1"><dt>中位回撤</dt><dd>{drawdownMetric(stats, stats.median_adverse_excursion_pct)}</dd></div>
+                  {key === "stop_loss_scenarios" && <div className="flex flex-wrap justify-between gap-1">
+                    <dt>觸及停損比例</dt><dd>{poolMetric(stats, stats.stop_triggered_rate, true)}</dd>
+                  </div>}
+                </dl>
+              </>}
+            </section>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+export function ResearchPoolQuality({ comparison, windowDays, cost, scope, mode }: ResearchSelection & { windowDays: number }) {
+  const report = comparison[mode]?.[cost];
   if (!report) return <p className={panel}>假設總成本 {cost}% · 此成本情境尚無已保存研究資料。</p>;
   const { confidence: ci } = report;
   const stats = report[scopes[scope].pool];
@@ -37,7 +77,7 @@ export function ResearchPoolQuality({ comparison, windowDays, cost, scope }: {
   return (
     <section data-testid="research-pool-quality" className={panel}>
       <h3 className="font-semibold text-text-primary">候選池選股與排序品質 · {windowDays} 日 · 次日開盤</h3>
-      <PoolBasis windowDays={windowDays} nextOpen />
+      <PoolBasis windowDays={windowDays} nextOpen mode={mode} />
       <p className="mt-2 text-xs text-text-secondary">假設總成本 {cost}% · 可在上方進階口徑切換</p>
       {!comparison.last_evaluated_date && <p className="mt-3 text-sm text-text-secondary">
         尚未保存次日開盤驗證結果。需要驗證排程完成，或等待窗口滿期後才有數字。
@@ -51,8 +91,8 @@ export function ResearchPoolQuality({ comparison, windowDays, cost, scope }: {
         </div>
         <p className="mt-2">未滿期 {stats.immature_count} 筆 · 事件排除 {stats.excluded_event_count ?? "—"} 筆 · 異常缺漏 {poolDataGaps(stats)} 筆</p>
       </section>
-      <PoolTable comparison={report} research={report} scope={scope} />
-      <PoolAssumptions comparison={report} cost={cost} />
+      <PoolTable comparison={report} research={report} scope={scope} mode={mode} />
+      <PoolAssumptions comparison={report} cost={cost} mode={mode} />
       <section aria-label="比較可信度" data-testid="research-confidence"
         className="mt-4 space-y-2 border-t border-border-subtle pt-3 text-xs leading-relaxed text-text-muted">
         <h4 className="text-sm font-semibold text-text-primary">入池比未入選強，是穩定優勢還是短期巧合？</h4>
@@ -72,12 +112,12 @@ export function ResearchPoolQuality({ comparison, windowDays, cost, scope }: {
   );
 }
 
-export function ResearchAudit({ comparison, cost }: { comparison: DailyRadarResearchComparison; cost: string }) {
-  const report = comparison.cost_scenarios[cost];
+export function ResearchAudit({ comparison, cost, mode }: Omit<ResearchSelection, "scope">) {
+  const report = comparison[mode]?.[cost];
   if (!report) return <p>此成本情境尚無已保存研究資料。</p>;
   return (
     <section className="mt-4 text-xs text-text-muted">
-      <h4 className="font-semibold">缺資料原因與結果版本 · 次日開盤 · 假設成本 {cost}%</h4>
+      <h4 className="font-semibold">缺資料原因與結果版本 · 次日開盤 · 假設成本 {cost}% · {nextOpenModes.find(([key]) => key === mode)?.[1]}</h4>
       {poolGroups.map(([key, label]) => (
         <div key={key} className="mt-2">
           <p>

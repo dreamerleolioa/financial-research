@@ -225,3 +225,59 @@ def test_rounded_coverage_below_threshold_hides_research_metrics_at_every_cost()
         for metric in ("median_excess_return_pct", "positive_excess_rate", "median_return_pct",
                        "worst_decile_mean_return_pct", "median_adverse_excursion_pct", "worst_adverse_excursion_pct"):
             assert stats[metric] is None
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"corporate_action_sources": ["yfinance"]}, None),
+    ({}, None),
+    ({"corporate_action_sources": ["official_reports", "yfinance"]}, None),
+    ({"cash_dividends_excluded": 0}, 3),
+    ({"cash_dividend_in_window": 0}, 3),
+    ({"cash_dividend_in_window": 1}, 4),
+    ({"corporate_action_sources": ["official_reports"]}, 5),
+])
+def test_historical_total_requires_evidence_of_earned_cash(fields, expected):
+    c = candidate(1)
+    row = saved(c, 1, gross=3)
+    row["outcome"].update(entry_price=100, target_price=103, benchmark_return_pct=2, cash_dividends_excluded=2)
+    row["outcome"].update(fields)
+    result = comparison([c], [row])
+    assert result["cost_scenarios"]["0"]["selected"]["median_return_pct"] == 3
+    total = result["total_return_scenarios"]["0"]["selected"]
+    assert total["median_return_pct"] == expected
+    if expected is None:
+        assert total["missing_reasons"] == {"missing_total_return_dividend_dates": 1}
+
+
+def test_parallel_research_uses_historical_cash_and_separate_stop_coverage():
+    rows = [candidate(i) for i in range(1, 11)]
+    outcomes = [saved(c, 1, gross=3) for c in rows]
+    for i, row in enumerate(outcomes):
+        row["outcome"].update(entry_price=100, target_price=103, benchmark_return_pct=2,
+                              cash_dividends_excluded=1, corporate_action_sources=["official_reports"])
+        if i < 9:
+            row["outcome"]["stop_loss_simulation"] = {
+                "status": "evaluated", "triggered": i < 6, "return_pct": -1, "excess_return_vs_benchmark_pct": -3,
+                "max_adverse_excursion_pct": -2}
+    result = comparison(rows, outcomes)
+    for cost in ("0", "0.5", "1"):
+        price = result["cost_scenarios"][cost]["selected"]
+        total = result["total_return_scenarios"][cost]["selected"]
+        stop = result["stop_loss_scenarios"][cost]["selected"]
+        assert price["median_return_pct"] == 3 - float(cost)
+        assert total["median_return_pct"] == 4 - float(cost)
+        assert total["median_excess_return_pct"] == 2 - float(cost)
+        assert total["stop_triggered_count"] == price["stop_triggered_count"] == 0
+        assert price["stop_triggered_rate"] is total["stop_triggered_rate"] is None
+        assert stop["median_return_pct"] == -1 - float(cost)
+        assert stop["median_adverse_excursion_pct"] == -2
+        assert stop["coverage_status"] == "partial"
+        assert stop["stop_triggered_count"] == 6 and stop["stop_triggered_rate"] == pytest.approx(6 / 9)
+    outcomes[0]["outcome"]["stop_loss_simulation"] = {"status": "stop_basis_mismatch"}
+    outcomes[0]["outcome"]["cash_dividends_excluded"] = None
+    result = comparison(rows, outcomes)
+    stop = result["stop_loss_scenarios"]["0"]["selected"]
+    assert stop["coverage_status"] == "insufficient" and stop["stop_triggered_rate"] is None
+    assert stop["missing_reasons"]["stop_basis_mismatch"] == 1
+    assert result["total_return_scenarios"]["0"]["selected"]["evaluated_count"] == 9
+    assert result["cost_scenarios"]["0"]["selected"]["coverage_status"] == "complete"

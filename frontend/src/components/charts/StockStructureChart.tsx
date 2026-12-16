@@ -26,16 +26,24 @@ const dark: typeof light = {
   ma20: "#38bdf8", ma60: "#c4b5fd", entryLow: "#2dd4bf", entryHigh: "#e879f9",
   support: "#2dd4bf", avwap: "#facc15", stop: "#fda4af", ceiling: "#fdba74",
 };
-const linePriority = { avwap: 0, support: 1, entryLow: 2, entryHigh: 3, ceiling: 4, stop: 5 };
-type Level = { label: string; title: string; price: number; color: keyof typeof linePriority };
-const legendMarkers: Record<Level["color"], string> = {
-  entryLow: "h-2.5 w-2.5 rounded-full bg-teal-600 dark:bg-teal-400",
-  entryHigh: "h-2.5 w-2.5 rounded-sm rotate-45 bg-fuchsia-600 dark:bg-fuchsia-400",
-  support: "h-2 w-2 rounded-full bg-teal-600 dark:bg-teal-400",
-  avwap: "h-2 w-2 rounded-full bg-amber-600 dark:bg-yellow-400",
-  stop: "h-2 w-2 rounded-full bg-rose-600 dark:bg-rose-300",
-  ceiling: "h-2 w-2 rounded-full bg-orange-600 dark:bg-orange-300",
+const linePriority = { avwap: 0, support: 1, ceiling: 1, entryLow: 2, entryHigh: 2, stop: 3 };
+type Level = { label: string; price: number; color: keyof typeof linePriority };
+const legendColors: Record<Level["color"], string> = {
+  entryLow: "text-teal-600 dark:text-teal-400",
+  entryHigh: "text-fuchsia-600 dark:text-fuchsia-400",
+  support: "text-teal-600 dark:text-teal-400",
+  avwap: "text-amber-600 dark:text-yellow-400",
+  stop: "text-rose-600 dark:text-rose-300",
+  ceiling: "text-orange-600 dark:text-orange-300",
 };
+const levelStyles = {
+  dotted: { lineStyle: LineStyle.Dotted, dash: "1 3" },
+  dashed: { lineStyle: LineStyle.Dashed, dash: "4 3" },
+  longDash: { lineStyle: LineStyle.LargeDashed, dash: "9 4" },
+};
+function levelStyle(color: Level["color"]) {
+  return color === "avwap" ? levelStyles.dotted : color === "entryHigh" ? levelStyles.longDash : levelStyles.dashed;
+}
 type Bar = {
   time: string;
   close: number;
@@ -77,13 +85,13 @@ function average(bars: Bar[], period: number) {
 
 function priceLevels({ plan, radarIndicators, symbol, observation, localAvwap }: Props) {
   const levels: Level[] = [];
-  function add(label: string, price: unknown, color: Level["color"], title = label) {
-    if (positive(price)) levels.push({ label, title, price, color });
+  function add(label: string, price: unknown, color: Level["color"]) {
+    if (positive(price)) levels.push({ label, price, color });
   }
   add("觀察買區下緣", plan?.entry_low, "entryLow");
   add("觀察買區上緣", plan?.entry_high, "entryHigh");
   add("硬性停損", plan?.stop_loss_price, "stop");
-  add("跳空勿追上限 +3.5%", plan?.chase_limit_price, "ceiling", "跳空勿追上限");
+  add("跳空勿追上限 +3.5%", plan?.chase_limit_price, "ceiling");
   add("支撐價", radarIndicators?.support_level, "support");
   add("壓力價", radarIndicators?.resistance_level, "ceiling");
 
@@ -102,19 +110,35 @@ function priceLevels({ plan, radarIndicators, symbol, observation, localAvwap }:
 }
 
 function mergedPriceLines(levels: Level[]) {
-  // Keep legend order in the title, even when a later level sets the line style.
   const lines = new Map<string, Level>();
   for (const level of levels) {
     const key = level.price.toFixed(2);
     const previous = lines.get(key);
-    if (!previous) {
-      lines.set(key, level);
-      continue;
-    }
-    const priority = linePriority[level.color] > linePriority[previous.color] ? level : previous;
-    lines.set(key, { ...priority, title: `${previous.title} · ${level.title}` });
+    if (!previous || linePriority[level.color] > linePriority[previous.color]) lines.set(key, level);
   }
-  return [...lines.values()];
+  return [...lines.values()].sort((a, b) => linePriority[b.color] - linePriority[a.color]);
+}
+
+function visiblePriceLabels(data: ChartData, lines: Level[], from: number, to: number) {
+  const { bars, candles, averages } = data;
+  const visible = bars.slice(Math.max(0, Math.floor(from)), Math.max(0, Math.ceil(to) + 1));
+  if (!visible.length) return lines.map(() => false);
+  const values = lines.map(line => line.price);
+  for (const bar of visible) values.push(bar.range?.low ?? bar.close, bar.range?.high ?? bar.close);
+  for (const { points } of averages) {
+    for (const point of points) {
+      if (point.time >= visible[0].time && point.time <= visible.at(-1)!.time) values.push(point.value);
+    }
+  }
+  const span = Math.max(...values) - Math.min(...values);
+  // A partial candle is drawn with markers, which have no last-value label.
+  const last = candles ? bars.filter(bar => bar.range?.open != null).at(-1) : bars.at(-1);
+  const occupied = last ? [last.close] : [];
+  return lines.map(({ price }) => {
+    if (occupied.some(value => Math.abs(price - value) < span * .065 || value.toFixed(2) === price.toFixed(2))) return false;
+    occupied.push(price);
+    return true;
+  });
 }
 
 function buildChartData(props: Props) {
@@ -147,7 +171,7 @@ function PricePlot({ data }: { data: ChartData }) {
       width: host.clientWidth, height: 300,
       layout: { background: { type: ColorType.Solid, color: "transparent" }, attributionLogo: false, fontSize: 11 },
       rightPriceScale: { scaleMargins: { top: 0.08, bottom: volume ? 0.24 : 0.08 } },
-      timeScale: { minBarSpacing: 0.5, lockVisibleTimeRangeOnResize: true },
+      timeScale: { rightOffset: 3, minBarSpacing: 0.5, lockVisibleTimeRangeOnResize: true },
       handleScroll: { vertTouchDrag: false },
     });
     // Price lines do not participate in the default scale. Keep stops and ceilings in view.
@@ -194,14 +218,23 @@ function PricePlot({ data }: { data: ChartData }) {
       series.setData(points);
       return { series, color };
     });
-    const lines = mergedPriceLines(levels).map(({ price, color, title }) => ({
+    const merged = mergedPriceLines(levels);
+    const labels = visiblePriceLabels(data, merged, 0, bars.length - 1);
+    const lines = merged.map(({ price, color }, index) => ({
       line: prices.createPriceLine({
-        price, title, axisLabelVisible: true, lineWidth: 1,
-        lineStyle: color === "avwap" ? LineStyle.Dotted
-          : color === "entryHigh" ? LineStyle.LargeDashed : LineStyle.Dashed,
+        price, title: "", axisLabelVisible: labels[index], lineWidth: 1, lineStyle: levelStyle(color).lineStyle,
       }),
       color,
     }));
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+      if (!range || !lines.length) return;
+      const next = visiblePriceLabels(data, merged, range.from, range.to);
+      lines.forEach(({ line }, index) => {
+        if (labels[index] === next[index]) return;
+        labels[index] = next[index];
+        line.applyOptions({ axisLabelVisible: next[index] });
+      });
+    });
 
     function applyTheme() {
       const palette = root.classList.contains("dark") ? dark : light;
@@ -285,7 +318,9 @@ export const StockStructureChart = memo(function StockStructureChart(props: Prop
         ))}
         {levels.map(({ label, price, color }) => (
           <li key={label} className="flex max-w-full flex-wrap items-center gap-x-1.5 rounded-md bg-card-hover px-2 py-1">
-            <span className={legendMarkers[color]} />
+            <svg aria-hidden="true" className={legendColors[color]} width="24" height="10">
+              <path d="M0 5H24" stroke="currentColor" strokeWidth="2" strokeDasharray={levelStyle(color).dash} />
+            </svg>
             {label} <strong className="font-semibold text-text-primary">{price}</strong>
           </li>
         ))}

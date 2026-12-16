@@ -36,6 +36,7 @@ class PrefilterConfig:
 REASON_TEXT: dict[str, str] = {
     "low_liquidity": "20日平均成交金額低於觀察門檻",
     "fundamental_loss": "近期財報處於虧損且無單季轉盈證據",
+    "disposal_stock": "處於處置交易管制期間",
     "min_price": "收盤價低於最低觀察門檻",
     "data_gap": "近60個交易日資料缺漏過多",
     "stale_core_data": "核心資料日期過舊",
@@ -120,6 +121,14 @@ def prefilter_record(
                 threshold=effective_min_turnover,
             )
         )
+
+    event = _mapping(_mapping(selection_signals).get("event_risk"))
+    if event.get("is_disposal") is True:
+        reasons.append(_reason(
+            "disposal_stock", disposal_status=event.get("disposal_status"),
+            disposal_start_date=event.get("disposal_start_date"), disposal_end_date=event.get("disposal_end_date"),
+            disposal_measures=event.get("disposal_measures"), disposal_reason=event.get("disposal_reason"),
+        ))
 
     if fundamental.get("is_loss_making") is True:
         reasons.append(_reason(

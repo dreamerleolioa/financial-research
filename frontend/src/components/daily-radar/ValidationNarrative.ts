@@ -9,6 +9,12 @@ import {
 
 export type ValidationScope = "top_3" | "top_5" | "all_selected";
 export type ReturnBasis = "next_open" | "signal_close";
+export const nextOpenModes = [
+  ["cost_scenarios", "純價格持有到期"],
+  ["total_return_scenarios", "含現金股息總報酬"],
+  ["stop_loss_scenarios", "觸及防守停損對照"],
+] as const;
+export type NextOpenMode = (typeof nextOpenModes)[number][0];
 
 export const scopes = {
   top_3: { label: "優先觀察（前 3 檔）", short: "前 3 檔", pool: "top_3", remaining: "remaining_after_3", limit: 3 },
@@ -93,7 +99,7 @@ export function returnNarrative(cohort: DailyRadarValidationCohort, days: number
   const availability = poolUnavailable(stats);
   const partial = poolPartialLabel(stats);
   const basisNote = basis === "signal_close" ? "訊號日收盤起算，未扣交易成本"
-    : Number(cost) > 0 ? `次日開盤起算，報酬已扣假設成本 ${cost}%` : "次日開盤起算，假設總成本 0%";
+    : Number(cost) > 0 ? `次日開盤起算，報酬已扣假設成本 ${cost}% · 純價格持有到期` : "次日開盤起算，假設總成本 0% · 純價格持有到期";
   const median = stats?.median_excess_return_pct;
   const typical = median == null ? "" : median === 0 ? "中位數與大盤持平。" :
     `以中位數來看，報酬${median > 0 ? "領先" : "落後"}大盤 ${Math.abs(median).toFixed(1)} 個百分點。`;

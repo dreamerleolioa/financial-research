@@ -266,6 +266,96 @@ def test_long_fields_cannot_crowd_out_tracking_or_exceed_discord_limit(db):
     assert result.count("升級") == 5 and result.count("跌破 MA20") == 5
 
 
+def _early_snapshot(db, *, day=DAY):
+    db.add(SharedBackgroundContext(
+        symbol="__MARKET_TW__", context_type="daily_radar_early_flash", freshness="fresh",
+        applicable_consumers=["daily_radar", "*"], source={}, as_of_date=day,
+        replay_key=f"daily_radar_early_flash:TW:{day}",
+        payload={
+            "market_overview": {"TW": {"pct_above_ma20": .625}, "TWO": {"pct_above_ma20": None}},
+            "candidates": [
+                dict(symbol=f"{code}.TW", name="公司" + "🌟" * 80, primary_bucket="support_retest",
+                     close=101, ma20=102, prior_low_20d=98, institutional_net_shares=200_000,
+                     consecutive_buy_days=3, warnings=["注意股警示", "主動式 ETF 減持"])
+                for code in range(1000, 1010)
+            ],
+        },
+    ))
+    db.commit()
+
+
+def test_early_digest_uses_own_daily_receipt_and_never_follows_publication(client, db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    path = "/internal/daily-radar/notify-early-discord"
+    body = BODY | {"webhook_url": URL}
+    sent = []
+    monkeypatch.setattr(digest, "_send", lambda url, content: sent.append(content))
+    assert client.post(path, json=body).json() == {"status": "skipped", "reason": "no_early_flash"}
+    _early_snapshot(db)
+    assert client.post(path, json=body | {"webhook_url": URL + "?invalid"}).json()["reason"] == "invalid_webhook_url"
+    assert client.post(path, json=body).json()["status"] == "sent"
+    assert client.post(path, json=body).json()["status"] == "already_sent"
+    message, = sent
+    assert message.startswith(f"**{DAY} TW 16:45 法人＋量價初版快報（待 21:30 融資覆核）**")
+    assert len(message.encode("utf-16-le")) <= 4000
+    assert "62.5%" in message and "櫃買" in message and "資料不足" in message
+    assert "1004.TW" in message and "1005.TW" not in message
+    assert all(x in message for x in ("公司", "支撐回測", "收盤 101", "前低 98", "注意股警示", "法人"))
+    receipt = db.scalars(select(SharedBackgroundContext).where(
+        SharedBackgroundContext.context_type == "discord_radar_early_digest")).one()
+    assert receipt.replay_key == f"discord_early_digest:TW:{DAY}"
+    assert client.post(path, json=body | {"force": True}).json()["status"] == "sent"
+    publish(db, candidate(1000))
+    for force in (False, True):
+        assert client.post(path, json=body | {"force": force}).json() == {
+            "status": "skipped", "reason": "formal_run_already_published"}
+    assert len(sent) == 2
+    assert client.post(PATH, json=body).json()["status"] == "sent"
+    assert "晚間融資覆核" in sent[-1]
+
+
+def test_early_digest_rechecks_publication_after_waiting_for_receipt(client, db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import discord_digest as digest
+
+    _early_snapshot(db)
+    deliver = digest._deliver_digest
+
+    def publish_during_delivery(session, **kwargs):
+        publish(session, candidate(1000))
+        return deliver(session, **kwargs)
+
+    monkeypatch.setattr(digest, "_deliver_digest", publish_during_delivery)
+    monkeypatch.setattr(digest, "_send", lambda *_: pytest.fail("an evening run overtook the preview"))
+    response = client.post("/internal/daily-radar/notify-early-discord", json=BODY | {"webhook_url": URL})
+    assert response.json() == {"status": "skipped", "reason": "formal_run_already_published"}
+    assert db.scalar(select(SharedBackgroundContext).where(
+        SharedBackgroundContext.context_type == "discord_radar_early_digest")) is None
+
+
+def test_evening_review_is_dated_and_preserves_both_recent_sections(db):
+    from ai_stock_sentinel.daily_radar.discord_digest import build_digest
+
+    _early_snapshot(db, day=DAY - timedelta(days=1))
+    for days, start in [(3, 2000), (4, 2010)]:
+        publish(db, *(candidate(i) for i in range(start, start + 10)), day=DAY - timedelta(days=days))
+    rows = [candidate(i, repeat="upgraded" if i < 2010 else "repeat",
+                      indicators={"ma20": 101 if i >= 2010 else 99}, risk_labels=["🌟" * 300] * 20)
+            for i in range(2000, 2020)]
+    for row in rows:
+        row.name = "🌟" * 100
+    run = publish(db, *rows, candidate(1000), candidate(1001, shadow=True, prefilter_status="rejected",
+                  prefilter_reasons=[{"code": "margin_crowding"}]),
+                  errors=[{"code": "prefilter_rejected", "symbol": "1002.TW", "reasons": ["low_liquidity"]}])
+    assert "晚間融資覆核" not in build_digest(db, run)
+    _early_snapshot(db)
+    result = build_digest(db, run)
+    review = result.split("**晚間融資覆核（對照 16:45 初版）**")[1].split("**近期焦點")[0]
+    assert all(word in review for word in ("續留 1", "1000", "1001", "融資偏擁擠", "1002", "初篩", "新進", "2004"))
+    assert len(result.encode("utf-16-le")) <= 4000
+    assert result.count("升級") == 5 and result.count("跌破 MA20") == 5
+
+
 def test_notify_requires_token_and_skips_without_webhook_or_published_run(client, db, monkeypatch):
     assert client.post(PATH, json=BODY, headers={"Authorization": "Bearer wrong"}).status_code == 403
     assert client.post(PATH, json={}).status_code == 422

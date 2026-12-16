@@ -2,8 +2,8 @@ import logging as _logging
 import os
 from dataclasses import dataclass
 
-# Risk-budget sizing and Radar evidence invalidate pre-3.0 analysis caches.
-STRATEGY_VERSION = "3.0.0"
+# Event vetoes and warnings invalidate analyses produced before 3.1.
+STRATEGY_VERSION = "3.1.0"
 
 
 @dataclass(slots=True, frozen=True)

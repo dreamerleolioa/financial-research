@@ -129,7 +129,7 @@ TanStack Query 管理 server state：
 
 ### Wave 1 風控與互動圖表
 
-後端 `STRATEGY_VERSION = "3.0.0"` 決定價位、風險與部位。前端 `analysisSchemas.ts` 保留舊回應相容性，檢查新數值欄位，拒絕以字串或布林值代替數字。`AnalyzePage` 優先讀取 `position_risk_plan`，也接受 `action_plan` 中的巢狀計畫或平鋪欄位。缺少計畫時沿用原觀察區間與風險控制參考。
+後端決定價位、風險與部位。Wave 3 將 `STRATEGY_VERSION = "3.0.0"` 升為 `STRATEGY_VERSION = "3.1.0"`，沿用既有紅橘燈顯示市場事件。前端 `analysisSchemas.ts` 保留舊回應相容性，檢查新數值欄位，拒絕以字串或布林值代替數字。`AnalyzePage` 優先讀取 `position_risk_plan`，也接受 `action_plan` 中的巢狀計畫或平鋪欄位。缺少計畫時沿用原觀察區間與風險控制參考。
 
 - `red_flags` 只顯示標題和說明。任一 `veto` 以紅燈顯示觀望 0%，即使回應夾帶正部位也不可顯示該上限。僅有 `warning` 時顯示橘色風險降級警示。
 - 風控卡列出觀察買區、跳空勿追上限、硬性停損防守價及風險預算部位上限。收盤使用 `max_position_pct`，盤中獨立標示 `intraday_estimated_max_position_pct` 與收盤確認前不建新倉。
@@ -138,6 +138,12 @@ TanStack Query 管理 server state：
 - `lib/redTeamPrompt.ts` 的 `buildRedTeamPromptCopyText` 在原客觀資料包前加入短、中波段反方提問，要求引用數據、說明失效條件並列出待查事件。三種複製操作共用剪貼簿與狀態回饋，均不發送外部分析請求。
 
 ## Daily Radar Surface
+
+Wave 3 的觀察名單並行讀取最新正式批次與 `GET /daily-radar/early-flash`，兩個查詢分開快取，手動整理時同時更新。`EarlyFlashCard` 在正式版尚未發布時顯示 16:45 初版、雙市場 MA20 廣度、法人與量價焦點，尚無正式批次也能查看。點選焦點連到 `/analyze?symbol=...`。21:30 正式版與快報日期相同時改為預設收合的覆核差異。正式候選的注意股與近 10 日除權息徽章由 `PENALTY_BADGES` 映射，未知代碼不直接顯示。
+
+「模擬報酬與風險」的次日開盤模式以同一關注範圍、天期及成本並列三張摘要。純價格持有到期、含現金股息總報酬與觸及防守停損對照各自套用覆蓋率門檻，選取後同步更新明細表、計算前提、可信度及稽核缺口。舊回應缺少新口徑時顯示資料不足。上方歷史趨勢與個股實例保留純價格口徑。
+
+`StockStructureChart` 在時間軸右側保留三根日 K 空間，水平線不在繪圖區標示名稱。圖例保留每條線的名稱、線型、顏色及精確價格。價格軸先保留最近收盤，再依硬性停損、觀察買區、支撐壓力、AVWAP 的順序顯示標籤。間距小於可視價格跨度 6.5% 時僅隱藏次要標籤，縮放後重算。
 
 最新結果由 `features/daily-radar/queries.ts` 的 TanStack Query hook 管理，快取 60 秒。切頁返回先呈現快取，過期時背景更新；手動更新失敗保留上次結果並明示錯誤。沒有公開結果的 404 視為空結果。讀取支援 AbortSignal，登入身分切換仍取消並清除全部 query cache。
 

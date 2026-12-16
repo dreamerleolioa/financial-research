@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar import dependencies
 from ai_stock_sentinel.daily_radar.cooldown import apply_cooldown_status, radar_trading_dates
+from ai_stock_sentinel.daily_radar.early_flash import read_early_flash
 from ai_stock_sentinel.daily_radar.presenter import (
     history_response,
     matches_bucket,
@@ -20,12 +21,23 @@ from ai_stock_sentinel.daily_radar.repository import (
     get_latest_daily_radar_run,
     get_symbol_candidate_history,
 )
-from ai_stock_sentinel.daily_radar.schemas import DailyRadarRunResponse, DailyRadarValidationResponse
+from ai_stock_sentinel.daily_radar.schemas import (
+    DailyRadarEarlyFlashResponse, DailyRadarRunResponse, DailyRadarValidationResponse,
+)
 from ai_stock_sentinel.daily_radar.validation_snapshots import read_cached_observation_validation
 from ai_stock_sentinel.db.session import get_db
 
 
 router = APIRouter()
+
+
+@router.get("/daily-radar/early-flash")
+def get_daily_radar_early_flash_endpoint(
+    market: str = Query(default="TW", min_length=1, max_length=20),
+    run_date: date | None = None,
+    db: Session = Depends(get_db),
+) -> DailyRadarEarlyFlashResponse:
+    return read_early_flash(db, market=market, run_date=run_date)
 
 
 @router.get("/daily-radar/latest", response_model=DailyRadarRunResponse, response_model_exclude_none=True)

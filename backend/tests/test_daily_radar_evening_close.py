@@ -120,3 +120,99 @@ def test_evening_workflow_cli_preserves_date_after_optional_managed_failure(monk
             assert step["continue-on-error"] == "true" and calls[-1] == "refresh-managed-raw-data"
     assert calls == ["refresh-ohlcv", "refresh-managed-raw-data", "refresh-market-context", "run-scoring", "notify-discord"]
     assert "PRIVATE.TW" not in capsys.readouterr().out
+
+
+def test_early_flash_waits_for_archive_jobs_and_refreshes_announcements_once():
+    path = Path(__file__).parents[2] / ".github/workflows/daily-radar.yml"
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    options = workflow["on"]["workflow_dispatch"]["inputs"]["step"]["options"]
+    for step in ("refresh-market-events", "run-early-flash"):
+        assert step in options
+        assert f"inputs.step != '{step}'" in jobs["durable-radar"]["if"]
+    assert "github.event.schedule != '45 8 * * 1-5'" in jobs["durable-radar"]["if"]
+    early = jobs["early-radar-flash"]
+    assert early["needs"] == ["resolve-run-context", "refresh-market-bars", "durable-radar"]
+    assert "always()" in early["if"]
+    assert "needs.resolve-run-context.result == 'success'" in early["if"]
+    assert "needs.resolve-run-context.outputs.market_open != 'false'" in early["if"]
+    assert "DAILY_RADAR_RELIABILITY_ENABLED" not in early["if"]
+    for trigger in ("45 8 * * 1-5", "45 9 * * 1-5", "run-early-flash"):
+        assert trigger in early["if"]
+    steps = [s for s in early["steps"] if "daily_radar_close.py" in s.get("run", "")]
+    assert [s["run"].split("daily_radar_close.py ")[1].split()[0] for s in steps] == [
+        "refresh-market-events", "refresh-institutional-flows", "refresh-market-bars",
+        "run-early-flash", "notify-early-discord",
+    ]
+    for step in steps[:3]:
+        assert "45 8 * * 1-5" in step["if"] and "run-early-flash" in step["if"]
+        assert step["continue-on-error"] == "true"
+    assert "DISCORD_WEBHOOK_URL" not in early.get("env", {})
+    assert [s for s in early["steps"] if "DISCORD_WEBHOOK_URL" in s.get("env", {})] == [steps[-1]]
+    assert steps[-1]["if"] == "steps.flash.outputs.status == 'completed'"
+    events = jobs["refresh-market-events"]
+    assert "45 8 * * 1-5" not in events["if"]
+    for trigger in ("30 13 * * 1-5", "refresh-market-events"):
+        assert trigger in events["if"]
+    assert "github.event_name == 'schedule'" in events["steps"][-1]["continue-on-error"]
+    for job in ("refresh-full-margin", "durable-radar"):
+        assert "refresh-market-events" in jobs[job]["needs"]
+
+
+@pytest.mark.parametrize("status", ["waiting_official_archive", "market_closed", "completed"])
+def test_flash_only_signals_completed_for_notify_after_date_check(monkeypatch, tmp_path, capsys, status):
+    import daily_radar_close as close
+
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    result = {"status": status, "market": "TW", "run_date": DAY, "candidate_count": 0,
+              "missing_archives": ["private-token"] if status == "waiting_official_archive" else []}
+    monkeypatch.setattr(close, "post", lambda *_: result)
+    assert close.run("https://example.test", "key", DAY, "run-early-flash") == 0
+    assert output.read_text().strip() == f"status={status}"
+    result.update(run_date="2026-12-12")
+    assert close.run("https://example.test", "key", DAY, "run-early-flash") == 1
+    assert output.read_text().strip() == f"status={status}"
+    assert "private-token" not in capsys.readouterr().out
+
+
+def test_delayed_archive_retry_and_early_notification_are_sanitized(monkeypatch, tmp_path, capsys):
+    import daily_radar_close as close
+
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "early-private")
+    monkeypatch.setenv("DISCORD_SENTINEL_WEBHOOK_URL", "other-private")
+    slept = []
+    monkeypatch.setattr(close.time, "sleep", slept.append)
+    requests = []
+    response = {"status": "partial", "run_date": DAY, "errors": ["private-error"]}
+
+    def post(endpoint, token, payload, timeout):
+        step = endpoint.rsplit("/", 1)[-1]
+        requests.append(step)
+        assert token == "private-key"
+        expected = {"run_date": DAY, "market": "TW"}
+        if step == "notify-early-discord":
+            expected["webhook_url"] = "early-private"
+        assert payload == expected
+        if step == "refresh-institutional-flows":
+            raise TimeoutError("private-error")
+        if step == "run-early-flash":
+            return expected | {"status": "completed" if slept else "waiting_official_archive",
+                               "candidate_count": 3 if slept else 0, "missing_archives": [] if slept else ["TW"]}
+        return response
+
+    monkeypatch.setattr(close, "post", post)
+    args = ("https://example.test", "private-key", DAY)
+    assert close.run(*args, "refresh-market-events") == 1
+    response.update(status="completed", errors=[])
+    assert close.run(*args, "refresh-market-events") == 0
+    assert close.run(*args, "refresh-institutional-flows") == 1
+    response.update(start_date=DAY, end_date=DAY, market="TW")
+    assert close.run(*args, "refresh-market-bars") == 0
+    assert close.run(*args, "run-early-flash", wait_for_archives=True) == 0
+    assert len(slept) == 1 and requests.count("run-early-flash") == 2
+    for reason in ("formal_run_already_published", "no_early_flash"):
+        response.update(status="skipped", reason=reason)
+        assert close.run(*args, "notify-early-discord") == 0
+    assert "private" not in capsys.readouterr().out

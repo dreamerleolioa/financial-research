@@ -176,3 +176,22 @@ test("a pending pin locks both controls and cannot populate another account's ca
   await expect(page.getByText("已釘選 0 / 20 檔")).toBeVisible();
   expect(reads()).toBe(before);
 });
+
+test("Official event alerts use readable labels and details on narrow screens", async ({ page }) => {
+  await authenticate(page);
+  const item = sentinelItem("2330.TW", 1);
+  item.alerts = [
+    { code: "red_flag_disposal_stock", severity: "critical", label: "處置股交易管制", detail: "處置期間請留意交易限制" },
+    { code: "red_flag_upcoming_ex_dividend_10d", severity: "warning", label: "近 10 日除權息預告", detail: "留意除息日價格變動" },
+  ];
+  await installApiMocks(page, { sentinelItems: [item] });
+  await page.setViewportSize({ width: 320, height: 850 });
+  await page.goto("/sentinel");
+  const alerts = page.getByRole("list", { name: "風險警報" });
+  for (const alert of item.alerts) {
+    await expect(alerts).toContainText(alert.label);
+    await expect(alerts).toContainText(alert.detail);
+    await expect(alerts).not.toContainText(alert.code);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+});

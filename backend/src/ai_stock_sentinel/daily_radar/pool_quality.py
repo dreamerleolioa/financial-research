@@ -74,6 +74,7 @@ class _WindowMeasurement:
     excess: float | None = None
     gross: float | None = None
     adverse: float | None = None
+    triggered: bool | None = None
 
 
 def _measure(candidate, row, window, calendar, research):
@@ -84,13 +85,14 @@ def _measure(candidate, row, window, calendar, research):
     if row["status"] != "validated":
         return _WindowMeasurement("skipped", row.get("skip_reason") or "validation_skipped")
     data = row.get("outcome") or {}
+    triggered = row.get("stop_triggered") if research else None
     gross = number(data.get("forward_return_pct")) if research else None
     excess = number(data.get("excess_return_vs_benchmark_pct"))
     if not row.get("benchmark_symbol") or excess is None or (research and gross is None):
         return _WindowMeasurement("missing_metric", "missing_return_metric")
     risk = number(data.get("max_adverse_excursion_pct")) if research else None
     return _WindowMeasurement("validated", benchmark=row["benchmark_symbol"], excess=excess, gross=gross,
-                              adverse=risk if risk is not None and -100 <= risk <= 0 else None)
+                              adverse=risk if risk is not None and -100 <= risk <= 0 else None, triggered=triggered)
 
 
 @dataclass
@@ -138,6 +140,9 @@ def _collect_group(members, measurements, *, research, track_dates):
         benchmarks.add(value.benchmark)
         if research:
             returns.append(value.gross)
+            if value.triggered is not None:
+                counts["stop_observations"] += 1
+                counts["triggered"] += int(value.triggered)
             if value.adverse is None:
                 reasons["missing_risk_metric"] += 1
             else:
@@ -158,7 +163,10 @@ def _collect_group(members, measurements, *, research, track_dates):
         disclose_risk = comparable and adverse and (
             (gaps == 0 and missing_risk == 0)
             or _meets_partial_coverage(len(adverse), evaluable))
-        stats.update(risk_sample_count=len(adverse), missing_risk_count=missing_risk, missing_reasons=dict(reasons),
+        show_rate = stats["coverage_status"] != "insufficient" and counts["stop_observations"] == len(excess)
+        stats.update(stop_triggered_count=counts["triggered"],
+                     stop_triggered_rate=counts["triggered"] / len(excess) if show_rate else None,
+                     risk_sample_count=len(adverse), missing_risk_count=missing_risk, missing_reasons=dict(reasons),
                      worst_adverse_excursion_pct=min(adverse) if disclose_risk else None,
                      median_adverse_excursion_pct=round(median(adverse), 4) if disclose_risk else None)
     returns.sort()

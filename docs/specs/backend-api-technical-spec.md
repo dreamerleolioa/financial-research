@@ -5,6 +5,7 @@
 > 類型：技術文件（Technical Doc）
 > 更新日期：2026-12-15
 > 更新摘要：Wave 2 新增獨立的 `/sentinel` 釘選 API。持股、watchlist 與預留歷史趨勢端點已退役。`/analyze` 已移除 LLM 與 RSS 新聞執行路徑，改為 crawl → external data → judge → preprocess → score → strategy 的 deterministic contract。`persist_result` 控制是否讀寫完整分析快取；`skip_ai` 與 `news_text` 只保留 deprecated request 相容。舊 LLM/news response 欄位暫留但固定為空值，舊快取也不得重新送出歷史 AI 內容。本文後段若仍提及 LLM prompt 或 cleaner，視為歷史設計而非現行 runtime contract。
+> Wave 3 的 `STRATEGY_VERSION = "3.1.0"` 在單股分析加入市場事件。處置股觸發 `veto`、扣 15 分且部位為 0%，注意股與近 10 日除權息預告分別扣 5、4 分。哨兵對應嚴重警報與一般警示，同日分析快取也需重驗市場事件。
 > Cache 邊界：Wave 1 使用 `STRATEGY_VERSION = "3.0.0"` 與 `CONFIDENCE_CONFIG_VERSION = "general-analysis-confidence-config-v2"`。舊版風控結果不得跨版本重用。`1.0.0` 與更舊的當日快取可能含新聞／LLM 派生的 confidence、strategy 或 action plan，必須視為版本失效並重跑，不得只清空顯示欄位後沿用派生決策。
 > 現行驗證保留 Determinism Gate、Shared Context Gate 與 Copy Guard Gate，以及退役端點回傳 404、歷史持股資料不參與研究刷新等回歸檢查。
 > Technical profile v4 保留純量化的 `ma20_slope_pct_5d`、`ma60_slope_pct_10d`、`macd_hist_slope_pct_3d`、`macd_hist_trend`、`atr_pct_percentile_60d`、`bollinger_bandwidth_percentile_60d` 與 profile 內的 `temporal_evidence`；移除跨指標綜合判斷 `volatility_regime`、`technical_conflicts`、`signal_conflicts`。新增時序欄位目前全為 evidence-only、`impact=0`，不得改變 `score_summary`；盤中若無日期可證明 completed bars，temporal evidence 必須 fail closed。
@@ -501,6 +502,15 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 - 17:45 TWT：`POST /internal/daily-radar/refresh-market-bars`，以 TWSE/TPEX 官方整表行情刷新 `taiwan_daily_bars`；手動 maintenance/backfill 不受目前 `run_date` 的 `market_open` 結果阻擋，但仍受 180 calendar days range limit 與 endpoint 驗證約束。transport、HTTP 408/425/429/5xx 與 JSON decode 暫時性錯誤最多三次 exponential-backoff attempt，TPEX requests 在同一 provider 內序列化；永久 4xx 與 schema/date mismatch 不 retry。
 - 19:00 TWT：`POST /internal/daily-radar/refresh-avwap`，刷新 `phase1_avwap_snapshots`。
 - 20:00 TWT：`POST /internal/daily-radar/refresh-lending`，刷新 `shared_background_contexts` 的 `lending`。TWSE 借券資料以回應內全市場實際出現的交易日期建立共同日期軸；個股在有效市場日期沒有活動列時必須補 `0`，不得以個股最後活動日誤判 stale/missing；整個查詢區間沒有任何可驗證市場日期時視為 dataset failure。Required segmented refresh 另要求每個 selected symbol 都收到 `as_of_date = run_date` 的 fresh payload；stale/missing 或 provider 少回 symbol 時列出 `missing_symbols` / `missing_symbol_reasons`、step 標 `failed` 並阻擋 scoring。
+
+#### Wave 3 初版快報與事件
+
+- `POST /internal/daily-radar/refresh-market-events` 讀取上市、上櫃的處置與注意公告及除權息預告，分別保存於 `market_surveillance`、`upcoming_ex_rights` 共用背景。預告不寫入已實現股利資料。
+- `POST /internal/daily-radar/run-early-flash` 依指定交易日檢查雙市場法人與最終行情歸檔，回傳 `completed`、`waiting_official_archive` 或 `market_closed`。初版快照只存於 `shared_background_contexts` 的 `daily_radar_early_flash`，不建立正式或預備批次。`POST /internal/daily-radar/notify-early-discord` 使用獨立收據，正式版發布後不再補送初版。
+- `GET /daily-radar/early-flash` 接受 `market`（預設 TW）與選填的 `run_date`。查無適用快照時回傳 `status=none`。省略日期且已有較新正式版時也回傳空狀態。`completed` 包含 `run_date`、`generated_at`、`market_overview`（TW、TWO、all 的 `above_ma20`、`total`、0 至 1 的 `pct_above_ma20` 或 null）、最多 10 檔 `candidates` 及 `formal_published`、`formal_run_id`。同日正式版發布後提供 `evening_review.retained`、`dropped`、`newly_promoted`，以前五檔為初版對照範圍。
+
+#### 正式盤後結算
+
 - 一般排程在台北時間 21:30 呼叫 `POST /internal/daily-radar/refresh-full-margin`，按正式範本 `official_first` 刷新 `full_margin`。成功後同輪接續下列步驟。
 - `POST /internal/daily-radar/refresh-ohlcv`，刷新 selected-symbol `stock_raw_data`，並用 refreshed raw rows 回寫 prepared universe 技術面 tracks。
 - `POST /internal/daily-radar/refresh-managed-raw-data` 補近期一般分析資料，此步失敗仍繼續晚間結算。
@@ -726,6 +736,8 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 - `POST /internal/daily-radar/forward-validation/run`：以 `mode = due` 評估最新公開 run 中已成熟的 5 / 10 / 20 / 40 / 60 交易日窗口；同日 rerun 只採最新公開 run。`return_basis` 預設 `signal_close`，另支援 `next_open`；兩種口徑分開保存，排程依序執行兩種口徑。
   - 新 validated outcome 另保存 `observation_diagnostic`（`daily-radar-observation-v1`）；response 的 `report.observation_diagnostics` 按評分／規則／設定／選股版本與 5／10／20 日窗口，提供固定前 3／5 檔和其餘 selected 的首次觀察比較。突破須連續兩日收盤站上入選時固定壓力，先收盤跌破固定支撐則失效；原 v2 報酬與 due 完成條件維持原契約。Raw 載入／合併會保留同日 OHLC 衝突欄位，窗口內的衝突診斷回報 `insufficient_data`／`candidate_history_gap_or_invalid_ohlc`，不得因後續合併變成 confirmed／invalidated。報告揭露未成熟、重複與未計算舊診斷；缺資料不算失敗，缺結果不遞補前順位。既有已保存診斷不因本修正自動重算。詳細定義見 [Daily Radar 規格](daily-stock-radar-spec.md#122-突破前觀察診斷)。
   - `daily-radar-forward-validation-report-v2` 的 production report 會在 upsert 後重新讀取已持久化的固定日期 cohort，避免 due rerun 只回傳本批新到期窗口。`selection_diagnostics` 分成 `selected`、可比較 `shadow` 與 `eligibility_audit`，逐 cohort 揭露驗證／跳過率，並同時輸出 absolute-positive 與 benchmark-outperformance 的 conditional precision、observed-pool recall 與 shadow miss share。這些指標只描述目前 Daily Radar universe 內且可驗證的比較池，不代表全市場召回率；既有 bucket／rule／risk／ablation 報表維持 selected-only。
+  - Wave 3 保留 `dividends_included=false` 與 `cost_scenarios` 純價格主契約。`GET /daily-radar/validation` 的 `research_pool_comparison[window]` 新增同型別的 `total_return_scenarios`、`stop_loss_scenarios`，各以 `0`、`0.5`、`1` 為成本鍵。停損組的 `stop_triggered_count` 計算觸及筆數，`stop_triggered_rate` 為觸及筆數除以有效筆數，覆蓋不足時為 null。其餘組別分別為 0 與 null。
+  - 驗證結果增存 `cash_dividend_in_window`、`total_return_pct`、`total_excess_return_vs_benchmark_pct` 與 `stop_loss_simulation`。後者成功時提供支撐價、觸及與否、退場日、價格、原因、已取得股息、含息及純價格報酬、超額報酬與最大不利變動。唯讀摘要不傳整段行情。讀取快照升為 `daily-radar-validation-read-v4`，並追蹤本地定版日線變更。舊樣本只在記憶體補算，不改寫歷史或觸發外部抓取。
   - `next_open` 使用 `daily-radar-next-open-price-v2`，從訊號後第一個交易日真實開盤至第 N 個交易日收盤，股票與基準皆為不含股息的價格報酬；明確請求未自動還原的 OHLC 與 corporate actions，不混入 technical snapshot。開盤缺值不以收盤代替；拆併股窗口 terminal skip，其餘來源、行情或口徑缺漏保留 retryable reason。每批最多 32 symbols，保存後按相同版本重讀，重跑不重寫已完成窗口。
 - `POST /internal/analysis-calibration/forward-validation/run`：評估 append-only、final `/analyze` 樣本的 5 / 10 / 20 交易日 outcome。
 - `POST /internal/daily-radar/rule-review/monthly`：輸出 Daily Radar baseline / candidate config、training / holdout 指標、watermark、coverage 與自動修改資格。

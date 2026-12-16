@@ -65,6 +65,7 @@ def _compile_jsonb_for_sqlite(type_, compiler, **kw):
 
 ROOT = Path(__file__).parents[1]
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "daily_radar"
+NEW_V32_RULES = {"risk_attention_stock", "risk_upcoming_ex_dividend"}
 NEW_V31_RULES = {
     "cross_confirmation_monthly_revenue_momentum", "risk_core_operating_loss_or_revenue_slump",
     "risk_market_breadth_divergence", "institutional_single_day_upper_wick_risk",
@@ -75,6 +76,8 @@ def test_rule_registry_covers_every_scoring_rule_and_active_score_driver() -> No
     registry = get_rule_registry()
     assert {code for code, entry in registry.items()
             if entry.first_version == "daily-radar-rules-v3.1"} == NEW_V31_RULES
+    assert {code for code, entry in registry.items()
+            if entry.first_version == "daily-radar-rules-v3.2"} == NEW_V32_RULES
     scoring_source = (ROOT / "src" / "ai_stock_sentinel" / "daily_radar" / "scoring.py").read_text(
         encoding="utf-8"
     )
@@ -817,7 +820,7 @@ def test_replay_workload_counts_bucket_local_ablation_passes_at_limit() -> None:
     expected_passes = (
         1
         + rule_governance_module.SCORING_CANDIDATE_CONFIG_COUNT
-        + 14
+        + 15
         + 22
     )
     maximum_candidates = maximum // expected_passes
@@ -831,7 +834,7 @@ def test_replay_workload_counts_bucket_local_ablation_passes_at_limit() -> None:
         candidate_window_row_count=0,
     )
 
-    assert at_limit["active_ablation_group_count"] == 14
+    assert at_limit["active_ablation_group_count"] == 15
     assert at_limit["active_bucket_ablation_count"] == 22
     assert at_limit["scoring_pass_count"] == expected_passes
     assert at_limit["capacity_exceeded"] is False
@@ -1390,6 +1393,7 @@ def _monthly_replay_engine(
 
 def test_v3_monthly_replay_attributes_selection_rules_and_ablates_all_groups() -> None:
     signals = {
+        "event_risk": {"is_attention": True, "upcoming_ex_dividend": True},
         "fundamental": {"eps_growth_signal": True, "is_loss_making": False, "pe_band": "fair"},
         "chip": {"lending_pressure": "elevated", "major_holders_freshness": "fresh", "thousand_lot_delta_pct_pts": 1},
         "active_etf": {"freshness": "fresh", "direction": "increase", "active_buy_fund_count": 2,
@@ -1410,6 +1414,7 @@ def test_v3_monthly_replay_attributes_selection_rules_and_ablates_all_groups() -
         "active_etf_consensus": "cross_confirmation_active_etf",
         "major_holders_and_lending": "risk_lending_pressure",
         "peer_strength": "cross_confirmation_peer_strength",
+        "event_risk": "risk_attention_stock",
     }
     counts = {r["rule_code"]: r["max_window_sample_count"] for r in report["rule_recommendations"]}
     registry = get_rule_registry()
@@ -1422,8 +1427,13 @@ def test_v3_monthly_replay_attributes_selection_rules_and_ablates_all_groups() -
                 assert all(new_code in r["excluded_rule_codes"] for r in rows)
                 assert registry[new_code].last_reviewed_version == RULE_VERSION
         assert counts[code] == 1
+        if group == "event_risk":
+            assert all(set(r["excluded_rule_codes"]) == NEW_V32_RULES for r in rows)
+            assert counts["risk_upcoming_ex_dividend"] == 1
         for excluded in rows[0]["excluded_rule_codes"]:
             expected = "daily-radar-rules-v3.1" if excluded in NEW_V31_RULES else "daily-radar-rules-v3.0"
+            if excluded in NEW_V32_RULES:
+                expected = "daily-radar-rules-v3.2"
             assert registry[excluded].first_version == expected
             assert registry[excluded].ablation_group == group
             if excluded.startswith("risk_"):

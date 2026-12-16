@@ -33,6 +33,7 @@ def load(name):
 
 
 @pytest.mark.parametrize('path,method', [('/auth/google','POST'),('/analyze','POST'),
+    ('/daily-radar/early-flash', 'GET'),
     ('/internal/daily-radar/run-scoring','POST'),('/daily-radar/latest','GET'),('/auth/me','GET')])
 def test_maintenance_blocks_before_auth_database_or_provider(path, method, monkeypatch):
     monkeypatch.setenv('APP_MAINTENANCE_MODE', 'true')
@@ -70,6 +71,7 @@ def test_public_entry_has_explicit_auth_boundaries_for_every_route():
     from ai_stock_sentinel.auth.dependencies import get_current_user
     from ai_stock_sentinel.calibration.auth import require_calibration_internal_auth
     public = {'/health','/auth/google','/auth/google/code',
+              '/daily-radar/early-flash',
               '/daily-radar/latest','/daily-radar/symbol/{symbol}','/daily-radar/validation','/daily-radar/{run_date}'}
     for route in all_api_routes(app.routes):
         calls = dependency_calls(route.dependant)

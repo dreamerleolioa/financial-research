@@ -72,6 +72,8 @@ def test_cash_dividend_is_disclosed_but_not_added_to_price_return():
     row = evaluate(prices)
     assert row["outcome"]["forward_return_pct"] == 10
     assert row["outcome"]["cash_dividends_excluded"] == 3
+    assert row["outcome"]["cash_dividend_in_window"] == 0
+    assert row["outcome"]["total_return_pct"] == 10
 
 
 def test_immaturity_and_missing_prices_are_distinct_and_future_rows_are_ignored():

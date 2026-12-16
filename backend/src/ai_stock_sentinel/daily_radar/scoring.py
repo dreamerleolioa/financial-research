@@ -22,8 +22,8 @@ from ai_stock_sentinel.daily_radar.types import DailyRadarBucket, DailyRadarRisk
 from ai_stock_sentinel.technical.metrics import normalize_price_value_pct
 
 
-SCORING_VERSION = "daily-radar-scoring-v3.1"
-RULE_VERSION = "daily-radar-rules-v3.1"
+SCORING_VERSION = "daily-radar-scoring-v3.2"
+RULE_VERSION = "daily-radar-rules-v3.2"
 SCORING_CONFIG_VERSION = "daily-radar-scoring-config-v3"
 
 RULE_SCORE_ADJUSTMENTS: dict[str, int] = {
@@ -986,6 +986,18 @@ def _risk_penalties(
         ))
 
     signals = _mapping(record.get("selection_signals"))
+    event = _mapping(signals.get("event_risk"))
+    if event.get("is_attention") is True and event.get("is_disposal") is not True:
+        penalties.append(_penalty(
+            None, -4, "近期遭列注意有價證券，留意波動與處置門檻風險",
+            rule_code="risk_attention_stock", attention_date=event.get("attention_date"),
+        ))
+    if event.get("upcoming_ex_dividend") is True:
+        penalties.append(_penalty(
+            None, -3, "近 10 日內即將除權息，留意除權息跳空與稅費影響",
+            rule_code="risk_upcoming_ex_dividend", ex_dividend_date=event.get("ex_dividend_date"),
+            days_to_ex_dividend=event.get("days_to_ex_dividend"),
+        ))
     fundamental = _mapping(signals.get("fundamental"))
     if reasons := _fundamental_risk_reasons(fundamental):
         penalties.append(_penalty(

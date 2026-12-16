@@ -686,10 +686,10 @@ def test_daily_radar_scoring_preserves_traceable_bucket_rules_and_breakdown() ->
     assert breakdown["risk_penalties"] == []
     assert result["data_dates"]["market_index"] == "2026-05-29"
     assert result["input_snapshot"]["market_context"]["regime"] == "constructive"
-    assert result["scoring_version"] == "daily-radar-scoring-v3.1"
-    assert result["rule_version"] == "daily-radar-rules-v3.1"
-    assert breakdown["scoring_version"] == "daily-radar-scoring-v3.1"
-    assert breakdown["rule_version"] == "daily-radar-rules-v3.1"
+    assert result["scoring_version"] == "daily-radar-scoring-v3.2"
+    assert result["rule_version"] == "daily-radar-rules-v3.2"
+    assert breakdown["scoring_version"] == "daily-radar-scoring-v3.2"
+    assert breakdown["rule_version"] == "daily-radar-rules-v3.2"
 
 
 def test_daily_radar_counterfactual_exclusion_uses_same_input_without_mutating_default_score() -> None:
@@ -789,8 +789,8 @@ def test_daily_radar_scoring_applies_relative_strength_component_and_replayable_
     assert result["data_dates"]["relative_strength"] == "2026-05-29"
     assert result["input_snapshot"]["relative_strength"] == relative_strength
     assert result["input_snapshot"]["versions"] == {
-        "scoring_version": "daily-radar-scoring-v3.1",
-        "rule_version": "daily-radar-rules-v3.1",
+        "scoring_version": "daily-radar-scoring-v3.2",
+        "rule_version": "daily-radar-rules-v3.2",
         "config_version": "daily-radar-scoring-config-v3",
     }
     assert result["input_snapshot"]["replay_input"]["schema_version"] == "daily-radar-replay-input-v2"
@@ -1241,6 +1241,27 @@ def _selection_risk_record() -> dict[str, Any]:
                     "active_buy_fund_count": 0, "active_sell_fund_count": 2},
     )
     return record
+
+
+def test_event_warnings_score_once_and_can_be_ablated_independently():
+    record = _selection_record()
+    risk = dict(is_attention=True, attention_date="2026-12-15", upcoming_ex_dividend=True,
+                ex_dividend_date="2026-12-24", days_to_ex_dividend=9)
+    record["selection_signals"]["event_risk"] = risk
+    result = score_daily_radar_record(record)
+    _assert_score_contract(result)
+    penalties = {p["rule_code"]: p for p in result["score_breakdown"]["risk_penalties"]}
+    expected = {"risk_attention_stock": -4, "risk_upcoming_ex_dividend": -3}
+    assert {code: p["score_adjustment"] for code, p in penalties.items()} == expected
+    assert penalties["risk_attention_stock"]["details"] == {"attention_date": "2026-12-15"}
+    assert penalties["risk_upcoming_ex_dividend"]["details"] == {
+        "ex_dividend_date": "2026-12-24", "days_to_ex_dividend": 9}
+    for code, adjustment in expected.items():
+        ablated = score_daily_radar_record(record, excluded_rule_codes={code})
+        assert ablated["observation_score"] == result["observation_score"] - adjustment
+    risk["is_disposal"] = True
+    remaining, = score_daily_radar_record(record)["score_breakdown"]["risk_penalties"]
+    assert remaining["rule_code"] == "risk_upcoming_ex_dividend"
 
 
 def test_selection_penalties_are_independently_ablated_without_new_labels() -> None:

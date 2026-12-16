@@ -301,6 +301,27 @@ def test_optional_signal_query_failure_keeps_prices_and_session_usable(db, monke
     assert db.scalar(select(TaiwanDailyBar.symbol)) == SYMBOL
 
 
+@pytest.mark.parametrize("disposal", [False, True])
+def test_official_event_alerts_share_local_flags_and_prioritize_disposal(db, disposal):
+    for kind, payload in [
+        ("market_surveillance", {
+            "disposals": [dict(announce_date=str(DAY), start_date=str(DAY), end_date=str(DAY))] if disposal else [],
+            "attentions": [dict(notice_date=str(DAY), reason="波動")],
+        }),
+        ("upcoming_ex_rights", {"events": [dict(ex_date=str(DAY), rights_type="息")]}),
+    ]:
+        db.add(SharedBackgroundContext(
+            symbol=SYMBOL, context_type=kind, applicable_consumers=["*"], as_of_date=DAY,
+            freshness="fresh", source={}, replay_key=kind, payload=payload,
+        ))
+    item = evaluate(db)
+    assert item["status"] == "alert"
+    assert [(alert["code"], alert["severity"]) for alert in item["alerts"]] == [
+        ("red_flag_disposal_stock", "critical") if disposal else ("red_flag_attention_stock", "warning"),
+        ("red_flag_upcoming_ex_dividend_10d", "warning"),
+    ]
+
+
 def test_local_revenue_veto_takes_precedence_over_missing_close(db):
     db.add(SharedBackgroundContext(
         symbol=SYMBOL, context_type="monthly_revenue", applicable_consumers=["daily_radar"],

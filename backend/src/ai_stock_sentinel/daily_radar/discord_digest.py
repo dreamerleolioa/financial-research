@@ -18,12 +18,14 @@ from sqlalchemy.orm import Session, load_only
 
 from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.daily_radar.data_quality import technical_data_dates_match_record_date
+from ai_stock_sentinel.daily_radar.early_flash import evening_review, flash_snapshot, focus_order
 from ai_stock_sentinel.daily_radar.institutional_flow_repository import get_institutional_flows
 from ai_stock_sentinel.daily_radar.local_selection_signals import recent_final_bars, valid_unadjusted_closes
 from ai_stock_sentinel.daily_radar.market_bar_repository import get_taiwan_daily_bars
 from ai_stock_sentinel.daily_radar.observation_validation import canonical_radar_run_ids
 from ai_stock_sentinel.daily_radar.prefilter import REASON_TEXT, SHADOW_EXCLUDED_REASON_CODES
 from ai_stock_sentinel.daily_radar.repository import get_final_raw_data_rows_for_symbols
+from ai_stock_sentinel.daily_radar.schemas import EveningReview
 from ai_stock_sentinel.daily_radar.work_queue import database_now, insert
 from ai_stock_sentinel.db.models import (
     DailyRadarCandidate as Candidate, DailyRadarRun as Run, SharedBackgroundContext as Receipt, TaiwanDailyBar,
@@ -194,19 +196,57 @@ def _tracking(db, run, recent, current):
     return changes
 
 
+def build_early_digest(snapshot: Receipt, market: str) -> str:
+    overview = snapshot.payload["market_overview"]
+
+    def breadth(exchange):
+        ratio = overview[exchange]["pct_above_ma20"]
+        return f"{round(ratio * 100, 2):g}%" if ratio is not None else "資料不足"
+
+    lines = [f"**{snapshot.as_of_date} {market} 16:45 法人＋量價初版快報（待 21:30 融資覆核）**",
+             f"站上 MA20｜大盤 {breadth('TW')}｜櫃買 {breadth('TWO')}", "**初版 Top 5 焦點**"]
+    for row in snapshot.payload["candidates"][:5]:
+        defense = (f"MA20 {row['ma20']:g}" if row["close"] >= row["ma20"]
+                   else f"前低 {row['prior_low_20d']:g}")
+        net = row["institutional_net_shares"]
+        flow = f"法人淨買超 {net:,} 股" if net >= 0 else f"法人淨賣超 {-net:,} 股"
+        for actor, field in (("外資", "foreign_buy_days"), ("投信", "investment_trust_buy_days")):
+            if days := row.get(field):
+                flow += f"・{actor}連買 {days} 日"
+        warnings = "、".join(row["warnings"])[:80]
+        lines.append(f"{_label(row['symbol'], row['name'])}｜{_BUCKETS[row['primary_bucket']]}"
+                     f"｜收盤 {row['close']:g}｜{defense}｜{flow}" + (f"｜{warnings}" if warnings else ""))
+    if not snapshot.payload["candidates"]:
+        lines.append("無入選標的")
+    return _bounded_digest(lines)
+
+
+def _review_lines(review: EveningReview) -> list[str]:
+    def symbols(items):
+        return "、".join(item.symbol for item in items) or "無"
+
+    dropped = "、".join(f"{item.symbol}（{item.reason.split('・')[0]}）" for item in review.dropped)
+    return ["**晚間融資覆核（對照 16:45 初版）**",
+            f"續留 {len(review.retained)} 檔｜{symbols(review.retained)}",
+            f"退榜｜{dropped or '無'}", f"新進 Top 5｜{symbols(review.newly_promoted)}"]
+
+
 def build_digest(db: Session, run: Run) -> str:
     recent = _recent_focus(db, run)
+    snapshot = flash_snapshot(db, market=run.market, run_date=run.run_date)
+    tracked = set(recent)
+    if snapshot:
+        tracked.update(r["symbol"] for r in snapshot.payload["candidates"][:5])
     query = select(Candidate).where(
         Candidate.run_id == run.id,
-        (Candidate.selection_status == "selected") | Candidate.symbol.in_(recent),
+        (Candidate.selection_status == "selected") | Candidate.symbol.in_(tracked),
     ).options(load_only(Candidate.symbol, Candidate.name, Candidate.primary_bucket, Candidate.observation_score,
                         Candidate.selection_status, Candidate.repeat_status, Candidate.risk_labels,
                         Candidate.input_snapshot, Candidate.data_dates, Candidate.prefilter_status, Candidate.prefilter_reasons))
     if run.market == "TW":
         query = query.where(taiwan_stock_symbol_predicate(Candidate.symbol))
     current = {c.symbol: c for c in db.scalars(query)}
-    selected = sorted((c for c in current.values() if c.selection_status == "selected"),
-                      key=lambda c: (c.repeat_status not in {"new", "upgraded"}, -c.observation_score, c.symbol))
+    selected = sorted((c for c in current.values() if c.selection_status == "selected"), key=focus_order)
     market = next((c.input_snapshot["market_context"] for c in selected
                    if (c.input_snapshot or {}).get("market_context")), {})
     overview = f"大盤 {_REGIMES.get(market.get('regime'), '資料不足')}｜入選 {len(selected)} 檔"
@@ -224,12 +264,16 @@ def build_digest(db: Session, run: Run) -> str:
     if market.get("index_breadth_divergence") is True:
         overview += "｜指數與廣度背離"
     changes = _tracking(db, run, recent, current)
-    lines = [f"**{run.run_date} {run.market} 盤後雷達**", overview, "**今日 Top 5 焦點**",
-             *([_focus_line(c, run.run_date) for c in selected[:5]] or ["無入選標的"]),
-             "**近期焦點｜前 5 個公開交易日 Top 10**", "轉強／突破確認", *(changes["strong"] or ["無"]),
-             "轉弱／破線失效", *(changes["weak"] or ["無"])]
-    # Bound fields above so a long name cannot displace either tracking section.
-    return _bounded_digest(lines)
+    header = [f"**{run.run_date} {run.market} 盤後雷達**", overview, "**今日 Top 5 焦點**"]
+    focus = [_focus_line(c, run.run_date) for c in selected[:5]] or ["無入選標的"]
+    review = _review_lines(evening_review(snapshot, run, current)) if snapshot else []
+    footer = [*review, "**近期焦點｜前 5 個公開交易日 Top 10**", "轉強／突破確認", *(changes["strong"] or ["無"]),
+              "轉弱／破線失效", *(changes["weak"] or ["無"])]
+    # Reserve both tracking sections before budgeting the variable-length focus fields.
+    fixed = len("\n".join([*header, *footer]).encode("utf-16-le"))
+    budget = max(0, (4000 - fixed) // len(focus) - 2)
+    focus = [line.encode("utf-16-le")[:budget].decode("utf-16-le", errors="ignore") for line in focus]
+    return _bounded_digest([*header, *focus, *footer])
 
 
 def _bounded_digest(lines: list[str]) -> str:
@@ -337,6 +381,27 @@ def _send(url: str, content: str) -> None:
         connection.close()
 
 
+def notify_early_discord(db: Session, *, market: str, run_date: date, force: bool = False,
+                         webhook_url: str | None = None) -> dict:
+    published = canonical_radar_run_ids(market=market, start_date=run_date, end_date=run_date)
+    if db.scalar(published) is not None:
+        return {"status": "skipped", "reason": "formal_run_already_published"}
+    snapshot = flash_snapshot(db, market=market, run_date=run_date)
+    if snapshot is None:
+        return {"status": "skipped", "reason": "no_early_flash"}
+    url = os.getenv("DISCORD_WEBHOOK_URL", "").strip() or (webhook_url or "").strip()
+    if not url:
+        return {"status": "skipped", "reason": "webhook_not_configured"}
+    if not _WEBHOOK.fullmatch(url):
+        return {"status": "skipped", "reason": "invalid_webhook_url"}
+    return _deliver_digest(
+        db, run_date=run_date, run_id=None, force=force, url=url,
+        symbol=f"__MARKET_{market}__", context_type="discord_radar_early_digest",
+        key=f"discord_early_digest:{market}:{run_date}", build=lambda: build_early_digest(snapshot, market),
+        already_published=lambda: db.scalar(published) is not None,
+    )
+
+
 def notify_discord(db: Session, *, market: str, run_date: date, force: bool = False,
                    webhook_url: str | None = None, sentinel_webhook_url: str | None = None) -> dict:
     url = os.getenv("DISCORD_WEBHOOK_URL", "").strip() or (webhook_url or "").strip()
@@ -373,8 +438,9 @@ def notify_discord(db: Session, *, market: str, run_date: date, force: bool = Fa
 
 
 def _deliver_digest(
-    db: Session, *, run_date: date, run_id: int, force: bool, url: str, symbol: str,
+    db: Session, *, run_date: date, run_id: int | None, force: bool, url: str, symbol: str,
     context_type: str, key: str, build: Callable[[], str],
+    already_published: Callable[[], bool] | None = None,
 ) -> dict:
     def digest_with_hash() -> tuple[str, str]:
         content = build()
@@ -417,6 +483,10 @@ def _deliver_digest(
 
     if content is None:
         content, content_sha256 = digest_with_hash()
+    # A concurrent official publication can overtake a blocked preview reservation.
+    if already_published and already_published():
+        db.rollback()  # Release only this uncommitted claim, preserving any prior receipt.
+        return {"status": "skipped", "reason": "formal_run_already_published"}
     db.commit()  # Do not hold a DB connection during network I/O.
     owned = (Receipt.id == receipt_id) & (Receipt.payload["attempt"].as_string() == attempt)
     try:

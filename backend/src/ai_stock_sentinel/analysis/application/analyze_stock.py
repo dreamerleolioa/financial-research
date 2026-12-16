@@ -5,7 +5,7 @@ from datetime import time
 from typing import Any
 
 from ai_stock_sentinel.analysis.schemas import AnalyzeRequest, AnalyzeResponse
-from ai_stock_sentinel.analysis.strategy_generator import evaluate_red_flags
+from ai_stock_sentinel.analysis.strategy_generator import EVENT_FLAG_PENALTIES, evaluate_red_flags
 from ai_stock_sentinel.graph.nodes import preprocess_node, score_node, strategy_node
 from ai_stock_sentinel.graph.state import GraphState
 
@@ -24,6 +24,7 @@ def _risk_sources(plan: dict | None, flags: list[dict]) -> set[str]:
         elif flag.get("code") in {
             "loss_making", "non_operating_earnings_reliance", "revenue_severe_contraction",
             "active_etf_sync_sell", "major_holder_drop_lending_high", "expensive_valuation_overheated",
+            *EVENT_FLAG_PENALTIES,
         }:
             sources.add("local_signals")
     return sources
@@ -38,7 +39,7 @@ def needs_risk_refresh(
         if not sources.isdisjoint(failed_reads):
             return True
         if not cached.snapshot.get("recent_closes"):
-            return False
+            return ((contexts.local_signals or {}).get("event_risk") or {}).get("is_disposal") is True
         if sources:  # A vanished veto or expired support must also be re-evaluated.
             return True
     phase = contexts.phase1_observation or {}
@@ -63,19 +64,26 @@ def finalize_analysis(
     if from_cache:
         plan = result.get("position_risk_plan") or {}
         flags = result.get("red_flags") or []
-        if failed_reads and not _risk_sources(plan, flags).isdisjoint(failed_reads):
+        unavailable = not _risk_sources(plan, flags).isdisjoint(failed_reads)
+        if unavailable:
             source = "本地排雷" if "local_signals" in failed_reads else "市場風險或支撐"
             contexts.discipline_triggers.append(f"{source}資料暫時無法更新，維持既有風險防守狀態")
-            # Keep the decision intact unless a successful local read adds a stricter veto.
+        if unavailable or not (result.get("snapshot") or {}).get("recent_closes"):
+            # Without the original inputs, tighten the cached decision only for a new veto.
             if "local_signals" in failed_reads or any(flag.get("severity") == "veto" for flag in flags):
                 return final
-            fundamental = (contexts.local_signals or {}).get("fundamental")
+            local = contexts.local_signals or {}
             vetoes, penalty = evaluate_red_flags(
-                local_signals={"fundamental": fundamental}, market_context={}, fundamental_data={},
+                local_signals={"fundamental": local.get("fundamental"), "event_risk": local.get("event_risk")},
+                market_context={}, fundamental_data={},
                 bias=None, stop_loss_basis=None,
             )
             if not any(flag["severity"] == "veto" for flag in vetoes):
                 return final
+            # Replace event warnings from the earlier observation. A new disposal
+            # supersedes attention, and a repeated forecast must only count once.
+            penalty -= sum(EVENT_FLAG_PENALTIES.get(flag.get("code"), 0) for flag in flags)
+            flags = [flag for flag in flags if flag.get("code") not in EVENT_FLAG_PENALTIES]
             return _apply_new_veto(final, state, plan, flags + vetoes, penalty)
 
         # The public response omits RSI/ATR graph inputs and projects institutional data.

@@ -39,7 +39,7 @@ AI Stock Sentinel 是一套個股研究與投資紀律輔助系統。後端以 P
 
 - `/analyze` 將技術、籌碼與基本面分析搭配 `local_signals` 多維本地研究證據。可複製客觀資料包給自選的 AI 工具，服務本身不呼叫外部模型。
 - `/daily-radar` 從市場歸檔建立候選池，以還原日線評分。除加權指數 `TAIEX` 外，也呈現櫃買中心官方指數 `TPEX` 與 `taiwan_daily_bars` 計算的上市、上櫃及全市場廣度。指數走強但廣度偏低時，背離濾網會標示風險。前瞻驗證仍以 `TAIEX` 為基準。
-- 目前評分版本為 `daily-radar-scoring-v3.1`，規則版本為 `daily-radar-rules-v3.1`。前瞻驗證按策略版本分組，同一檔股票在新舊版本的首次入選分開統計。
+- 目前評分版本為 `daily-radar-scoring-v3.2`，規則版本為 `daily-radar-rules-v3.2`。前瞻驗證按策略版本分組，同一檔股票在新舊版本的首次入選分開統計。
 - `/active-etf` 以 MoneyDJ 持股快照比較單日及區間變化，呈現跨基金共識，缺少當日資料的基金標為未更新。雷達從本機讀取可用的增減持證據。
 - `phase1_avwap` 保存日線、錨點與資料品質。雷達可使用新鮮的錨定均價證據，缺資料時保留原因。
 - `shared_background_contexts` 保存大戶持股、借券、融資融券與官方月營收 `monthly_revenue`。同業比較優先採用當時已可見的官方中文產業別。
@@ -184,10 +184,13 @@ Daily Radar 另有 GitHub Actions workflow，可手動執行或於台灣市場�
 
 ### Daily Radar 盤後結算
 
+在「觀察名單」可先看 16:45 初版焦點，點選股票前往單股分析。21:30 融資覆核版發布後，展開摘要即可查看初版前五檔的續留、退榜原因與晚間新進前五檔。初版快報獨立保存，不列入正式前瞻驗證。處置股會被初篩排除，注意股與近 10 個日曆日除權息預告會顯示警示並扣分。
+
 以下均為台北時間。一般排程和持久化佇列依 `DAILY_RADAR_RELIABILITY_ENABLED` 擇一執行。
 
 | 時間 | 一般排程 |
 | --- | --- |
+| 16:45 | Wave 3 先刷新市場事件並嘗試歸檔法人與行情。上市、上櫃當日資料都齊備時，發布法人＋量價初版快報，17:45 再檢查是否需要補送。 |
 | 17:30、17:45 | 依序歸檔上市與上櫃法人日報、官方全市場行情。 |
 | 18:00、19:00、20:00 | 建立最多 250 檔的候選池、刷新 AVWAP、更新借券。 |
 | 21:30 | `refresh-full-margin` 成功後，同輪執行 `refresh-ohlcv` → `refresh-managed-raw-data` → `refresh-market-context` → `run-scoring` → 檢查發布就緒狀態。 |
@@ -334,7 +337,7 @@ pnpm dev
 - 有方向的綜合訊號強度與資料品質提示（含 `cross_validation_note`；`confidence_score` 以 50 為中性基準，badge 分為 `>= 80` 強烈偏多、`60–79` 偏多、`41–59` 中性／混合、`21–40` 偏空、`<= 20` 強烈偏空，並以 `x / 100` 呈現，不借用 `action_plan.conviction_level`，也不使用百分比暗示勝率；`data_confidence < 60` 時仍顯示資料不足百分比）
 - 快照資訊（symbol / current_price / volume）
 - 技術面、籌碼面與基本面資料卡，以及 rule-based 綜合判讀
-- Wave 1 的 `STRATEGY_VERSION = "3.0.0"`。先看 `red_flags` 排雷警示，再看 `position_risk_plan` 的觀察買區、隔日跳空勿追上限（+3.5%）、硬性停損防守價與 1% 風險預算部位上限。單檔最高 25%，一票否決時觀望 0%，盤中暫估須等收盤確認。
+- Wave 3 的 `STRATEGY_VERSION = "3.1.0"` 納入處置、注意與除權息預告，沿用 Wave 1 的 `STRATEGY_VERSION = "3.0.0"` 風控欄位。先看 `red_flags` 排雷警示，再看 `position_risk_plan` 的觀察買區、隔日跳空勿追上限（+3.5%）、硬性停損防守價與 1% 風險預算部位上限。單檔最高 25%，一票否決時觀望 0%，盤中暫估須等收盤確認。
 - `StockStructureChart` 使用 `lightweight-charts` 顯示最多 120 日的 `technical_indicators.chart_bars`、成交量、MA20／60、新鮮 AVWAP 與攻防價位。舊資料沿用近 10 日 `recent_ohlcv`。
 - 可單獨複製客觀資料包，或附上中立提問、反方挑刺 Prompt。`redTeamPrompt.ts` 在原資料包前加上風控問題，只寫入剪貼簿，由使用者選擇是否貼到外部工具。
 - 錯誤 banner + loading 狀態
@@ -394,7 +397,7 @@ API lifespan 依 `DATABASE_MIGRATION_MODE` 執行 upgrade 或 verify；GCP 正�
 
 Daily Radar due validation 由 `.github/workflows/daily-radar-validation.yml` 在台北時間週二至週六 02:15 驗證、06:45 補修，沿用前一個交易日的排程日期。durable 模式下，Radar 每小時整點與半點續跑發布及輔助工作，validation 在 15 分與 45 分續跑歷史窗口，平日 17:45 留給行情歸檔。確認當日開市且上市、上櫃行情均已歸檔後，下一次 validation 續跑就會登記當日到期窗口。凌晨排程沿用同一份工作與進度。到期的舊混合待辦會把原工作與進度交給各自的排程；一般分析由 `.github/workflows/analysis-forward-validation.yml` 每日執行，月報則由 `.github/workflows/monthly-analysis-calibration.yml` 每月執行。一般分析第一版 calibration 只收 `.TW`／`.TWO` 的 final `/analyze` 樣本，統一使用 TW／TAIEX，其他市場分析不寫入台股校準 cohort。
 
-候選池研究結果可在「盤後觀察雷達 → 驗證結果」查看次日開盤報酬、0／0.5／1 個百分點假設成本、下跌幅度與日期區塊可信度。新口徑不含股息，僅供候選研究；舊結果保留。獨立的 validation 排程保存兩種口徑，歷史補算不會隨查看自動執行，詳見 [次日開盤候選池研究規格](docs/specs/daily-stock-radar-spec.md#124-次日開盤候選池研究)。
+候選池研究結果可在「盤後觀察雷達 → 驗證結果」查看次日開盤報酬、0／0.5／1 個百分點假設成本、下跌幅度與日期區塊可信度。在「模擬報酬與風險」可並列比較純價格持有到期、含現金股息總報酬與觸及防守停損對照。停損模擬使用訊號日支撐價，除息時同步下調，缺少可靠日線或股息日期時保留缺口。獨立的 validation 排程保存兩種口徑，歷史補算不會隨查看自動執行，詳見 [次日開盤候選池研究規格](docs/specs/daily-stock-radar-spec.md#124-次日開盤候選池研究)。
 
 兩軌的歷史收盤口徑共用 feature-neutral `ai_stock_sentinel.calibration.forward_validation` 處理交易窗口、價格正規化、benchmark 完整性與 outcome 計算，各自只提供 feature adapter；月報先以 DB aggregation 選出最近六個 5／10／20 日皆成熟的月份，optimizer 只載入所選月份的 replay / validation 明細，Daily Radar 的當月 rule diagnostics 另以單月 bounded query 載入。自動修改資格要求每個窗口都有足夠 distinct signal／candidate、training 至少 20 個日期 block、holdout 至少 5 個 blocks，且整體與每個入選月份的逐窗口 validated coverage、replay coverage 均達 90%；Daily Radar 涉及排名或 counterfactual 的治理另要求每個交易日／窗口 replay ranking pool 100% 完整。每個 horizon 另有獨立 holdout 非劣性 gate。一般分析與 Daily Radar 都會在 scoring／bootstrap 前檢查整批 replay workload，超限時 fail closed；一般分析只採目前 strategy/config version，且資料庫以 strategy/config version 鎖定同一 market／symbol／日期唯一的 point-in-time sample；validation 的 `signal_date` 與 `benchmark_symbol` 必須和該 sample 完全一致，否則不得計入 watermark 或 optimizer。Daily Radar 缺少 validation result 時明確標記 missing，先決定 Top 20 再接 outcome，並只對 live-score 規則執行同輸入 counterfactual replay；context-only 群組標記為不適用。兩軌報告都只提出建議，不直接變更 live scoring。
 

@@ -3,7 +3,7 @@ import type { DailyRadarValidationCohort, DailyRadarValidationResponse } from ".
 import { ResearchAudit } from "./ResearchPoolQuality";
 import { cutoffLabel, gapCount, marketEventReasons, panel } from "./ValidationHelpers";
 
-import { scopes, type ValidationScope } from "./ValidationNarrative";
+import { scopes, type NextOpenMode, type ValidationScope } from "./ValidationNarrative";
 
 const reasonLabels: Record<string, string> = {
   ...marketEventReasons,
@@ -24,6 +24,7 @@ export function ValidationAudit({
   scope,
   windowDays,
   cost,
+  mode,
   auditRef,
 }: {
   data: DailyRadarValidationResponse;
@@ -31,6 +32,7 @@ export function ValidationAudit({
   scope: ValidationScope;
   windowDays: number;
   cost: string;
+  mode: NextOpenMode;
   auditRef: RefObject<HTMLDetailsElement | null>;
 }) {
   const focused = cohort?.windows[windowDays]?.[scope];
@@ -91,7 +93,7 @@ export function ValidationAudit({
               <ul className="space-y-2 text-xs text-text-muted">
                 {Object.entries(focused.missing_reasons).map(([reason, count]) => (
                   <li key={reason} className="break-words">
-                    {reasonLabels[reason] ?? `其他紀錄（${reason}）`}：{count} 筆
+                    {reasonLabels[reason] ?? "其他資料待確認"}：{count} 筆
                   </li>
                 ))}
               </ul>
@@ -99,7 +101,7 @@ export function ValidationAudit({
           )}
         </section>
       )}
-      {research && <ResearchAudit comparison={research} cost={cost} />}
+      {research && <ResearchAudit comparison={research} cost={cost} mode={mode} />}
       {historical && (
         <p className="mt-3 text-xs text-text-muted">
           訊號日收盤口徑 · 入池基準：{historical.selected.benchmark_symbols.join("、") || "待確認"}； 未入選基準：

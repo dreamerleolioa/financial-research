@@ -140,7 +140,9 @@ def test_public_summary_projects_only_page_fields_and_checks_each_candidate_revi
     finally:
         event.remove(db, 'do_orm_execute', capture)
     payload = saved['outcome']
-    assert payload.keys() <= {'forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
+    assert len(json.dumps(payload)) < 5_000
+    assert payload.keys() == {'entry_price', 'target_price', 'benchmark_return_pct', 'cash_dividends_excluded',
+        'total_return_pct', 'total_excess_return_vs_benchmark_pct', 'stop_loss_simulation', 'forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
         'return_basis', 'price_basis', 'entry_date', 'validation_input', 'validation_window',
         'observation_diagnostic', 'historical_repair'}
     assert payload['historical_repair'] == {'repair_id': 'reviewed'}

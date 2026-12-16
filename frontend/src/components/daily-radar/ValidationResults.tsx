@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { DailyRadarValidationResponse } from "../../lib/dailyRadarTypes";
 import { PoolQuality } from "./PoolQuality";
-import { ResearchPoolQuality } from "./ResearchPoolQuality";
+import { NextOpenComparison, ResearchPoolQuality } from "./ResearchPoolQuality";
 import { ValidationAudit } from "./ValidationAudit";
 import { ValidationDiagnostics } from "./ValidationDiagnostics";
 import { HorizonEvolution, VerdictCards } from "./ValidationOverview";
@@ -10,7 +10,7 @@ import {
   calendarIssue, coveragePercent, cutoffLabel, hasGaps, isPartial, observationCoverage, panel, poolDataGaps,
   poolGroups, publishable, selectClass, unavailable,
 } from "./ValidationHelpers";
-import { horizons, scopes, type ReturnBasis, type ValidationScope } from "./ValidationNarrative";
+import { horizons, nextOpenModes, scopes, type NextOpenMode, type ReturnBasis, type ValidationScope } from "./ValidationNarrative";
 
 function Choice({ active, label, onClick }: { active: boolean; label: string; onClick: () => void }) {
   return (
@@ -30,6 +30,7 @@ export function ValidationResults({ data, loading, error, onRetry, lookbackDays,
   const [tab, setTab] = useState<"rhythm" | "risk">("rhythm");
   const [cost, setCost] = useState("0");
   const [returnBasis, setReturnBasis] = useState<ReturnBasis>("next_open");
+  const [mode, setMode] = useState<NextOpenMode>("cost_scenarios");
   const [cohortId, setCohortId] = useState<string | null>(null);
   const auditRef = useRef<HTMLDetailsElement>(null);
   const cohort = data?.cohorts.find(c => c.id === cohortId) ??
@@ -43,7 +44,8 @@ export function ValidationResults({ data, loading, error, onRetry, lookbackDays,
   const research = cohort?.research_pool_comparison?.[windowDays];
   const rhythmGap = hasGaps(focused);
   const historicalGap = historical && poolGroups.some(([key]) => poolDataGaps(historical[key]) > 0);
-  const researchGap = Object.values(research?.cost_scenarios ?? {}).some(report =>
+  const activeMode = activeBasis === "next_open" ? mode : "cost_scenarios";
+  const researchGap = Object.values(research?.[activeMode] ?? {}).some(report =>
     poolGroups.some(([key]) => poolDataGaps(report[key]) > 0 || report[key].missing_risk_count > 0));
   const calendarGap = data && calendarIssue(data);
   const hasIssue = Boolean(rhythmGap || historicalGap || researchGap || calendarGap);
@@ -106,7 +108,7 @@ export function ValidationResults({ data, loading, error, onRetry, lookbackDays,
               </label>
               {hasResearch && <label>報酬計算口徑
                 <select className={selectClass} value={activeBasis} onChange={e => setReturnBasis(e.target.value === "next_open" ? "next_open" : "signal_close")}>
-                  <option value="next_open">次日開盤起算（價格報酬）</option>
+                  <option value="next_open">次日開盤起算</option>
                   <option value="signal_close">訊號日收盤起算（歷史口徑）</option>
                 </select>
               </label>}
@@ -163,11 +165,19 @@ export function ValidationResults({ data, loading, error, onRetry, lookbackDays,
           </section>
           <section id="validation-panel-risk" role="tabpanel" aria-labelledby="validation-tab-risk" hidden={tab !== "risk"}>
             {tab === "risk" && (activeBasis === "next_open"
-              ? research ? <ResearchPoolQuality comparison={research} windowDays={windowDays} scope={scope} cost={cost} /> : <p className={panel}>此期間尚無次日開盤研究資料。</p>
+              ? research ? <div className="min-w-0 space-y-3 pt-3">
+                <div role="group" aria-label="次日開盤報酬口徑" data-testid="next-open-mode-tabs"
+                  className="flex flex-wrap gap-1 rounded-xl border border-border bg-surface p-1">
+                  {nextOpenModes.map(([key, label]) =>
+                    <Choice key={key} active={key === mode} label={label} onClick={() => setMode(key)} />)}
+                </div>
+                <NextOpenComparison comparison={research} scope={scope} cost={cost} mode={mode} />
+                <ResearchPoolQuality comparison={research} windowDays={windowDays} scope={scope} cost={cost} mode={mode} />
+              </div> : <p className={panel}>此期間尚無次日開盤研究資料。</p>
               : historical ? <PoolQuality comparison={historical} windowDays={windowDays} scope={scope} /> : <p className={panel}>此期間尚無訊號日收盤驗證資料。</p>)}
           </section>
         </>}
-        <ValidationAudit data={data} cohort={cohort} windowDays={windowDays} scope={scope} cost={cost} auditRef={auditRef} />
+        <ValidationAudit data={data} cohort={cohort} windowDays={windowDays} scope={scope} cost={cost} mode={activeMode} auditRef={auditRef} />
       </>}
     </div>
   );

@@ -215,6 +215,8 @@ export interface DailyRadarValidationResponse {
 }
 
 export interface DailyRadarResearchQualityStats extends DailyRadarPoolQualityStats {
+  stop_triggered_count?: number;
+  stop_triggered_rate?: number | null;
   median_return_pct: number | null;
   worst_decile_mean_return_pct: number | null;
   worst_adverse_excursion_pct: number | null;
@@ -255,6 +257,45 @@ export interface DailyRadarResearchComparison {
   last_evaluated_date: string | null;
   calendar_through_date?: string | null;
   cost_scenarios: Record<string, DailyRadarResearchPoolComparison>;
+  total_return_scenarios?: Record<string, DailyRadarResearchPoolComparison>;
+  stop_loss_scenarios?: Record<string, DailyRadarResearchPoolComparison>;
+}
+
+interface EarlyFlashSelection {
+  symbol: string;
+  name: string;
+  formal_rank: number;
+  formal_score: number;
+  margin_crowding: boolean;
+}
+
+export interface DailyRadarEarlyFlashResponse {
+  status: "completed" | "none";
+  market: string;
+  run_date: string | null;
+  generated_at: string | null;
+  formal_published: boolean;
+  formal_run_id: number | null;
+  market_overview: Record<string, { total: number; above_ma20: number; pct_above_ma20: number | null }>;
+  candidates: {
+    symbol: string;
+    name: string;
+    primary_bucket: DailyRadarBucket;
+    early_score: number;
+    close: number;
+    ma20: number;
+    prior_low_20d?: number;
+    foreign_buy_days?: number;
+    investment_trust_buy_days?: number;
+    consecutive_buy_days: number;
+    institutional_net_shares: number;
+    warnings: string[];
+  }[];
+  evening_review: {
+    retained: EarlyFlashSelection[];
+    dropped: { symbol: string; name: string; reason: string }[];
+    newly_promoted: EarlyFlashSelection[];
+  } | null;
 }
 
 export interface DailyRadarRunResponse {

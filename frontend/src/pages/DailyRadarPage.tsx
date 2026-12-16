@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { useDailyRadarValidationQuery, useLatestDailyRadarQuery } from "../features/daily-radar/queries";
+import { useDailyRadarEarlyFlashQuery, useDailyRadarValidationQuery, useLatestDailyRadarQuery } from "../features/daily-radar/queries";
+import { EarlyFlashCard } from "../components/daily-radar/EarlyFlashCard";
 import { toDailyRadarDisplayError } from "../lib/dailyRadarApi";
 import { RunSummary } from "../components/daily-radar/RunSummary";
 import { ValidationResults } from "../components/daily-radar/ValidationResults";
@@ -15,12 +16,16 @@ export default function DailyRadarPage() {
     error: queryError,
     refetch,
   } = useLatestDailyRadarQuery();
+  const flash = useDailyRadarEarlyFlashQuery();
   const validation = useDailyRadarValidationQuery(view === "validation", lookbackDays);
-  const isFetching = view === "validation" ? validation.isFetching : runFetching;
+  const isFetching = view === "validation" ? validation.isFetching : runFetching || flash.isFetching;
   const error = queryError ? toDailyRadarDisplayError(queryError) : null;
   const refresh = () => {
     if (view === "validation") void validation.refetch();
-    else void refetch();
+    else {
+      void refetch();
+      void flash.refetch();
+    }
   };
 
   return (
@@ -88,6 +93,8 @@ export default function DailyRadarPage() {
         hidden={view !== "observations"}
         className="space-y-5"
       >
+        {flash.error ? <p role="status" className="text-sm text-text-muted">初版快報暫時無法載入，可稍後重新整理。</p>
+          : flash.data?.status === "completed" && <EarlyFlashCard flash={flash.data} formalDate={run?.run_date} />}
         {error && (
           <div role="alert" className="space-y-2">
             <ErrorState error={error} onRetry={refresh} />
@@ -98,7 +105,7 @@ export default function DailyRadarPage() {
           <LoadingState />
         ) : run ? (
           <RunSummary run={run} />
-        ) : !error ? (
+        ) : !error && !flash.isPending && (flash.error || flash.data?.status !== "completed" || flash.data.formal_published) ? (
           <WholeRunEmptyState onRefresh={refresh} />
         ) : null}
       </section>

@@ -2054,3 +2054,128 @@ def _add_raw(session: Session, symbol: str, row_date: date, close: float) -> Non
             raw_data_is_final=True,
         )
     )
+
+
+def _next_open_outcome(*, support=98, raw=102, anchor=None, day_two_open=98, day_two_low=95,
+                       day_two_cash=1, later_cash=1, entry_source="official_reports"):
+    from ai_stock_sentinel.daily_radar.research_validation import evaluate_research_window
+    from test_daily_radar_research_validation import price
+
+    candidate = {"candidate_id": 1, "symbol": "2330.TW", "record_date": "2026-06-05",
+                 "data_dates": {"ohlcv": "2026-06-05"}, "input_snapshot": {},
+                 "validation_projection": {"close": 102, "support_level": support}}
+    if anchor is not None:
+        candidate["input_snapshot"]["official_signal_anchor"] = {"raw_ohlcv": {"close": anchor}}
+    stock = [
+        price("2026-06-08", 100, 100, low=97, dividends=2, corporate_action_source=entry_source),
+        price("2026-06-09", 99 if day_two_open is None else day_two_open, 99,
+              open=day_two_open, low=day_two_low, dividends=day_two_cash),
+        price("2026-06-10", 99, 103, low=96, dividends=later_cash),
+    ]
+    if raw is not None:
+        stock.insert(0, price("2026-06-05", raw, raw))
+    benchmark = [price(day, 100, 102) for day in ("2026-06-05", "2026-06-08", "2026-06-09", "2026-06-10")]
+    row = evaluate_research_window(candidate, price_series=stock, benchmark_prices=benchmark,
+        window_days=3, as_of_date=date(2026, 6, 10), benchmark_symbol="TAIEX")
+    assert row["status"] == "validated"
+    return row["outcome"]
+
+
+@pytest.mark.parametrize("later_cash", [0, 1, 2.25])
+def test_next_open_cash_moves_stop_and_only_dividends_until_exit_are_earned(later_cash):
+    data = _next_open_outcome(later_cash=later_cash)
+    assert data["forward_return_pct"] == 3 and data["dividends_included"] is False
+    assert data["cash_dividend_in_window"] == data["cash_dividends_excluded"] == 1 + later_cash
+    assert data["total_return_pct"] == 4 + later_cash
+    assert data["total_excess_return_vs_benchmark_pct"] == 2 + later_cash
+    assert data["stop_loss_simulation"] == {
+        "status": "evaluated", "support_reference": 98, "triggered": True, "exit_date": "2026-06-09",
+        "exit_price": 95, "exit_reason": "intraday_stop_hit", "earned_cash_dividend": 1,
+        "return_pct": -4, "price_return_pct": -5, "excess_return_vs_benchmark_pct": -6,
+        "max_adverse_excursion_pct": -4,
+    }
+
+
+def test_next_open_gap_uses_open_not_later_low_and_held_stop_matches_total():
+    gap = _next_open_outcome(day_two_open=93, day_two_low=89)["stop_loss_simulation"]
+    assert (gap["exit_reason"], gap["exit_price"], gap["max_adverse_excursion_pct"]) == ("gap_below_stop", 93, -6)
+    for inputs in ({"raw": 102.005}, {"raw": None, "anchor": 102}, {"entry_source": "yfinance"}):
+        data = _next_open_outcome(**inputs, day_two_low=96)
+        held = data["stop_loss_simulation"]
+        assert not held["triggered"] and held["exit_reason"] == "held_to_target"
+        assert held["return_pct"] == data["total_return_pct"]
+        assert held["max_adverse_excursion_pct"] == -3
+
+
+@pytest.mark.parametrize("low", [92, 95])
+def test_next_open_missing_open_at_or_below_adjusted_stop_keeps_only_hold_returns(low):
+    data = _next_open_outcome(day_two_open=None, day_two_low=low)
+    assert data["forward_return_pct"] == 3 and data["total_return_pct"] == 5
+    assert data["stop_loss_simulation"] == {"status": "missing_stop_simulation_bars"}
+
+
+def test_ex_dividend_stop_at_exact_decimal_open_is_an_open_trigger():
+    # 96.1 - 2 - .2 is exactly 93.9 in quote units, just below 93.9 as binary floats.
+    stop = _next_open_outcome(support=96.1, day_two_open=93.9, day_two_low=93.9,
+                              day_two_cash=.2)["stop_loss_simulation"]
+    assert stop["exit_reason"] == "gap_below_stop"
+    assert stop["exit_price"] == 93.9 and stop["earned_cash_dividend"] == .2
+
+
+@pytest.mark.parametrize("inputs,reason", [
+    ({"raw": None}, "stop_basis_mismatch"),
+    ({"entry_source": "twse_official_rights_window"}, "stop_basis_mismatch"),
+    ({"raw": 102.006}, "stop_basis_mismatch"), ({"raw": None, "anchor": 105}, "stop_basis_mismatch"),
+    ({"support": None}, "reference_missing"), ({"support": 102}, "reference_missing"),
+    ({"support": 2}, "reference_missing"),
+])
+def test_next_open_bad_support_or_scale_does_not_suppress_total(inputs, reason):
+    data = _next_open_outcome(**inputs)
+    assert data["total_return_pct"] == 5
+    assert data["stop_loss_simulation"] == {"status": reason}
+
+
+def test_locked_official_entry_cash_shifts_support_without_altering_the_price_lock():
+    from types import SimpleNamespace
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceEvidence, PRICE_EVIDENCE
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open
+    from test_daily_radar_research_validation import price
+
+    days = [date(2026, 6, d) for d in (5, 8, 9)]
+    candidate = {"candidate_id": 1, "symbol": "2330.TW", "record_date": str(days[0]),
+                 "data_dates": {"ohlcv": str(days[0])}, "input_snapshot": {
+                     "ohlcv": {"close": 102}, "indicators": {"support_level": 98}}}
+    bars = {str(d): price(str(d), 100, 102, low=97) for d in days}
+    official = OfficialPriceEvidence(stock=bars, benchmark=bars, events=[
+        {"effective_date": str(days[1]), "family": "rights", "notice": "息", "cash_dividend": 2}])
+    row = _evaluate_locked_next_open(candidate, days, yahoo=[], benchmark=[], official=official,
+        provider=object(), as_of_date=days[-1], benchmark_symbol="TAIEX", calendar=SimpleNamespace(sessions=days))
+    assert row["status"] == "validated"
+    data = row["outcome"]
+    assert data["cash_dividends_excluded"] == data["cash_dividend_in_window"] == 0
+    assert data[PRICE_EVIDENCE]["stock"][1]["dividends"] == 0
+    assert data["stop_loss_simulation"]["exit_reason"] == "held_to_target"
+    assert data["stop_loss_simulation"]["return_pct"] == data["total_return_pct"] == 2
+
+
+@pytest.mark.parametrize("raw_close,expected", [(100, "evaluated"), (103.5, "stop_basis_mismatch")])
+def test_repair_entry_candle_preserves_signal_scale_when_signal_is_omitted(raw_close, expected):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from ai_stock_sentinel.daily_radar.research_validation import _retain_replay_signal_closes, evaluate_research_window
+    from test_daily_radar_research_validation import price
+
+    days = [date(2026, 6, d) for d in (5, 8, 9)]
+    candidate = {"candidate_id": 1, "symbol": "2330.TW", "record_date": str(days[0]),
+                 "data_dates": {"ohlcv": str(days[0])}, "input_snapshot": {
+                     "ohlcv": {"close": 100}, "indicators": {"support_level": 95}}}
+    bars = [price(str(day), 100, raw_close if day == days[0] else 101) for day in days]
+    tape = SimpleNamespace(fetched={"2330.TW": deepcopy(bars)}, repaired={})
+    _retain_replay_signal_closes(tape, [candidate], SimpleNamespace(sessions=days))
+    assert tape.fetched["2330.TW"] == bars
+    args = dict(benchmark_prices=bars, window_days=2, as_of_date=days[-1], benchmark_symbol="TAIEX",
+                trading_calendar=days, validate_signal_session=True)
+    original = evaluate_research_window(candidate, price_series=bars, **args)
+    replay = evaluate_research_window(candidate, price_series=tape.repaired["2330.TW"][1:], **args)
+    assert original["outcome"]["stop_loss_simulation"]["status"] == expected
+    assert replay == original

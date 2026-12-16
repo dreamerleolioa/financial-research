@@ -1710,7 +1710,11 @@ def test_analyze_converges_risk_before_persisting_cache_and_calibration(monkeypa
 
 
 @pytest.mark.parametrize("initial_veto", [False, True])
-def test_same_day_cache_rechecks_revenue_veto_without_replacing_first_sample(monkeypatch, initial_veto):
+@pytest.mark.parametrize("signals,code,points", [
+    ({"fundamental": {"revenue_status": "available", "revenue_yoy_pct": -25}}, "revenue_severe_contraction", -12),
+    ({"event_risk": {"is_disposal": True, "disposal_status": "active"}}, "disposal_stock", -15),
+])
+def test_same_day_cache_rechecks_veto_without_replacing_first_sample(monkeypatch, initial_veto, signals, code, points):
     from ai_stock_sentinel.config import STRATEGY_VERSION
     from ai_stock_sentinel.graph.nodes import preprocess_node, score_node, strategy_node
 
@@ -1737,7 +1741,7 @@ def test_same_day_cache_rechecks_revenue_veto_without_replacing_first_sample(mon
 
     def attach(response, *args, **kwargs):
         if veto:
-            response.local_signals = {"fundamental": {"revenue_status": "available", "revenue_yoy_pct": -25}}
+            response.local_signals = signals
 
     monkeypatch.setattr(analysis_router, "attach_local_signals", attach)
     first = client.post("/analyze", json={"symbol": "2330.TW"}).json()
@@ -1754,17 +1758,17 @@ def test_same_day_cache_rechecks_revenue_veto_without_replacing_first_sample(mon
     assert normal["strategy_type"] == state["strategy_type"] != "defensive_wait"
     assert normal["position_risk_plan"] == state["position_risk_plan"]
     assert normal["position_risk_plan"]["max_position_pct"] > 0
-    assert blocked["local_signals"]["fundamental"]["revenue_yoy_pct"] == -25
-    assert [(f["code"], f["severity"]) for f in blocked["red_flags"]] == [("revenue_severe_contraction", "veto")]
+    assert blocked["local_signals"] == signals
+    assert [(f["code"], f["severity"]) for f in blocked["red_flags"]] == [(code, "veto")]
     assert blocked["strategy_type"] == "defensive_wait" and blocked["risk_state"] == "risk_elevated"
     assert blocked["position_risk_plan"]["max_position_pct"] == blocked["action_plan"]["max_position_pct"] == 0
     assert blocked["command_language_deprecated"]["suggested_position_size"] == "0%"
-    assert blocked["signal_confidence"] == normal["signal_confidence"] - 12
+    assert blocked["signal_confidence"] == normal["signal_confidence"] + points
     assert "_strategy_flow" not in first and "_strategy_flow" not in second
     assert capture.call_count == 2
     for call in capture.call_args_list:
         assert call.kwargs["result"]["signal_confidence"] == first["signal_confidence"]
-        assert call.kwargs["replay_input"]["red_flag_penalty"] == (-12 if initial_veto else 0)
+        assert call.kwargs["replay_input"]["red_flag_penalty"] == (points if initial_veto else 0)
     graph.invoke.assert_called_once()
     save.assert_called_once()
 
@@ -1888,7 +1892,49 @@ def test_intraday_cache_refreshes_market_and_support_but_preserves_empty_or_unch
     assert blocked["signal_confidence"] == market["signal_confidence"] - 15
     assert blocked["strategy_type"] == "defensive_wait"
     assert blocked["position_risk_plan"]["intraday_estimated_max_position_pct"] == 0
+
+    def attach_disposal(response, *args, **kwargs):
+        response.local_signals = {"event_risk": {"is_disposal": True}}
+
+    monkeypatch.setattr(analysis_router, "attach_local_signals", attach_disposal)
+    disposal = client.post("/analyze", json=payload).json()
+    assert {flag["code"] for flag in disposal["red_flags"]} == {"market_breadth_or_risk_off", "disposal_stock"}
+    assert disposal["signal_confidence"] == market["signal_confidence"] - 15
+    assert disposal["strategy_type"] == "defensive_wait"
+    assert disposal["position_risk_plan"]["intraday_estimated_max_position_pct"] == 0
+    cache.full_result = {**full, "snapshot": {"symbol": "2330.TW", "name": "測試公司", "current_price": 100}}
+    partial_disposal = client.post("/analyze", json=payload).json()
+    assert partial_disposal["signal_confidence"] == 71 - 15
+    assert partial_disposal["strategy_type"] == "defensive_wait"
+    assert partial_disposal["position_risk_plan"]["intraday_estimated_max_position_pct"] == 0
     graph.invoke.assert_not_called()
+
+
+def test_new_disposal_replaces_cached_attention_without_repeating_forecast_during_market_outage():
+    from ai_stock_sentinel.analysis.application.analyze_stock import finalize_analysis
+    from ai_stock_sentinel.analysis.schemas import AnalyzeResponse
+    from ai_stock_sentinel.graph.nodes import preprocess_node, score_node, strategy_node
+
+    old_risk = {"is_attention": True, "upcoming_ex_dividend": True, "days_to_ex_dividend": 0}
+    cached = {
+        "snapshot": {"symbol": "2330.TW", "recent_closes": [95.0] * 19 + [100.0]},
+        "market_context": {"regime": "risk_off"}, "local_signals": {"event_risk": old_risk}, "is_final": True,
+    }
+    cached.update(preprocess_node(cached))
+    cached.update(score_node(cached))
+    cached.update(strategy_node(cached))
+    assert cached["red_flag_penalty"] == -14
+    contexts = AnalyzeResponse(local_signals={"event_risk": {**old_risk, "is_disposal": True}})
+    result = finalize_analysis(cached, contexts, is_final=True, from_cache=True, failed_reads={"market_context"})
+    assert result["red_flag_penalty"] == -24
+    assert result["signal_confidence"] == cached["signal_confidence"] - 10
+    assert sorted(f["code"] for f in result["red_flags"]) == [
+        "disposal_stock", "market_breadth_or_risk_off", "upcoming_ex_dividend_10d",
+    ]
+    assert result["position_risk_plan"]["max_position_pct"] == 0
+    failed = finalize_analysis(result, AnalyzeResponse(), is_final=True, from_cache=True,
+                               failed_reads={"local_signals"})
+    assert failed["position_risk_plan"] == result["position_risk_plan"]
 
 
 def test_real_graph_replaces_wide_stop_penalty_with_fresh_anchor_and_survives_cache(monkeypatch):

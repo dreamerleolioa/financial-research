@@ -129,6 +129,21 @@ def test_partial_eps_history_or_turnaround_does_not_exclude(history, cumulative,
     assert result["source_record"]["selection_signals"] == record["selection_signals"]
 
 
+def test_disposal_rejected_as_comparable_shadow_but_warnings_remain_eligible():
+    record = _records_by_symbol()["2330.TW"]
+    risk = {"is_attention": True, "upcoming_ex_dividend": True}
+    record["selection_signals"] = {"event_risk": risk}
+    assert prefilter_record(record)["prefilter_status"] == "accepted"
+    risk.update(is_disposal=True, disposal_status="upcoming", disposal_start_date="2026-12-16")
+    batch = run_stage1_prefilter_with_shadow([record])
+    assert not batch["selected"] and not batch["excluded"]
+    shadow, = batch["shadow"]
+    assert shadow["prefilter_status"] == "rejected" and shadow["shadow_cohort"] == "comparable"
+    reason, = shadow["prefilter_reasons"]
+    assert reason["code"] == "disposal_stock" and reason["text"] == "處於處置交易管制期間"
+    assert reason["details"]["disposal_status"] == "upcoming"
+
+
 def test_prefilter_shadow_pool_keeps_overflow_and_valid_rejections_but_excludes_bad_data() -> None:
     records = list(_records_by_symbol().values())
 
