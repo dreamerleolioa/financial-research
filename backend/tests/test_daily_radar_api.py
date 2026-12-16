@@ -19,6 +19,7 @@ from test_daily_radar_local_selection_signals import LOCAL_SELECTION_MODELS
 from ai_stock_sentinel.data_sources.fundamental.interface import FundamentalData
 
 from ai_stock_sentinel import api
+from ai_stock_sentinel.auth.dependencies import get_current_user
 from ai_stock_sentinel.daily_radar import dependencies, pipeline_support, run_router
 from ai_stock_sentinel.daily_radar.auth import require_daily_radar_internal_auth
 from ai_stock_sentinel.daily_radar.background_context import BackgroundContextPayload
@@ -4608,6 +4609,16 @@ def test_public_daily_radar_no_data_cases_are_explicit_and_do_not_require_intern
     assert date_response.json() == {"detail": "No public Daily Radar run is available for 2026-06-01."}
     assert history_response.status_code == 200
     assert history_response.json() == []
+
+
+def test_monthly_reports_do_not_accept_the_internal_job_token(public_daily_radar_client, monkeypatch):
+    monkeypatch.delitem(api.app.dependency_overrides, get_current_user, raising=False)
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-token")
+    monkeypatch.setenv("JWT_SECRET", "monthly-test-signing-key-only-for-local-tests")
+    response = public_daily_radar_client.get(
+        "/daily-radar/calibration/monthly", headers={"Authorization": "Bearer test-token"},
+    )
+    assert response.status_code == 401
 
 
 def test_early_flash_auth_session_and_public_empty_state(monkeypatch, daily_radar_db_session):

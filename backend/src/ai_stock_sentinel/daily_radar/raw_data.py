@@ -25,6 +25,9 @@ from ai_stock_sentinel.daily_radar.margin_applicability import margin_is_not_app
 from ai_stock_sentinel.daily_radar.signal_quote import archive_time, capture_quote, valid_raw_quote
 from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
 from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET, get_taiwan_daily_bars
+from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
+    AdjustedDailyBar, CorporateActionsArchive, compute_official_adjusted_bars, load_official_corporate_actions_archives,
+)
 from ai_stock_sentinel.daily_radar.repository import get_final_raw_data_rows_for_symbols
 from ai_stock_sentinel.daily_radar.technical_repair import (
     POST_SESSION_ACTION,
@@ -33,6 +36,7 @@ from ai_stock_sentinel.daily_radar.technical_repair import (
     verified_repaired_frame,
 )
 from ai_stock_sentinel.db.models import StockRawData, TaiwanDailyBar
+from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
 from ai_stock_sentinel.technical.profile import build_technical_profile_payload
 
 
@@ -345,8 +349,15 @@ class YFinanceBatchTechnicalFetcher:
             return None
 
 
+@dataclass(frozen=True)
+class _LocalHistory:
+    unadjusted: dict[str, list[TaiwanDailyBar]]
+    archives: dict[str, CorporateActionsArchive]
+    adjusted: dict[str, list[TaiwanDailyBar]]
+
+
 class LocalFirstBatchTechnicalFetcher:
-    """Use an adjusted TW/TWO archive when available; never mix in unadjusted bars."""
+    """Prefer verified official adjustments, then adjusted snapshots, then Yahoo."""
 
     _MODES = {"yfinance_only", "official_first", "official_only"}
 
@@ -377,31 +388,52 @@ class LocalFirstBatchTechnicalFetcher:
         self._snapshot_date: date | None = None
         self._snapshot_symbols: set[str] = set()
         self._official_snapshot: dict[str, TaiwanDailyBar] = {}
-        self._adjusted_snapshot: list[TaiwanDailyBar] = []
+        self._history: _LocalHistory | None = None
+        self._diagnostics: dict[str, dict[str, Any]] = {}
+
+    def _read_history(self, symbols, run_date, official_bars=()) -> _LocalHistory:
+        local = self._provider_mode != "yfinance_only"
+        start = run_date - timedelta(days=120) if local else run_date
+
+        def group(mode):
+            grouped: dict[str, list[TaiwanDailyBar]] = {}
+            for row in get_taiwan_daily_bars(self._session, symbols=symbols, start_date=start,
+                                             end_date=run_date, adjustment_mode=mode):
+                # Copy only column values, never retain session-bound instances across rollback.
+                bar = TaiwanDailyBar(**{c.key: getattr(row, c.key) for c in TaiwanDailyBar.__table__.columns})
+                grouped.setdefault(bar.symbol, []).append(bar)
+            return grouped
+
+        raw = group("unadjusted")
+        requested = set(symbols)
+        now = datetime.now(timezone.utc)
+        for bar in official_bars:
+            if bar.symbol not in requested or bar.trade_date != run_date or not bar.is_final:
+                continue
+            history = raw.setdefault(bar.symbol, [])
+            if history and history[-1].trade_date == run_date:
+                history.pop()
+            history.append(TaiwanDailyBar(**asdict(bar), dataset=DEFAULT_MARKET_BAR_DATASET,
+                                          adjustment_mode="unadjusted", fetched_at=now))
+        if not local:
+            return _LocalHistory(raw, {}, {})
+        return _LocalHistory(raw, load_official_corporate_actions_archives(self._session),
+                             group(REQUIRED_TECHNICAL_ADJUSTMENT_MODE))
 
     def prepare_fetch(self, symbols: Sequence[str], *, run_date: date,
                       official_bars: Sequence[MarketDailyBar] = ()) -> None:
         """Materialize archive inputs before the caller releases its read transaction."""
-        def snapshot(row):
-            return TaiwanDailyBar(**{column.key: getattr(row, column.key)
-                                     for column in TaiwanDailyBar.__table__.columns})
-        self._official_snapshot = {row.symbol: snapshot(row) for row in get_taiwan_daily_bars(
-            self._session, symbols=symbols, start_date=run_date, end_date=run_date,
-        )}
-        self._official_snapshot.update({bar.symbol: TaiwanDailyBar(**asdict(bar),
-            dataset=DEFAULT_MARKET_BAR_DATASET, adjustment_mode="unadjusted") for bar in official_bars})
-        self._adjusted_snapshot = []
-        if self._provider_mode != "yfinance_only":
-            self._adjusted_snapshot = [snapshot(row) for row in get_taiwan_daily_bars(
-                self._session, symbols=symbols, start_date=run_date - timedelta(days=120),
-                end_date=run_date, adjustment_mode=REQUIRED_TECHNICAL_ADJUSTMENT_MODE,
-            )]
+        self._history = self._read_history(symbols, run_date, official_bars)
+        self._official_snapshot = {s: rows[-1] for s, rows in self._history.unadjusted.items()
+                                   if rows[-1].trade_date == run_date}
         self._snapshot_date = run_date
         self._snapshot_symbols = set(symbols)
 
     @property
     def diagnostics(self) -> Mapping[str, Any]:
-        return getattr(self._fallback_fetcher, "diagnostics", {})
+        if self._provider_mode == "yfinance_only":
+            return getattr(self._fallback_fetcher, "diagnostics", {})
+        return self._diagnostics
 
     def _load_official_bars(self, symbols: Sequence[str], *, run_date: date) -> Mapping[str, TaiwanDailyBar]:
         if self._snapshot_date is not None:
@@ -420,47 +452,60 @@ class LocalFirstBatchTechnicalFetcher:
         if self._provider_mode == "yfinance_only":
             return self._fallback_fetcher.fetch(ordered_symbols, run_date=run_date)
 
-        supported_symbols = [symbol for symbol in ordered_symbols if _is_supported_local_bar_symbol(symbol)]
-        rows = self._adjusted_snapshot if self._snapshot_date is not None else get_taiwan_daily_bars(
-            self._session,
-            symbols=supported_symbols,
-            start_date=run_date - timedelta(days=120),
-            end_date=run_date,
-            adjustment_mode=REQUIRED_TECHNICAL_ADJUSTMENT_MODE,
-        )
-        rows_by_symbol: dict[str, list[TaiwanDailyBar]] = {}
-        for row in rows:
-            rows_by_symbol.setdefault(row.symbol, []).append(row)
-
+        supported = [s for s in ordered_symbols if is_supported_taiwan_symbol(s)]
+        history = self._history or (self._read_history(supported, run_date) if supported else None)
+        self._diagnostics = {}
         payloads: dict[str, Mapping[str, Any]] = {}
-        for symbol in supported_symbols:
-            symbol_rows = rows_by_symbol.get(symbol, [])
-            if (
-                len(symbol_rows) < self._min_trading_bars
-                or not symbol_rows
-                or symbol_rows[-1].trade_date != run_date
-            ):
-                continue
-            payload = _build_local_technical_payload(
-                symbol,
-                symbol_rows,
-                run_date=run_date,
-                name=symbol_rows[-1].name or self._safe_resolve_name(symbol),
-            )
-            if payload is not None:
-                source = symbol_rows[-1]
-                payload["signal_quote"] = capture_quote(
-                    symbol=symbol, trade_date=source.trade_date, ohlcv=payload["ohlcv"],
-                    provider=source.source_provider, basis=source.adjustment_mode,
-                    captured_at=archive_time(source.fetched_at),
-                )
-                payloads[symbol] = payload
+        for symbol in supported:
+            raw = history.unadjusted.get(symbol, [])
+            archive = history.archives.get(symbol.split(".")[1])
+            rows, info = compute_official_adjusted_bars(symbol, raw, archive)
+            diagnostic = self._diagnostics[symbol] = {}
+            if rows is None:
+                diagnostic["official_adjustment"] = info
+            elif len(rows) < self._min_trading_bars or rows[-1].trade_date != run_date:
+                diagnostic["official_adjustment"] = "incomplete_bar_history"
+            else:
+                payload = self._local_payload(symbol, rows, run_date, basis="adjusted_price")
+                if payload is not None:
+                    payload["source_provenance"] = {
+                        "provider": "taiwan_daily_bars", "adjustment_provider": "official_corporate_actions",
+                        "events_applied": info["events_applied"],
+                        "archive_coverage": {"start_date": info["archive_start_date"],
+                                             "end_date": info["archive_end_date"]},
+                    }
+                    diagnostic["official_adjustment"] = "accepted"
+                    payloads[symbol] = payload
+                    continue
+                diagnostic["official_adjustment"] = "incomplete_technical_payload"
+
+            legacy = history.adjusted.get(symbol, [])
+            if (len(legacy) >= self._min_trading_bars and legacy[-1].trade_date == run_date
+                    and all(row.adjustment_mode == REQUIRED_TECHNICAL_ADJUSTMENT_MODE for row in legacy)):
+                payload = self._local_payload(symbol, legacy, run_date, basis=legacy[-1].adjustment_mode)
+                if payload is not None:
+                    payloads[symbol] = payload
 
         if self._provider_mode == "official_first":
             fallback_symbols = [symbol for symbol in ordered_symbols if symbol not in payloads]
             if fallback_symbols:
                 payloads.update(self._fallback_fetcher.fetch(fallback_symbols, run_date=run_date))
+                fallback_diagnostics = getattr(self._fallback_fetcher, "diagnostics", {})
+                for symbol in fallback_symbols:
+                    self._diagnostics.setdefault(symbol, {}).update(fallback_diagnostics.get(symbol, {}))
         return payloads
+
+    def _local_payload(self, symbol, rows, run_date, *, basis):
+        source = rows[-1]
+        payload = _build_local_technical_payload(
+            symbol, rows, run_date=run_date, name=source.name or self._safe_resolve_name(symbol),
+        )
+        if payload is not None:
+            payload["signal_quote"] = capture_quote(
+                symbol=symbol, trade_date=source.trade_date, ohlcv=payload["ohlcv"],
+                provider=source.source_provider, basis=basis, captured_at=archive_time(source.fetched_at),
+            )
+        return payload
 
     def _require_snapshot(self, symbols: Sequence[str], run_date: date) -> None:
         if run_date != self._snapshot_date or not set(symbols).issubset(self._snapshot_symbols):
@@ -926,7 +971,7 @@ def _build_technical_payload(
 
 def _build_local_technical_payload(
     symbol: str,
-    rows: Sequence[TaiwanDailyBar],
+    rows: Sequence[TaiwanDailyBar | AdjustedDailyBar],
     *,
     run_date: date,
     name: str | None,
@@ -969,7 +1014,7 @@ def _build_local_technical_payload(
             "low": lows[-1],
             "close": close,
             "previous_close": closes[-2] if len(closes) >= 2 else close,
-            "volume": int(volumes[-1]),
+            "volume": int(rows[-1].volume),
             "avg_volume_20": _mean(volumes[-20:]),
         },
         "indicators": _daily_radar_indicators_from_profile(

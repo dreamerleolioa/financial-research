@@ -12,7 +12,7 @@ test("Pool summary discloses scan scope and separates data gaps from selection",
         signal_filtered: 1, limit_deferred: 1, processing_error: 0 },
       duplicate_record_count: 0, unclassified_record_count: 1,
       comparable_shadow_count: 2, eligibility_audit_shadow_count: 1,
-      reason_counts: { data_gap: 2, low_liquidity: 1 },
+      reason_counts: { data_gap: 2, low_liquidity: 1, disposal_stock: 1, fundamental_loss: 1 },
     },
   } });
   await page.goto("/daily-radar");
@@ -25,6 +25,9 @@ test("Pool summary discloses scan scope and separates data gaps from selection",
   await expect(panel).toContainText("未分類資料列 1 筆");
   await panel.getByText("查看篩選原因", { exact: true }).click();
   await expect(panel).toContainText("必要資料缺漏：2 檔");
+  await expect(panel.getByText("處置股管制：1 檔")).toBeVisible();
+  await expect(panel.getByText("近期財報虧損：1 檔")).toBeVisible();
+  await expect(panel).not.toContainText("其他篩選原因");
   await page.getByRole("tab", { name: "支撐回測", exact: false }).click();
   await expect(panel.getByText("已入池", { exact: true }).locator("..")).toContainText("2");
 });

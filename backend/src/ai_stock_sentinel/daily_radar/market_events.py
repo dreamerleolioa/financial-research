@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import select, text
@@ -12,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from ai_stock_sentinel.daily_radar.official_adjusted_bars import ArchiveDeadlineExceeded
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 from ai_stock_sentinel.data_sources.fundamental.normalizers import official_financial_number
 from ai_stock_sentinel.data_sources.official_http import official_request_get
@@ -27,6 +29,20 @@ RECEIPT = "market_surveillance_meta"
 RECEIPT_SYMBOLS = {market: f"__SURVEILLANCE_{market}__" for market in ("TW", "TWO")}
 _TWSE = "https://www.twse.com.tw/rwd/zh/announcement/"
 _TPEX = "https://www.tpex.org.tw/www/zh-tw/bulletin/"
+
+
+def get_corporate_actions_request_get() -> Callable:
+    """Inject the archive transport independently of the six current announcement feeds."""
+    # The close workflow allows 300s per endpoint. Start the budget before
+    # the primary refresh and reserve time for a final retried request and commit.
+    deadline = monotonic() + 240
+
+    def get(url, **kwargs):
+        if monotonic() >= deadline:
+            raise ArchiveDeadlineExceeded
+        return official_request_get(url, **kwargs)
+
+    return get
 
 
 @dataclass(frozen=True)

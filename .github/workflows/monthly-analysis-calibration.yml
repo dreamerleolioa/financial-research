@@ -229,8 +229,9 @@ jobs:
               expires_on = (datetime.now(ZoneInfo("Asia/Taipei")).date() + timedelta(days=30)).isoformat()
               artifact_name = f"analysis-calibration-{report_month}"
               content = (
-                  f"📊 [Daily Radar] {report_month} 月度校準報表已產出（{artifact_name}），"
-                  f"請於 {expires_on} 前至 GitHub Actions 下載保存：{run_url}"
+                  f"📊 [Daily Radar] {report_month} 月度校準報表已自動保存至系統資料庫，可登入系統於驗證頁檢視。"
+                  f"GitHub Actions 另保留 30 天加密備份（{artifact_name}），"
+                  f"可於 {expires_on} 前下載 {run_url}"
               )
           else:
               month_label = report_month or "（未解析月份）"

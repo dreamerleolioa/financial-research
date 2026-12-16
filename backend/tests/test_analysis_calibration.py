@@ -55,6 +55,7 @@ from ai_stock_sentinel import api
 from ai_stock_sentinel.db.models import (
     AnalysisCalibrationSample,
     AnalysisForwardValidationResult,
+    SharedBackgroundContext,
     StockRawData,
 )
 from ai_stock_sentinel.db.session import Base
@@ -1278,6 +1279,7 @@ def test_general_monthly_internal_api_returns_json_and_markdown(monkeypatch) -> 
         tables=[
             AnalysisCalibrationSample.__table__,
             AnalysisForwardValidationResult.__table__,
+            SharedBackgroundContext.__table__,
         ],
     )
     monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "test-token")
@@ -1297,6 +1299,9 @@ def test_general_monthly_internal_api_returns_json_and_markdown(monkeypatch) -> 
     assert payload["through_month"] == "2026-01"
     assert payload["report_json"]["metadata"]["track"] == "general_analysis"
     assert "# General Analysis Confidence Review" in payload["report_markdown"]
+    with Session(engine) as session:
+        saved = session.scalars(select(SharedBackgroundContext)).one()
+        assert saved.payload["report_json"] == payload["report_json"]
 
 
 def test_forward_validation_and_monthly_workflows_fail_on_gaps_and_encrypt_artifacts() -> None:
@@ -1465,8 +1470,9 @@ def test_calibration_notification_payload(notify, discord_server, monkeypatch, s
     assert headers["User-Agent"] == _NOTIFIER_UA
     if status == " Success ":
         expected = (
-            "📊 [Daily Radar] 2026-11 月度校準報表已產出（analysis-calibration-2026-11），"
-            f"請於 2027-01-31 前至 GitHub Actions 下載保存：{_RUN_URL}"
+            "📊 [Daily Radar] 2026-11 月度校準報表已自動保存至系統資料庫，可登入系統於驗證頁檢視。"
+            "GitHub Actions 另保留 30 天加密備份（analysis-calibration-2026-11），"
+            f"可於 2027-01-31 前下載 {_RUN_URL}"
         )
     else:
         expected = (

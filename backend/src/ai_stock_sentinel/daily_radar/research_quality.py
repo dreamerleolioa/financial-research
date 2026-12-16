@@ -17,6 +17,8 @@ BOOTSTRAP_ITERATIONS = 500
 
 
 def _total_metrics(data):
+    if data.get("total_return_dividend_status") == "missing_total_return_dividend_dates":
+        return None
     total = number(data.get("total_return_pct"))
     excess = number(data.get("total_excess_return_vs_benchmark_pct"))
     if total is None and data.get("total_return_pct") is None:

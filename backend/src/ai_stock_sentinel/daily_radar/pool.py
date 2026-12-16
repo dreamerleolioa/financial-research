@@ -7,7 +7,7 @@ from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
 
 DATA_REASONS = frozenset({"data_gap", "stale_core_data"})
 ELIGIBILITY_REASONS = frozenset({"low_liquidity", "min_price", "unsupported_daily_radar_symbol"})
-SIGNAL_REASONS = frozenset({"overextended", "weak_structure", "margin_crowding", "fundamental_loss"})
+SIGNAL_REASONS = frozenset({"overextended", "weak_structure", "margin_crowding", "fundamental_loss", "disposal_stock"})
 
 
 def research_status(snapshot: dict[str, Any], data_dates: dict[str, Any], record_date: str) -> str:

@@ -1,11 +1,12 @@
 import type {
   DailyRadarBucket,
   DailyRadarEarlyFlashResponse,
+  DailyRadarMonthlyCalibrationResponse,
   DailyRadarRunResponse,
   DailyRadarSymbolHistoryItem,
   DailyRadarValidationResponse,
 } from "./dailyRadarTypes";
-import { apiUrl } from "./apiClient";
+import { apiUrl, requestJson } from "./apiClient";
 
 const NO_PUBLIC_DAILY_RADAR_RUN_DETAIL = "No public Daily Radar run is available.";
 
@@ -59,6 +60,14 @@ export function isNoPublicDailyRadarRunUnavailableError(error: unknown): boolean
 export async function fetchDailyRadarValidation(signal?: AbortSignal, lookbackDays = 90): Promise<DailyRadarValidationResponse> {
   return requestDailyRadar<DailyRadarValidationResponse>(
     apiUrl("/daily-radar/validation", lookbackDays === 90 ? {} : { lookback_days: lookbackDays }), signal);
+}
+
+export function fetchDailyRadarMonthlyCalibration(month?: string | null, signal?: AbortSignal) {
+  return requestJson<DailyRadarMonthlyCalibrationResponse>("/daily-radar/calibration/monthly", {
+    auth: true,
+    query: month ? { month } : undefined,
+    signal,
+  });
 }
 
 export function fetchDailyRadarEarlyFlash(signal?: AbortSignal) {

@@ -139,6 +139,10 @@ TanStack Query 管理 server state：
 
 ## Daily Radar Surface
 
+Wave 4 在 `/daily-radar`「驗證結果」的 `ValidationAudit` 下方加入 `MonthlyCalibrationCard`。預設收合，展開「月度校準與規則覆核紀錄」才帶登入憑證呼叫 `GET /daily-radar/calibration/monthly`。首次讀取最新月份，切換時依月份分開快取，等待期間不顯示前一個月的報告。無紀錄、單軌缺報與讀取失敗分開提示，失敗可重試。
+
+「Daily Radar 規則覆核」及「一般分析信心校準」各自顯示版本、台北產出時間、自動調權資格、成熟月份數、樣本數、覆蓋率、處置與未達標項目。摘要使用中文標籤，完整 Markdown 以純文字展開，可複製或下載 `.md`。窄螢幕改為單欄。`PoolSummary` 的「查看篩選原因」將 `disposal_stock`、`fundamental_loss` 分別顯示為「處置股管制」、「近期財報虧損」。
+
 Wave 3 的觀察名單並行讀取最新正式批次與 `GET /daily-radar/early-flash`，兩個查詢分開快取，手動整理時同時更新。`EarlyFlashCard` 在正式版尚未發布時顯示 16:45 初版、雙市場 MA20 廣度、法人與量價焦點，尚無正式批次也能查看。點選焦點連到 `/analyze?symbol=...`。21:30 正式版與快報日期相同時改為預設收合的覆核差異。正式候選的注意股與近 10 日除權息徽章由 `PENALTY_BADGES` 映射，未知代碼不直接顯示。
 
 「模擬報酬與風險」的次日開盤模式以同一關注範圍、天期及成本並列三張摘要。純價格持有到期、含現金股息總報酬與觸及防守停損對照各自套用覆蓋率門檻，選取後同步更新明細表、計算前提、可信度及稽核缺口。舊回應缺少新口徑時顯示資料不足。上方歷史趨勢與個股實例保留純價格口徑。

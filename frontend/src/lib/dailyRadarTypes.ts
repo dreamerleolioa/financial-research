@@ -201,6 +201,38 @@ export interface DailyRadarPoolComparison {
   observed_positive_capture_share: number | null;
 }
 
+export interface MonthlyCalibrationTrackSummary {
+  report_version: string | null;
+  automation_eligible: boolean | null;
+  recommended_action: string | null;
+  decision_status: string | null;
+  evaluated_months: string[];
+  training_months: string[];
+  holdout_months: string[];
+  sample_count: number | null;
+  validated_coverage: number | null;
+  replay_coverage: number | null;
+  blocking_reasons: string[];
+}
+
+export interface MonthlyCalibrationTrackReport {
+  report_month: string;
+  market: string;
+  track: "daily_radar_rule_review" | "general_analysis_calibration";
+  generated_at: string;
+  report_version: string | null;
+  summary: MonthlyCalibrationTrackSummary;
+  report_markdown: string;
+  report_json: Record<string, unknown>;
+}
+
+export interface DailyRadarMonthlyCalibrationResponse {
+  available_months: string[];
+  selected_month: string | null;
+  daily_radar_rule_review: MonthlyCalibrationTrackReport | null;
+  general_analysis_calibration: MonthlyCalibrationTrackReport | null;
+}
+
 export interface DailyRadarValidationResponse {
   effective_as_of_date?: string | null;
   diagnostic_version: string;

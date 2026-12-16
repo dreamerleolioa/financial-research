@@ -8,6 +8,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from ai_stock_sentinel.auth.dependencies import get_current_user
+from ai_stock_sentinel.calibration.monthly_store import read_monthly_calibration_reports
 from ai_stock_sentinel.daily_radar import dependencies
 from ai_stock_sentinel.daily_radar.cooldown import apply_cooldown_status, radar_trading_dates
 from ai_stock_sentinel.daily_radar.early_flash import read_early_flash
@@ -22,7 +24,8 @@ from ai_stock_sentinel.daily_radar.repository import (
     get_symbol_candidate_history,
 )
 from ai_stock_sentinel.daily_radar.schemas import (
-    DailyRadarEarlyFlashResponse, DailyRadarRunResponse, DailyRadarValidationResponse,
+    DailyRadarEarlyFlashResponse, DailyRadarMonthlyCalibrationResponse,
+    DailyRadarRunResponse, DailyRadarValidationResponse,
 )
 from ai_stock_sentinel.daily_radar.validation_snapshots import read_cached_observation_validation
 from ai_stock_sentinel.db.session import get_db
@@ -94,6 +97,21 @@ def get_daily_radar_validation_endpoint(
         return read_cached_observation_validation(
             db, market=market, as_of_date=dependencies._backend_today(), lookback_days=lookback_days,
         )
+
+
+@router.get(
+    "/daily-radar/calibration/monthly",
+    response_model=DailyRadarMonthlyCalibrationResponse,
+    dependencies=[Depends(get_current_user)],
+)
+def get_daily_radar_monthly_calibration_endpoint(
+    market: str = Query(default="TW", min_length=1, max_length=20),
+    month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    limit: int = Query(default=12, ge=1, le=24),
+    db: Session = Depends(get_db),
+) -> DailyRadarMonthlyCalibrationResponse:
+    reports = read_monthly_calibration_reports(db, market=market, month=month, limit=limit)
+    return DailyRadarMonthlyCalibrationResponse.model_validate(reports)
 
 
 @router.get("/daily-radar/{run_date}", response_model=DailyRadarRunResponse, response_model_exclude_none=True)

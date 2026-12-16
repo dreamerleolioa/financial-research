@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import type { DailyRadarValidationResponse } from "../../lib/dailyRadarTypes";
+import { MonthlyCalibrationCard } from "./MonthlyCalibrationCard";
 import { PoolQuality } from "./PoolQuality";
 import { NextOpenComparison, ResearchPoolQuality } from "./ResearchPoolQuality";
 import { ValidationAudit } from "./ValidationAudit";
@@ -179,6 +180,7 @@ export function ValidationResults({ data, loading, error, onRetry, lookbackDays,
         </>}
         <ValidationAudit data={data} cohort={cohort} windowDays={windowDays} scope={scope} cost={cost} mode={activeMode} auditRef={auditRef} />
       </>}
+      <MonthlyCalibrationCard />
     </div>
   );
 }

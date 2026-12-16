@@ -78,8 +78,8 @@ def test_public_snapshot_hit_and_source_change(storage):
     assert session.scalar(select(table.c.source_watermark)) == before
 
 
-@pytest.mark.parametrize("version", ["v2", "v3"])
-def test_legacy_snapshot_is_bypassed_and_v4_preserves_recent_examples(storage, version):
+@pytest.mark.parametrize("version", ["v2", "v3", "v4"])
+def test_legacy_snapshot_is_bypassed_and_v5_preserves_recent_examples(storage, version):
     session, client, _ = storage
     table.create(session.connection())
     add_result(session, add_candidate(session, add_run(session)))
@@ -101,7 +101,7 @@ def test_legacy_snapshot_is_bypassed_and_v4_preserves_recent_examples(storage, v
     warm = snapshots.warm_validation_read_snapshots(session, as_of_date=AS_OF, lookback_days_list=[90])
     assert warm["warmed"] == [90]
     session.commit()
-    assert session.scalar(select(table.c.payload).where(table.c.schema_version == "daily-radar-validation-read-v4")) == live
+    assert session.scalar(select(table.c.payload).where(table.c.schema_version == "daily-radar-validation-read-v5")) == live
     with patch.object(snapshots, "read_observation_validation", side_effect=AssertionError("snapshot missed")):
         assert client.get("/daily-radar/validation").json() == live
 
@@ -558,7 +558,10 @@ def test_historical_stop_replay_batches_final_bars_and_leaves_saved_rows_untouch
         "entry_date": "2026-06-02", "validation_price_evidence": {"events": [
             {"family": "rights", "notice": "息", "effective_date": "2026-06-02", "cash_dividend": 2}]}}
     session.commit()
-    replay = read().stop_loss_scenarios["0"].selected
+    comparison = read()
+    assert comparison.total_return_scenarios["0"].selected.evaluated_count == 2
+    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 2
+    replay = comparison.stop_loss_scenarios["0"].selected
     assert replay.stop_triggered_count == 1 and replay.median_return_pct == 0
     watermark = snapshots.compute_validation_source_watermark(session, **SCOPE)
     bars[0].close = 101
@@ -571,7 +574,9 @@ def test_historical_stop_replay_batches_final_bars_and_leaves_saved_rows_untouch
     saved[0].outcome = saved[0].outcome | {"cash_dividends_excluded": 2}
     session.commit()
     comparison = read()
-    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 3
+    total = comparison.total_return_scenarios["0"].selected
+    assert total.evaluated_count == 1 and total.median_return_pct is None
+    assert total.missing_reasons == {"missing_total_return_dividend_dates": 1, "missing_risk_metric": 1}
     assert comparison.stop_loss_scenarios["0"].selected.missing_reasons["missing_stop_dividend_dates"] == 1
 
 
@@ -644,6 +649,9 @@ def test_historical_stop_reconciles_legacy_cash_before_replay(storage, excluded,
     else:
         assert stop.missing_reasons == {"missing_stop_dividend_dates": 1}
         assert stop.median_return_pct is None
+        total = comparison.total_return_scenarios["0"].selected
+        assert total.missing_reasons == {"missing_total_return_dividend_dates": 1}
+        assert total.median_return_pct is None
     assert "stop_loss_simulation" not in row.outcome and not session.dirty
 
 
@@ -665,6 +673,7 @@ def test_legacy_non_official_cash_reconciles_entry_and_holding_dates_without_ove
     assert "cash_dividend_in_window" not in row.outcome and not session.dirty
 
 
+@pytest.mark.parametrize("replay", [True, False])
 @pytest.mark.parametrize("proof,reason", [
     ({"events": [{"family": "rights", "notice": "權息", "effective_date": "2026-06-02",
                   "cash_dividend": 2, "stock_dividend": .1}]}, "stop_basis_mismatch"),
@@ -673,7 +682,7 @@ def test_legacy_non_official_cash_reconciles_entry_and_holding_dates_without_ove
     ({"events": [{"family": "rights", "notice": "息", "effective_date": "2026-06-06",
                   "cash_dividend": 2}]}, "missing_stop_dividend_dates"),
 ])
-def test_historical_stop_rejects_non_cash_or_non_session_evidence(storage, proof, reason):
+def test_historical_stop_rejects_non_cash_or_non_session_evidence(storage, proof, reason, replay):
     session, _, _ = storage
     add_calendar(session)
     row = add_result(session, add_candidate(session, add_run(session)),
@@ -681,7 +690,48 @@ def test_historical_stop_rejects_non_cash_or_non_session_evidence(storage, proof
     row.outcome = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
         "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1, "cash_dividends_excluded": 2,
         "cash_dividend_in_window": 0, "validation_price_evidence": proof}
+    if not replay:
+        row.outcome = row.outcome | {"stop_loss_simulation": {"status": "evaluated", "triggered": False}}
     session.commit()
     comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
     assert comparison.stop_loss_scenarios["0"].selected.missing_reasons == {reason: 1}
-    assert comparison.total_return_scenarios["0"].selected.median_return_pct == 2
+    total = comparison.total_return_scenarios["0"].selected
+    assert total.missing_reasons == {"missing_total_return_dividend_dates": 1}
+    assert total.median_return_pct is None and not session.dirty
+    assert "total_return_dividend_status" not in row.outcome
+
+
+@pytest.mark.parametrize("replay", [True, False])
+@pytest.mark.parametrize("excluded,event_day,official,valid", [
+    (0, 2, True, True), (0, 2, False, False), (0, 3, True, False),
+    (None, None, True, False), (-1, None, True, False), (2, None, True, False),
+    (1, 3, True, False), (0, None, False, True),
+])
+def test_historical_total_checks_locked_cash_even_with_saved_stop(storage, replay, excluded, event_day, official, valid):
+    session, _, _ = storage
+    add_calendar(session)
+    row = add_result(session, add_candidate(session, add_run(session)),
+                     version=RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    events = [] if event_day is None else [{"family": "rights", "notice": "息",
+        "effective_date": str(date(2026, 6, event_day)), "cash_dividend": 2}]
+    data = row.outcome | {"return_basis": "next_open", "price_basis": "unadjusted_price",
+        "entry_price": 100, "target_price": 102, "benchmark_return_pct": 1,
+        "cash_dividends_excluded": excluded, "corporate_action_sources": ["official_reports" if official else "yfinance"],
+        "validation_price_evidence": {"events": events}}
+    if not replay:
+        data["stop_loss_simulation"] = {"status": "evaluated", "triggered": False,
+            "return_pct": 2, "excess_return_vs_benchmark_pct": 1, "max_adverse_excursion_pct": -1}
+    row.outcome = data
+    session.commit()
+    comparison = read_observation_validation(session, **SCOPE).cohorts[0].research_pool_comparison["5"]
+    total = comparison.total_return_scenarios["0"].selected
+    stop = comparison.stop_loss_scenarios["0"].selected
+    if valid:
+        assert total.median_return_pct == 2
+        if not replay:
+            assert stop.median_return_pct == 2
+    else:
+        assert total.missing_reasons == {"missing_total_return_dividend_dates": 1}
+        assert total.median_return_pct is None
+        assert stop.missing_reasons == {"missing_stop_dividend_dates": 1}
+    assert not session.dirty and row.outcome == data
