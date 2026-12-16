@@ -486,6 +486,35 @@ def attach_shared_dependencies(db, job, members):
     return sorted(known.values(), key=lambda item: item[0].id)
 
 
+def _reopen_failed_internal(db, job, members, now):
+    """A publication-only repair also covers auxiliary work owned by the scheduled job."""
+    lanes = OWNER_LANES['radar']
+    sibling = and_(
+        RadarJob.id != job.id, RadarJob.market == job.market, RadarJob.run_date == job.run_date,
+        unsplit_job(db), or_(*(RadarJob.lanes[i].as_string().in_(lanes) for i in range(len(LANES)))),
+    )
+    failed_ids = {w.id for w, _ in members
+                  if w.state == 'failed_internal' and w.lane in lanes and w.run_date == job.run_date}
+    failed_ids.update(db.scalars(select(RadarWorkItem.id).join(RadarJobWork).join(RadarJob).where(
+        sibling, RadarJobWork.active.is_(True), RadarWorkItem.run_date == job.run_date,
+        RadarWorkItem.lane.in_(lanes), RadarWorkItem.state == 'failed_internal')))
+    if not failed_ids:
+        return
+
+    reopened_ids = db.scalars(update(RadarWorkItem).where(
+        RadarWorkItem.id.in_(failed_ids), RadarWorkItem.state == 'failed_internal',
+        RadarWorkItem.lease_token.is_(None),
+    ).values(state='pending', reason='internal_failure_recheck', retry_at=now)
+        .returning(RadarWorkItem.id).execution_options(synchronize_session='fetch')).all()
+    if reopened_ids:
+        owners = select(RadarJobWork.job_id).where(
+            RadarJobWork.active.is_(True), RadarJobWork.work_id.in_(reopened_ids))
+        db.execute(update(RadarJob).where(
+            sibling, RadarJob.id.in_(owners),
+            or_(RadarJob.next_attempt_at.is_(None), RadarJob.next_attempt_at > now),
+        ).values(next_attempt_at=now).execution_options(synchronize_session='fetch'))
+
+
 def sync_dependencies(db, members):
     keys = {w.work_key: w for w, _ in members}
     for work, _ in sorted(members, key=lambda item: item[0].id):
@@ -556,6 +585,8 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
         db.commit()
         return job
     scope = deepcopy(job.scope or {})
+    # Finishing an inherited audit must not grant a scheduled advance permission to retry.
+    reopen_internal = recheck_publication and 'publication' in job.lanes
     if scope.get('inherit_cursor') is not None:
         if recheck_publication:
             job.scope = {**scope, 'recheck_after_inherit': True}
@@ -699,6 +730,8 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     members = list(db.execute(select(RadarWorkItem, RadarJobWork.required).join(RadarJobWork).where(
         RadarJobWork.job_id == job.id, RadarJobWork.active.is_(True)).execution_options(populate_existing=True)).all())
     members = attach_shared_dependencies(db, job, members)
+    if reopen_internal:
+        _reopen_failed_internal(db, job, members, now)
     sync_dependencies(db, members)
     for work, _ in members:
         if work.state == 'pending' and work.retry_at is None:

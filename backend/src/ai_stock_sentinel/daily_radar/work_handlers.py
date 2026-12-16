@@ -1,4 +1,5 @@
 """Collect provider evidence first; return a pure transactional acceptance step."""
+import logging
 from copy import deepcopy
 from dataclasses import dataclass, asdict
 from datetime import date, timedelta
@@ -11,6 +12,9 @@ from ai_stock_sentinel.daily_radar.repository import get_daily_radar_prepared_ru
 from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore, fingerprint
 from ai_stock_sentinel.daily_radar.durable_providers import CachedForwardPrices, CapturedOfficialGetter
 from ai_stock_sentinel.daily_radar.work_queue import LostLease
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -99,15 +103,49 @@ class WorkHandlers:
     def collect_market_bars(self, claim):
         from ai_stock_sentinel.daily_radar.market_bar_repository import upsert_taiwan_daily_bars
         from ai_stock_sentinel.daily_radar.market_bar_provider import OfficialTaiwanMarketBarProvider
+        from ai_stock_sentinel.daily_radar.market_events import build_corporate_actions_request_get
+        from ai_stock_sentinel.daily_radar.official_adjusted_bars import (
+            collect_official_corporate_actions_archive, load_official_corporate_actions_archives,
+            persist_official_corporate_actions_archive,
+        )
+
         market = claim.scope['market']
         trade_date = date.fromisoformat(claim.scope.get('trade_date', str(claim.run_date)))
+        today = None
+        covered = False
+        if 'trade_date' not in claim.scope:
+            archive = load_official_corporate_actions_archives(self.db, markets=(market,)).get(market)
+            covered = archive is not None and archive.start_date <= trade_date <= archive.end_date
+            today = providers._backend_today()
         self.db.rollback()
         bars = OfficialTaiwanMarketBarProvider(request_get=self.getter, max_attempts=1).fetch_market(market=market, trade_date=trade_date)
         if not bars or any(b.market != market or b.trade_date != trade_date or not b.is_final for b in bars):
             raise ValueError('market_bar_identity_or_coverage_invalid')
+
+        corp_batch = None
+        archive_status = 'reused' if covered else 'skipped'
+        if today is not None and trade_date <= today and not covered:
+            try:
+                batch = collect_official_corporate_actions_archive(
+                    trade_date, request_get=build_corporate_actions_request_get(budget_seconds=90.0, max_attempts=1),
+                    markets=(market,))
+                if market in batch.archives:
+                    corp_batch = batch
+                else:
+                    archive_status = 'failed'
+                    logger.warning('Corporate actions archive incomplete market=%s trade_date=%s', market, trade_date)
+            except Exception as exc:
+                archive_status = 'failed'
+                logger.warning('Corporate actions archive failed market=%s trade_date=%s error_type=%s',
+                               market, trade_date, type(exc).__name__)
+
         def apply(db):
             count = upsert_taiwan_daily_bars(db, bars)
-            return {'state': 'ready', 'result': {'records_written': count}}
+            status = archive_status
+            if corp_batch is not None:
+                saved = persist_official_corporate_actions_archive(db, corp_batch, max_as_of_date=today)
+                status = 'refreshed' if market in saved['markets_written'] else 'skipped'
+            return {'state': 'ready', 'result': {'records_written': count, 'corporate_actions_archive': status}}
         return Collected(apply)
 
     def collect_prepare(self, claim):
@@ -199,6 +237,17 @@ class WorkHandlers:
         if _is_supported_local_bar_symbol(symbol):
             # Older payloads may cache a rejected TW or an unchecked TWO candle.
             params['repair_policy'] = 'post-session-corporate-action-v1'
+            history = getattr(collection.technical_fetcher, '_history', None)
+            archive = (getattr(history, 'archives', None) or {}).get(symbol.split('.')[-1])
+            raw = (getattr(history, 'unadjusted', None) or {}).get(symbol, [])
+            first_date = raw[0].trade_date if raw else claim.run_date
+            if archive is not None and archive.start_date <= first_date <= claim.run_date <= archive.end_date:
+                params['corporate_actions_archive'] = {
+                    'covered': True, 'start_date': str(archive.start_date), 'end_date': str(archive.end_date),
+                    'events_sha256': fingerprint(archive.events_by_symbol.get(symbol, [])),
+                }
+            else:
+                params['corporate_actions_archive'] = {'covered': False}
         captured, _ = self.store.capture_operation(operation='technical-refresh-payload', params=params, fetch=fetch)
         payloads = captured['payloads']
         # A cached repair still depends on the exchange reports that justified it.

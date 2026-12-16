@@ -9,7 +9,7 @@ from decimal import Decimal
 from math import isfinite
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -29,6 +29,7 @@ CORPORATE_ACTIONS_ARCHIVE_CONTEXT = "official_corporate_actions_archive"
 CORPORATE_ACTIONS_ARCHIVE_SYMBOLS = {"TW": "__CORPORATE_ACTIONS_TW__", "TWO": "__CORPORATE_ACTIONS_TWO__"}
 CORPORATE_ACTIONS_ARCHIVE_LOOKBACK_DAYS = 400
 _VERSION = "official-corporate-actions-archive-v1"
+_REQUIRED_ARCHIVE_COLUMNS = frozenset({"symbol", "context_type", "replay_key", "as_of_date", "freshness", "payload"})
 # shared_background_contexts.symbol is varchar(20). Preserve the full identifier in JSON.
 _STORAGE_KEYS = {"TW": "__CORP_ACTIONS_TW__", "TWO": "__CORP_ACTIONS_TWO__"}
 _REPORTS = {
@@ -279,6 +280,28 @@ def refresh_official_corporate_actions_archive(
     return persist_official_corporate_actions_archive(db, batch, max_as_of_date=max_as_of_date)
 
 
+def _archive_table_ready(db: Session) -> bool:
+    # A missing relation or column would abort the PostgreSQL transaction.
+    # Collection permits metadata reads but cannot use a recovery savepoint.
+    try:
+        dialect = db.get_bind().dialect.name
+    except AttributeError:
+        return True  # Session stubs without a bind can still serve the archive query.
+    if dialect == "postgresql":
+        rows = db.execute(text(
+            "SELECT a.attname FROM pg_attribute a "
+            "WHERE a.attrelid = to_regclass('shared_background_contexts') "
+            "AND a.attnum > 0 AND NOT a.attisdropped"
+        )).all()
+        columns = {row[0] for row in rows}
+    elif dialect == "sqlite":
+        rows = db.execute(text("PRAGMA table_info('shared_background_contexts')")).all()
+        columns = {row[1] for row in rows}
+    else:
+        return True
+    return _REQUIRED_ARCHIVE_COLUMNS <= columns
+
+
 def load_official_corporate_actions_archives(
     db: Session, *, markets: Sequence[str] = ("TW", "TWO"),
 ) -> dict[str, CorporateActionsArchive]:
@@ -286,13 +309,12 @@ def load_official_corporate_actions_archives(
     keys = {_STORAGE_KEYS[m]: m for m in markets}
     result = {}
     try:
-        # Partial local schemas may lack this optional archive. Keep the caller's
-        # transaction usable for the legacy adjusted history and Yahoo fallback.
-        with db.begin_nested():
-            rows = db.execute(select(context.symbol, context.as_of_date, context.replay_key, context.payload).where(
-                context.context_type == CORPORATE_ACTIONS_ARCHIVE_CONTEXT, context.freshness == "fresh",
-                context.symbol.in_(keys), context.replay_key.in_([_key(m) for m in markets]),
-            )).all()
+        if not _archive_table_ready(db):
+            return {}
+        rows = db.execute(select(context.symbol, context.as_of_date, context.replay_key, context.payload).where(
+            context.context_type == CORPORATE_ACTIONS_ARCHIVE_CONTEXT, context.freshness == "fresh",
+            context.symbol.in_(keys), context.replay_key.in_([_key(m) for m in markets]),
+        )).all()
     except SQLAlchemyError:
         return {}
     for symbol, as_of, replay_key, payload in rows:

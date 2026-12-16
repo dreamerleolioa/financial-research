@@ -31,18 +31,29 @@ _TWSE = "https://www.twse.com.tw/rwd/zh/announcement/"
 _TPEX = "https://www.tpex.org.tw/www/zh-tw/bulletin/"
 
 
-def get_corporate_actions_request_get() -> Callable:
-    """Inject the archive transport independently of the six current announcement feeds."""
-    # The close workflow allows 300s per endpoint. Start the budget before
-    # the primary refresh and reserve time for a final retried request and commit.
-    deadline = monotonic() + 240
+def build_corporate_actions_request_get(
+    budget_seconds: float = 240.0, *, max_attempts: int | None = None,
+) -> Callable:
+    """Share one deadline across all requests for an archive refresh."""
+    deadline = monotonic() + budget_seconds
 
     def get(url, **kwargs):
-        if monotonic() >= deadline:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
             raise ArchiveDeadlineExceeded
+        if max_attempts is not None:
+            kwargs["timeout"] = min(float(kwargs.get("timeout", 15)), remaining)
+            kwargs.setdefault("max_attempts", max_attempts)
         return official_request_get(url, **kwargs)
 
     return get
+
+
+def get_corporate_actions_request_get() -> Callable:
+    """Inject a fixed archive budget independent of HTTP query parameters."""
+    # The close workflow allows 300s per endpoint. Start the budget before
+    # the primary refresh and reserve time for a final retried request and commit.
+    return build_corporate_actions_request_get(240.0)
 
 
 @dataclass(frozen=True)
