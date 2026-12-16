@@ -206,14 +206,14 @@ POST /internal/analysis-calibration/monthly
 用途：
 
 - 分別讀取 Daily Radar 與 final `/analyze` production validation results。
-- 產生兩軌 `report_json` 與 `report_markdown`，並附 SHA-256 manifest。
-- 由 `.github/workflows/monthly-analysis-calibration.yml` 上傳 AES-256 加密 artifact；解密密碼只存在 GitHub Secret `CALIBRATION_REPORT_PASSPHRASE`。
+- 每月 6 日排程執行時，兩軌各自將摘要、`report_json` 與 `report_markdown` 寫入正式庫 `shared_background_contexts`（#158）。Daily Radar 的 `context_type` 為 `monthly_rule_review`，一般分析為 `monthly_analysis_calibration`。同軌、同市場、同報告月份重跑會更新原紀錄。
+- 登入後可透過 `GET /daily-radar/calibration/monthly` 檢視，或以正式庫唯讀角色查詢。讀取端只讀已保存的月報，不重算，也不自動修改權重。
+- GitHub Actions 另由 `.github/workflows/monthly-analysis-calibration.yml` 將兩軌報告與 SHA-256 manifest 打包為 AES-256 加密 artifact，備份保留 30 天。
 - Daily Radar 成熟窗口由 `.github/workflows/daily-radar.yml` 的 `run-forward-validation` 累積；一般分析由 `.github/workflows/analysis-forward-validation.yml` 累積。Validation failure 不回滾已發布結果，但對應 workflow 會失敗。
 - 一般分析 calibration 第一版只收 `.TW` / `.TWO` 的 final `/analyze` 樣本；其他市場不寫入 TW / TAIEX cohort。
 - `min_sample_count` 以各窗口 distinct signal / candidate 計算；另固定要求 training 至少 20 個 `run_date` / `record_date` blocks、holdout 至少 5 個 blocks。
 - Validated coverage 與 replay coverage 均需整體及逐月達 90%；一般分析 replay coverage 分母只計 optimizer scope 的 `short_term` / `mid_term`，被策略範圍刻意排除的樣本只列 exclusion diagnostics。任一 scope 內月份 replay input 不完整時，candidate eligibility 回 `replay_coverage_below_threshold`。
 - Final `/analyze` cache 保存精簡 replay payload；首次 calibration capture 失敗後，後續 final cache hit 會冪等重試。舊 cache 沒有正式 payload 時不得反推。
-- GitHub Actions artifact retention 為 30 天；每月 report 需在到期前下載保存，累積六個成熟月份後再進行人工調權審查。
 
 本機測試：
 
@@ -222,11 +222,58 @@ cd backend
 uv run pytest -q tests/test_daily_radar_rule_governance.py tests/test_analysis_calibration.py
 ```
 
-### 7.3 調整規則前的限制
+### 7.3 月報唯讀巡檢、下鑽驗證與調參冷卻 SOP
 
-- 樣本數低於 `DEFAULT_MIN_SAMPLE_COUNT` 時，不可自動提出強結論。
-- 調整 scoring/rule 需要保留前後版本、validation evidence 與 monthly review rationale。
-- 調整不得改變 historical replay 的 point-in-time 語意。
+#### 步驟 1：檢查水位與缺口
+
+按市場、報告月份與 `context_type` 讀取 `shared_background_contexts` 的 `payload.summary`，確認兩軌是否齊全。再查 `payload.report_json`，從 `completeness_watermarks` 逐月核對成熟度與 `validated_coverage`。逐月回放覆蓋率則查 Radar 的 `replay_coverage.coverage_by_month`、一般分析的 `coverage.coverage_by_month`。分開記錄兩種情況：
+
+- **仍在累積**：升版後同版本樣本未滿 6 個成熟月。記下已成熟月份，繼續累積，不以舊版樣本補足。
+- **有待修缺口**：查看 Radar 的 `skip_reasons`、各軌的排除原因及 `baseline_replay_mismatch`（基準回放與原結果不符），追查未完成的驗證、交易日曆、公司行動證據或 replay 欄位缺漏。即使仍在累積，也要列出可修復的缺口。
+
+樣本數低於 `DEFAULT_MIN_SAMPLE_COUNT` 時，不可自動提出強結論。
+
+#### 步驟 2：用唯讀 SQL 下鑽驗證
+
+月報符合下列任一條件時，必須以正式庫唯讀角色執行 SQL 下鑽，核對底層樣本，不得只看匯總表改碼。
+
+- 個別規則（`rule_recommendations`）的建議為 `review_for_demotion_or_context_only`。
+- 反事實消融群組（`ablation_summary`）的建議為 `review_group_removal`。
+- 群組內任一 bucket（`bucket_impacts`）的消融建議為 `review_group_removal_for_bucket`。
+- 任一候選參數（`candidate_configs`）達到 `auto_change_eligible = true`。
+
+Daily Radar 依月報項目決定下鑽月份。個別規則與共現統計（`rule_recommendations`、`co_occurrence_summary`）只查報告當月。反事實消融（`ablation_summary`，含 `bucket_impacts`）與權重候選回放（`candidate_configs`）只查 `cohort.selected_months` 所列月份。
+
+在指定市場與月份內，依 `public_run_predicate()` 篩選 `daily_radar_runs`。只保留 `status IN ('completed', 'stale_data')` 的批次，且只要同市場同一 `run_date` 的任一原始紀錄為 `status = 'invalidated'`，就排除該市場整日的所有批次。篩選後才按 `run_date` 分組，依 `created_at DESC, id DESC` 取每日最新一筆公開批次。較新的 `failed` 批次不會取代當日較早的公開批次。
+
+從選出的公開批次循 `run_id` 連到 `daily_radar_candidates`，再循 `candidate_id` 連到 `daily_radar_forward_validation_results`。按驗證版本與窗口分組，核對四個維度：
+
+| 維度 | 核對方式 |
+| ---- | -------- |
+| 雙報酬口徑 | 配對同一候選、同一窗口的訊號日收盤價（`signal_close`）與次一交易日開盤價（`next_open`）報酬，檢查規則貢獻方向是否一致。缺一側時另列缺口。 |
+| 突破診斷 | 只取首次觀察的 `observation_diagnostic`，比較突破確認（`confirmed`）與失效（`invalidated`）比例及等待期最大不利變動（MAE），排除重複觀察。 |
+| 日期集中度 | 按 `run_date` 分區塊，對照各日貢獻的中位數與整體結果，檢查移除少數極端行情日後結論是否反轉。 |
+| 漏選對照 | 將入選樣本與同日、同窗口的 `shadow_cohort = 'comparable'` 未入選樣本相比，排除只供資格稽核的 `eligibility_audit`。 |
+
+一般分析以 `sample_id` 關聯 `analysis_calibration_samples` 與 `analysis_forward_validation_results`，按 `record_date` 區塊與窗口核對信心分數和結果的相關性。Radar 專屬維度標為不適用。
+
+#### 步驟 3：依 6 個月冷卻紀律分類裁決
+
+Daily Radar 候選快照的版本必須與當前 `SCORING_VERSION`、`RULE_VERSION`、`SCORING_CONFIG_VERSION` 完全一致，基準設定也須與 `ScoringConfig().to_dict()` 完全相符。一般分析樣本須符合當前 `STRATEGY_VERSION` 與 `CONFIDENCE_CONFIG_VERSION`。
+
+上述任一版號升級，對應軌的舊樣本即失去 replay 資格，須重新累積同版本的 6 個成熟月（replay cohort）。前 5 個月用於訓練（training），最後 1 個月留作獨立驗證（holdout）。月報列滿 6 個月份仍須核對實際可回放的樣本。
+
+- **A 類｜資料流程、覆蓋率或 replay 缺口修復**。不改評分、排名、基準設定或策略相關版號，保留既有 cohort，核准後當月即可修復。
+- **B 類｜跨月顯著負貢獻規則降級**。僅限跨多月顯著負貢獻，且雙報酬口徑與突破診斷一致惡化的規則。提案須並列降為 `context_only`（只提供背景、不參與評分）可降低的風險，以及升版後重新累積 6 個成熟月的代價。經人工明確核准才可降級。
+- **C 類｜常規權重與信心加分調優**。累積期內不微調。集滿 6 個成熟月、樣本數與日期區塊數符合第 7.2 節、兩種覆蓋率達標，且 Radar 排名候選池完整（`ranking_pool_complete = true`）時，逐一核對 `candidate_configs`，僅可為 `auto_change_eligible = true` 的候選參數提案。核准後依第 8 節升版。
+
+C 類須確認 training 按日期區塊重抽樣（block bootstrap）的改善量為正，且 95% 信賴區間下限不小於 0。holdout 的 5、10、20 日窗口須逐一通過非劣門檻。Radar 檢查超額報酬與下行風險（downside），一般分析檢查信心分數與結果的相關性。
+
+#### 步驟 4：人工核准與驗證
+
+提案分列已驗證的 DB 證據、下鑽推論與未驗證項目、A/B/C 分類、版號變動及對 cohort 與快取失效的影響。達標只代表可提案，人工明確核准後才可修改程式並同步對應的 `docs/specs/` 規格。
+
+調整 scoring/rule 須保留前後版本、驗證證據（validation evidence）與月報裁決理由（monthly review rationale）。維持 historical replay 的 point-in-time 語意，只使用當時可取得的資料。依第 8 節核對版號與快取失效行為，並通過第 5.3 節 Release Gate。
 
 ---
 
