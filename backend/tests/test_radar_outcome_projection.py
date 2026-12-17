@@ -1,4 +1,5 @@
 """Ordinary reads must not materialize raw repair evidence or truncate coverage."""
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -13,7 +14,8 @@ from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATIO
 from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
 from ai_stock_sentinel.daily_radar.validation_read import read_observation_validation
 from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult as Result, RadarWorkItem
-from test_next_open_history_repair import db, seed, DAY
+from test_daily_radar_validation_read import add_candidate, add_run, storage
+from test_next_open_history_repair import db, seed, DAY, SIGNAL
 from test_radar_job_postgres import pg_engine
 
 
@@ -42,6 +44,105 @@ def read_both(db, snapshot):
     return [row for version in (validation.FORWARD_VALIDATION_VERSION, RESEARCH_VALIDATION_VERSION)
             for row in validation.persisted_forward_validation_outcomes(
                 db, [snapshot], windows=[5, 10, 20, 40, 60], as_of_date=DAY, validation_version=version)]
+
+
+@contextmanager
+def captured_queries(db):
+    connection = db.connection()
+    queries = []
+
+    def capture(conn, cursor, sql, params, context, many):
+        queries.append((sql.lower(), context))
+
+    event.listen(connection, 'before_cursor_execute', capture)
+    try:
+        yield queries
+    finally:
+        event.remove(connection, 'before_cursor_execute', capture)
+
+
+def test_candidate_query_uses_only_requested_canonical_runs(db):
+    superseded = add_candidate(db, add_run(db, SIGNAL))
+    earlier = add_candidate(db, add_run(db, SIGNAL))
+    current = add_candidate(db, add_run(db, DAY))
+    options = dict(market='TW', start_date=DAY, end_date=DAY)
+    for include, expected in [((), [current.id]), ((superseded.id, earlier.id), [earlier.id, current.id])]:
+        with captured_queries(db) as queries:
+            rows = validation.forward_validation_candidates_from_runs(db, **options, include_candidate_ids=include)
+        assert [row['candidate_id'] for row in rows] == expected
+        sql, context = queries[0]
+        assert '1 != 1' not in sql
+        # The stock symbol filter has its own valid OR. Only extra IDs need a second ranking.
+        assert sql.count('row_number()') == (2 if include else 1)
+        assert context.execution_options.get('yield_per') == (None if db.bind.dialect.name == 'postgresql' else 128)
+    restricted = validation.forward_validation_candidates_from_runs(
+        db, **options, include_candidate_ids=[earlier.id], candidate_ids=[current.id])
+    assert [row['candidate_id'] for row in restricted] == [current.id]
+
+
+def test_outcome_query_preserves_window_identity_evidence_and_order(db):
+    later = add_candidate(db, add_run(db, DAY))
+    run = add_run(db, SIGNAL, count=2)
+    first = add_candidate(db, run)
+    second = add_candidate(db, run, '2331.TW')
+    candidates = validation.forward_validation_candidates_from_runs(db, market='TW')
+    proof = {'events': [{'cash_dividend': 3}], 'factors': [2], 'rights_terms': {'ratio': 4},
+             'stock': ['private-stock'], 'benchmark': ['private-benchmark']}
+    rich = {'validation_window': {'version': 'test'}, 'max_adverse_excursion_pct': False,
+            'cash_dividends_excluded': 0, 'validation_price_evidence': proof,
+            'historical_repair': {'repair_id': 'verified', 'prior_evidence': {'raw': 'x' * 100_000}},
+            'official_rights_recovery': {'session_dates': ['2026-06-02']},
+            'official_corporate_action': {'session_dates': ['2026-06-03']},
+            'reviewed_official_window': {'session_dates': ['2026-06-04']}}
+    for candidate, window, payload in [(later, 5, {}), (second, 5, {'validation_window': None}),
+                                        (first, 10, {'historical_repair': False}), (first, 5, rich)]:
+        db.add(Result(candidate_id=candidate.id, signal_date=candidate.run.run_date, window_days=window,
+                      validation_version=RESEARCH_VALIDATION_VERSION, benchmark_symbol='TAIEX',
+                      evaluation_as_of_date=DAY, status='skipped', skip_reason='legacy', outcome=payload))
+    db.flush()
+    for summary in (True, False):
+        with captured_queries(db) as queries:
+            rows = validation.persisted_forward_validation_outcomes(db, reversed(candidates), windows=[10, 5],
+                as_of_date=DAY, validation_version=RESEARCH_VALIDATION_VERSION, summary_fields_only=summary)
+        assert [(row['candidate_id'], row['window_days']) for row in rows] == [
+            (first.id, 5), (first.id, 10), (second.id, 5), (later.id, 5)]
+        assert 'validation_window' not in rows[3]['outcome']
+        assert rows[2]['outcome']['validation_window'] is None
+        assert rows[1]['outcome']['historical_repair'] is False
+        row = rows[0]
+        assert row['outcome']['validation_window'] == rich['validation_window']
+        assert row['outcome']['max_adverse_excursion_pct'] is False
+        assert row['outcome']['cash_dividends_excluded'] == 0
+        assert row['outcome']['cash_dividends_excluded'] is not False
+        assert row['outcome']['historical_repair'] == {'repair_id': 'verified'}
+        assert row['window_session_dates'] == ['2026-06-04']
+        assert 'private-' not in json.dumps(rows)
+        if summary:
+            assert row['additional_window_session_dates'] == [['2026-06-02'], ['2026-06-03']]
+            assert 'validation_price_evidence' not in row['outcome']
+            assert row['locked_price_events'] == proof['events']
+            assert row['locked_price_factors'] == proof['factors']
+            assert row['locked_rights_terms'] == proof['rights_terms']
+        (sql, context), = queries
+        assert 'order by' not in sql
+        assert not any(col.compare(Result.outcome.__clause_element__())
+                       for col in context.compiled.statement.selected_columns)
+        if db.bind.dialect.name == 'postgresql':
+            assert 'candidate_id = any (' in sql and '::integer[]' in sql
+            assert sql.count('lateral jsonb_to_record(') == int(summary)
+            if summary:
+                assert sql.count('daily_radar_forward_validation_results.outcome') == 2
+
+
+@pytest.mark.parametrize('db', ['postgres'], indirect=True)
+def test_pg_public_report_matches_sqlite_with_both_validation_versions(db, storage):
+    sqlite, _, _ = storage
+    for session in (sqlite, db):
+        seed_both(session)
+    scope = dict(market='TW', as_of_date=DAY, lookback_days=365)
+    expected = read_observation_validation(sqlite, **scope).model_dump(mode='json')
+    assert expected['cohorts']
+    assert read_observation_validation(db, **scope).model_dump(mode='json') == expected
 
 
 def test_annual_readers_project_raw_evidence_in_sql_and_keep_all_windows(db):

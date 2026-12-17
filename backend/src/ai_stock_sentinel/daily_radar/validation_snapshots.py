@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
 from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+from ai_stock_sentinel.daily_radar.observation_validation import canonical_radar_run_ids
 from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
 from ai_stock_sentinel.daily_radar.schemas import DailyRadarValidationResponse
@@ -52,8 +53,9 @@ def compute_validation_source_watermark(session: Session, *, market: str, as_of_
     parts = [
         aggregate(Run, func.max(Run.run_date), func.max(Run.created_at)).where(*published),
         # Earlier selected candidates can change the first observation for a symbol.
-        select(func.count(), func.max(Candidate.id)).select_from(Candidate).join(Run).where(
-            *published, Candidate.selection_status == "selected"),
+        aggregate(Candidate).where(
+            Candidate.run_id.in_(canonical_radar_run_ids(market=market, end_date=as_of_date)),
+            Candidate.selection_status == "selected"),
         aggregate(
             Candidate, func.max(Candidate.created_at),
             func.sum(case((Candidate.selection_status == "selected", 1), else_=0)),
@@ -61,7 +63,7 @@ def compute_validation_source_watermark(session: Session, *, market: str, as_of_
             func.sum(Candidate.observation_score),
             func.coalesce(func.sum(cast(Candidate.id, BigInteger) * Candidate.observation_score), 0),
             func.max(Candidate.validation_input_hash), func.min(Candidate.validation_input_hash),
-        ).where(Candidate.run_id.in_(window_run_ids)),
+        ).where(Candidate.run_id.in_(canonical_radar_run_ids(market=market, start_date=start, end_date=as_of_date))),
         aggregate(Result, func.max(Result.updated_at), func.sum(case((Result.status == "validated", 1), else_=0)),
                   func.max(Result.evaluation_as_of_date), func.max(Result.target_date)).where(
             Result.signal_date.between(start, as_of_date),

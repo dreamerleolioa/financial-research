@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import JSON, and_, case, func, or_, select
+from sqlalchemy import ARRAY, JSON, Integer, and_, any_, case, column, func, literal, or_, select, true
 from sqlalchemy.orm import Session
 from ai_stock_sentinel.taiwan_symbols import taiwan_stock_symbol_predicate
 from ai_stock_sentinel.data_sources.reviewed_market_lifecycle import termination_evidence
@@ -413,13 +413,19 @@ def forward_validation_candidates_from_runs(
     candidate_ids: Sequence[int] | None = None,
     comparable_pool_only: bool = False,
 ) -> list[dict[str, Any]]:
+    compact = session.get_bind().dialect.name == 'postgresql'
+    run_filter = DailyRadarRun.id.in_(canonical_radar_run_ids(
+        market=market, start_date=start_date, end_date=end_date, statuses=statuses,
+    ))
+    if include_candidate_ids:
+        run_filter = or_(run_filter, and_(
+            DailyRadarCandidate.id.in_(include_candidate_ids),
+            DailyRadarRun.id.in_(canonical_radar_run_ids(market=market, end_date=end_date, statuses=statuses)),
+        ))
     query = (
-        select(*forward_validation_snapshot_columns(compact=session.get_bind().dialect.name == 'postgresql'))
+        select(*forward_validation_snapshot_columns(compact=compact))
         .join(DailyRadarRun, DailyRadarCandidate.run_id == DailyRadarRun.id)
-        .where(or_(DailyRadarRun.id.in_(canonical_radar_run_ids(
-            market=market, start_date=start_date, end_date=end_date, statuses=statuses,
-        )), and_(DailyRadarCandidate.id.in_(include_candidate_ids),
-                 DailyRadarRun.id.in_(canonical_radar_run_ids(market=market, end_date=end_date, statuses=statuses)))))
+        .where(run_filter)
     )
     if market.upper() == "TW":
         query = query.where(taiwan_stock_symbol_predicate(DailyRadarCandidate.symbol))
@@ -431,7 +437,8 @@ def forward_validation_candidates_from_runs(
         query = query.where(or_(DailyRadarCandidate.selection_status == 'selected', and_(
             DailyRadarCandidate.selection_status == 'shadow', DailyRadarCandidate.shadow_cohort == 'comparable')))
     query = query.order_by(*validation_candidate_order())
-    if not (comparable_pool_only and start_date and end_date and (end_date - start_date).days < 90):
+    # Server-side cursors prevent parallel plans for the compact PostgreSQL projection.
+    if not compact and not (comparable_pool_only and start_date and end_date and (end_date - start_date).days < 90):
         query = query.execution_options(yield_per=128)
     rows = session.execute(query).mappings()
     snapshots = [_candidate_snapshot(row) for row in rows]
@@ -896,32 +903,51 @@ def _summary_outcome(column, dialect):
     raise ValueError('unsupported_validation_summary_dialect')
 
 
-def _public_outcome_columns(column, dialect):
+def _public_outcome_columns(outcome, dialect, *, include_price_evidence):
     fields = ('forward_return_pct', 'excess_return_vs_benchmark_pct', 'max_adverse_excursion_pct',
               'entry_price', 'target_price', 'benchmark_return_pct', 'cash_dividends_excluded',
               'cash_dividend_in_window', 'corporate_action_sources',
               'total_return_pct', 'total_excess_return_vs_benchmark_pct', 'stop_loss_simulation',
               'return_basis', 'price_basis', 'entry_date', 'validation_input', 'validation_window',
               'observation_diagnostic')
+    record = None
     if dialect == 'postgresql':
         from sqlalchemy.dialects.postgresql import JSONB
-        pairs = [part for key in fields for part in (key, column[key])]
-        repair = column['historical_repair']
+        # Unpack the compressed outcome once, keeping booleans, numbers and objects as JSONB.
+        keys = fields + ('historical_repair', 'official_rights_recovery', 'official_corporate_action',
+                         'reviewed_official_window')
+        if include_price_evidence:
+            keys += ('validation_price_evidence',)
+        record = (func.jsonb_to_record(outcome).table_valued(*(column(key, JSONB) for key in keys))
+                  .render_derived(with_types=True).lateral('j'))
+        source = record.c
+        pairs = [part for key in fields for part in (key, source[key])]
+        repair = source.historical_repair
         metadata = case((func.jsonb_typeof(repair) == 'object', repair.op('-')('prior_evidence')), else_=repair)
         payload = func.jsonb_build_object(*pairs, 'historical_repair', metadata, type_=JSONB)
-        has_window = column['validation_window'].is_not(None)
+        # jsonb_to_record maps both missing and explicit JSON null to SQL NULL.
+        has_window = or_(source.validation_window.is_not(None), outcome.op('?')('validation_window'))
     elif dialect == 'sqlite':
         # The JSON arrow preserves booleans and nested objects inside json_object.
-        pairs = [part for key in fields for part in (key, column.op('->')(f'$.{key}'))]
-        metadata = func.json_remove(column.op('->')('$.historical_repair'), '$.prior_evidence')
+        source = outcome
+        pairs = [part for key in fields for part in (key, source.op('->')(f'$.{key}'))]
+        metadata = func.json_remove(source.op('->')('$.historical_repair'), '$.prior_evidence')
         payload = func.json_object(*pairs, 'historical_repair', metadata, type_=JSON)
-        has_window = func.json_type(column, '$.validation_window').is_not(None)
+        has_window = func.json_type(source, '$.validation_window').is_not(None)
     else:
         raise ValueError('unsupported_validation_summary_dialect')
     # A missing identity may use legacy session evidence. An explicit null is invalid.
-    return (payload.label('outcome'), has_window.label('has_window_identity'),
-            column['official_rights_recovery']['session_dates'].label('rights_sessions'),
-            column['official_corporate_action']['session_dates'].label('action_sessions'))
+    columns = (payload.label('outcome'), has_window.label('has_window_identity'),
+               source['official_rights_recovery']['session_dates'].label('rights_sessions'),
+               source['official_corporate_action']['session_dates'].label('action_sessions'),
+               source['reviewed_official_window']['session_dates'].label('window_session_dates'))
+    if include_price_evidence:
+        # Keep event dates and adjustment evidence without loading the frozen price arrays.
+        proof = source['validation_price_evidence']
+        columns += (proof['events'].label('locked_price_events'),
+                    proof['factors'].label('locked_price_factors'),
+                    proof['rights_terms'].label('locked_rights_terms'))
+    return record, columns
 
 
 def persisted_forward_validation_outcomes(
@@ -946,30 +972,23 @@ def persisted_forward_validation_outcomes(
     active_windows = _ordered_positive_values(windows)
     model = DailyRadarForwardValidationResult
     dialect = session.get_bind().dialect.name
-    payload_columns = (_public_outcome_columns(model.outcome, dialect) if summary_fields_only
-                       else (_summary_outcome(model.outcome, dialect).label('outcome'),))
-    if summary_fields_only and validation_version == rights.RESEARCH_VERSION:
-        # Keep event dates and adjustment evidence without loading the frozen price arrays.
-        proof = model.outcome['validation_price_evidence']
-        payload_columns += (proof['events'].label('locked_price_events'),
-                            proof['factors'].label('locked_price_factors'),
-                            proof['rights_terms'].label('locked_rights_terms'))
+    if summary_fields_only:
+        record, payload_columns = _public_outcome_columns(
+            model.outcome, dialect, include_price_evidence=validation_version == rights.RESEARCH_VERSION)
+    else:
+        record = None
+        payload_columns = (_summary_outcome(model.outcome, dialect).label('outcome'),
+                           model.outcome['reviewed_official_window']['session_dates'].label('window_session_dates'))
+    candidate_filter = (model.candidate_id == any_(literal(list(candidate_by_id), type_=ARRAY(Integer)))
+                        if dialect == 'postgresql' else model.candidate_id.in_(candidate_by_id))
     query = (
         select(model.candidate_id, model.signal_date, model.window_days, model.validation_version,
                model.benchmark_symbol, model.evaluation_as_of_date, model.status, model.target_date,
-               model.skip_reason, *payload_columns,
-               model.outcome['reviewed_official_window']['session_dates'].label('window_session_dates'))
-        .where(
-            DailyRadarForwardValidationResult.candidate_id.in_(candidate_by_id),
-            DailyRadarForwardValidationResult.window_days.in_(active_windows),
-            DailyRadarForwardValidationResult.validation_version == validation_version,
-        )
-        .order_by(
-            DailyRadarForwardValidationResult.signal_date.asc(),
-            DailyRadarForwardValidationResult.candidate_id.asc(),
-            DailyRadarForwardValidationResult.window_days.asc(),
-        )
+               model.skip_reason, *payload_columns)
+        .where(candidate_filter, model.window_days.in_(active_windows), model.validation_version == validation_version)
     )
+    if record is not None:
+        query = query.join_from(model, record, true())
     if evaluated_by_cutoff:
         query = query.where(or_(model.evaluation_as_of_date.is_(None), model.evaluation_as_of_date <= as_of_date))
     results = session.execute(query)
@@ -1037,6 +1056,7 @@ def persisted_forward_validation_outcomes(
                 "window_session_dates": result.window_session_dates,
             }
         )
+    outcomes.sort(key=lambda row: (row["signal_date"], row["candidate_id"], row["window_days"]))
     return checked_validation_inputs(candidate_by_id.values(), outcomes, revisions=candidate_revisions)
 
 

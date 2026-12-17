@@ -374,6 +374,8 @@ def main():
             from radar_gap_driver import acknowledge_uploaded
             acknowledge_uploaded(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'], args.output_dir)
             return 0
+        started = time.monotonic()
+        overall_deadline = started + args.max_seconds
         result = run(endpoint=os.environ['ZEABUR_BACKEND_URL'], token=os.environ['DAILY_RADAR_INTERNAL_TOKEN'],
             output_dir=args.output_dir, run_date=args.run_date, resume=args.resume, max_work=args.max_work,
             max_seconds=args.max_seconds, owner=args.owner, require_lanes=tuple(x for x in args.require_lanes.split(',') if x),
@@ -384,9 +386,14 @@ def main():
         (out / 'driver-error.json').write_text(json.dumps({'status': 'failed', 'error_type': type(exc).__name__}))
         print(json.dumps({'status': 'failed', 'error_type': type(exc).__name__}))
         return 1
-    if args.owner == 'validation' and (not args.resume or result.get('settled_windows', 0) > 0):
-        from run_daily_radar_validation import warm_snapshots
-        warm_snapshots(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'], args.run_date)
+    if args.owner == 'validation':
+        from run_daily_radar_validation import (
+            DEFAULT_WARM_LOOKBACK_DAYS, RESUME_WARM_LOOKBACK_DAYS, warm_snapshots,
+        )
+        if not args.resume or (result.get('settled_windows', 0) > 0 and not result.get('budget_exhausted')):
+            lookbacks = RESUME_WARM_LOOKBACK_DAYS if args.resume else DEFAULT_WARM_LOOKBACK_DAYS
+            warm_snapshots(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'],
+                           args.run_date, lookback_days_list=lookbacks, deadline=overall_deadline)
     print(json.dumps({'run_date': result['run_date'], 'status': result['status'],
                       'advanced_requests': result['advanced_requests'], 'settled_windows': result['settled_windows'],
                       'validation_flow': result['validation_flow'],
