@@ -6,6 +6,7 @@ from contextlib import suppress
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.calibration.monthly_store import TRACK_DAILY_RADAR, save_monthly_calibration_report
@@ -324,6 +325,9 @@ def warm_daily_radar_validation_endpoint(
     db: Session = Depends(get_db),
 ):
     request = payload or ValidationSnapshotWarmRequest()
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SET LOCAL lock_timeout = '60s'"))
+        db.execute(text("SET LOCAL statement_timeout = '110s'"))
     result = warm_validation_read_snapshots(
         db, market=request.market, as_of_date=request.as_of_date or dependencies._backend_today(),
         lookback_days_list=DEFAULT_WARM_LOOKBACK_DAYS if request.lookback_days is None else request.lookback_days,

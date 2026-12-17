@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from daily_radar_http import get, post, request_deadline, _NoRedirect, diagnostic_json
 from check_daily_radar_readiness import valid_readiness, scope_ready, read_scoped
@@ -16,6 +16,8 @@ RECOLLECT_CONFLICTS = {"validation_inputs_changed", "validation_results_changed"
 NEWER_RESULT_PRESERVED = "newer_validation_result_preserved"
 MAX_CONFLICT_BODY_BYTES = 4096
 DEFAULT_WARM_LOOKBACK_DAYS = (90, 180, 365, 1095)
+RESUME_WARM_LOOKBACK_DAYS = (90,)
+MIN_WARM_REQUEST_SECONDS = 15
 
 
 def _validation_conflict_code(error):
@@ -227,15 +229,35 @@ def run(*, endpoint, token, run_date, output_dir, request=None, sleep=time.sleep
     return int(bool(failed))
 
 
-def warm_snapshots(root, token, run_date, lookback_days_list=DEFAULT_WARM_LOOKBACK_DAYS, timeout_seconds=120):
+def _is_timeout_failure(exc):
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, HTTPError):
+        return exc.code in (408, 504)
+    if isinstance(exc, URLError):
+        return isinstance(exc.reason, TimeoutError)
+    return False
+
+
+def warm_snapshots(root, token, run_date, lookback_days_list=DEFAULT_WARM_LOOKBACK_DAYS,
+                   timeout_seconds=120, *, deadline=None, clock=time.monotonic):
     endpoint = root.rstrip("/") + "/internal/daily-radar/validation/warm-snapshots"
     for lookback_days in lookback_days_list:
+        request_timeout = timeout_seconds
+        if deadline is not None:
+            remaining = deadline - clock()
+            min_budget = min(timeout_seconds, MIN_WARM_REQUEST_SECONDS)
+            if remaining <= 0 or remaining < min_budget:
+                print(f"Warning: validation snapshot warm skipped lookback_days={lookback_days} "
+                      "(budget_exhausted)", flush=True)
+                break
+            request_timeout = min(timeout_seconds, remaining)
         payload = {"market": "TW", "lookback_days": [lookback_days]}
         if run_date is not None:
             payload["as_of_date"] = run_date
         try:
-            with request_deadline(timeout_seconds):
-                response = post(endpoint, token, payload, timeout=timeout_seconds)
+            with request_deadline(request_timeout):
+                response = post(endpoint, token, payload, timeout=request_timeout)
             if response.get("status") != "completed":
                 raise ValueError("snapshot_warm_incomplete")
         except Exception as exc:
@@ -243,6 +265,9 @@ def warm_snapshots(root, token, run_date, lookback_days_list=DEFAULT_WARM_LOOKBA
                 exc.close()
             print(f"Warning: validation snapshot warm failed lookback_days={lookback_days} "
                   f"({type(exc).__name__})", flush=True)
+            # A timed-out request may still hold the snapshot lock on the server.
+            if _is_timeout_failure(exc) or (deadline is not None and clock() >= deadline):
+                break
 
 
 def main():

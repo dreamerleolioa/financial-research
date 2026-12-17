@@ -5,7 +5,7 @@ import json
 from bisect import bisect_right
 from datetime import date, timedelta
 
-from sqlalchemy import inspect, select, tuple_
+from sqlalchemy import ARRAY, String, any_, inspect, literal, select, tuple_
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.calibration.forward_validation import number, parse_date
@@ -102,12 +102,21 @@ def _replay_support_stops(session, candidates, outcomes, evidence):
     query = select(bar.symbol, bar.trade_date, bar.open, bar.low, bar.close).where(
         bar.dataset == DEFAULT_MARKET_BAR_DATASET, bar.adjustment_mode == "unadjusted", bar.is_final.is_(True))
     # Keep long lookbacks below driver bind limits even when many windows overlap.
+    large_pg_batch = len(keys) > 10_000 and session.get_bind().dialect.name == "postgresql"
     if len(keys) <= 10_000:
         query = query.where(tuple_(bar.symbol, bar.trade_date).in_(keys))
     else:
-        query = query.where(bar.symbol.in_({s for s, _ in keys}), bar.trade_date.in_({d for _, d in keys}))
+        symbols = {s for s, _ in keys}
+        dates = {d for _, d in keys}
+        if large_pg_batch:
+            query = query.where(bar.symbol == any_(literal(list(symbols), type_=ARRAY(String))),
+                                bar.trade_date.between(min(dates), max(dates)))
+        else:
+            query = query.where(bar.symbol.in_(symbols), bar.trade_date.in_(dates))
+    if not large_pg_batch:
+        query = query.execution_options(yield_per=2000)
     prices = {}
-    for symbol, day, opening, low, close in session.execute(query.execution_options(yield_per=2000)):
+    for symbol, day, opening, low, close in session.execute(query):
         if (symbol, day) in keys and 0 < low <= min(opening, close):
             prices.setdefault(symbol, {})[day] = {"open": float(opening), "low": float(low), "close": float(close),
                 "price_basis": RESEARCH_PRICE_BASIS, "dividends": 0.0}

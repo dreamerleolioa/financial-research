@@ -1,11 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
+from functools import partial
 from io import BytesIO
+import json
 import re
 import sys
 from unittest.mock import Mock, call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -13,15 +15,15 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, create_engine, event, func, select, update
+from sqlalchemy import URL, create_engine, event, func, select, text, update
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.daily_radar import maintenance_router, validation_snapshots as snapshots
 from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
 from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
-from ai_stock_sentinel.daily_radar.validation_read import read_observation_validation
+from ai_stock_sentinel.daily_radar.validation_read import _replay_support_stops, read_observation_validation
 from ai_stock_sentinel.db.models import (
-    DailyRadarCandidate, DailyRadarForwardValidationResult, DailyRadarPreparedRun, DailyRadarRun,
+    DailyRadarCandidate, DailyRadarForwardValidationResult, DailyRadarPreparedRun, DailyRadarRun, TaiwanDailyBar,
     daily_radar_validation_read_snapshots as table,
 )
 from ai_stock_sentinel.db.session import Base, get_db
@@ -29,6 +31,7 @@ from ai_stock_sentinel.operations import schema
 from radar_calendar_support import calendar
 from test_daily_radar_validation_read import add_calendar, add_candidate, add_result, add_run, storage
 from test_gcp_migration import pg17  # noqa: F401
+from test_radar_job_postgres import pg_engine  # noqa: F401
 
 AS_OF = date(2026, 6, 30)
 SCOPE = dict(market="TW", as_of_date=AS_OF, lookback_days=90)
@@ -339,6 +342,121 @@ def test_public_read_without_snapshot_table_and_with_dirty_session(storage):
     assert not any(sql.lstrip().startswith(("insert", "update", "delete")) for sql in statements)
 
 
+@pytest.fixture
+def pg_snapshot_db(pg_engine):
+    Base.metadata.create_all(pg_engine, tables=[DailyRadarRun.__table__, DailyRadarCandidate.__table__,
+        DailyRadarForwardValidationResult.__table__, DailyRadarPreparedRun.__table__, TaiwanDailyBar.__table__, table])
+    with pg_engine.connect() as connection, Session(connection) as db:
+        yield db
+
+
+def test_pg_warm_timeouts_are_local_to_endpoint_transaction(pg_snapshot_db, monkeypatch):
+    db = pg_snapshot_db
+    settings = text("SELECT current_setting('lock_timeout')::interval, current_setting('statement_timeout')::interval")
+    before = db.execute(settings).one()
+    db.commit()
+    observed = []
+
+    def warm(session, **kwargs):
+        observed.append(session.execute(settings).one())
+        return snapshots.warm_validation_read_snapshots(session, **kwargs)
+
+    monkeypatch.setattr(maintenance_router, "warm_validation_read_snapshots", warm)
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "unit-test-token")
+    app = FastAPI()
+    app.include_router(maintenance_router.router)
+    app.dependency_overrides[get_db] = lambda: db
+    with TestClient(app) as client:
+        result = client.post(WARM_ENDPOINT, headers={"Authorization": "Bearer unit-test-token"},
+                             json={"as_of_date": str(AS_OF), "lookback_days": [90]})
+    assert result.status_code == 200 and result.json()["warmed"] == [90]
+    assert observed == [(timedelta(seconds=60), timedelta(seconds=110))]
+    assert not db.in_transaction()
+    # The session stays on the same physical connection across the endpoint commit.
+    assert db.execute(settings).one() == before
+
+
+def test_pg_watermark_uses_canonical_candidates_but_tracks_all_published_results(pg_snapshot_db):
+    db = pg_snapshot_db
+    old = AS_OF - timedelta(days=100)
+    replaced_old = add_candidate(db, add_run(db, old))
+    original = add_candidate(db, add_run(db, old))
+    replaced_current = add_candidate(db, add_run(db))
+    current = add_candidate(db, add_run(db))
+    db.commit()
+
+    def watermark():
+        return snapshots.compute_validation_source_watermark(db, **SCOPE)
+
+    before = watermark()
+    replaced_old.selection_status, replaced_old.shadow_cohort = "shadow", "comparable"
+    replaced_current.observation_score = 80
+    db.commit()
+    assert watermark() == before
+    original.symbol = "2331.TW"
+    db.commit()
+    after_history = watermark()
+    assert after_history != before
+    add_result(db, replaced_current)
+    db.commit()
+    after_result = watermark()
+    assert after_result != after_history
+    current.run.status = "invalidated"
+    db.commit()
+    assert watermark() != after_result
+
+
+@pytest.mark.parametrize("database", ["sqlite", "postgresql"])
+def test_large_stop_replay_uses_symbol_array_and_date_range_only_on_postgres(database, request):
+    from ai_stock_sentinel.daily_radar.market_bar_repository import DEFAULT_MARKET_BAR_DATASET
+    from ai_stock_sentinel.daily_radar.trading_calendar import CalendarEvidenceIndex
+
+    if database == "postgresql":
+        db = request.getfixturevalue("pg_snapshot_db")
+    else:
+        db, _, _ = request.getfixturevalue("storage")
+        TaiwanDailyBar.__table__.create(db.connection())
+    cal = calendar(date(2026, 3, 2), AS_OF)
+    days = cal.sessions[:61]
+    # 164 symbols x (signal + 60 sessions) = 10,004 distinct keys.
+    candidates = [{"candidate_id": i, "symbol": f"{i}.TW", "validation_projection": {"close": 100, "support_level": 98}}
+                  for i in range(1000, 1164)]
+    rows = [{"candidate_id": c["candidate_id"], "signal_date": str(days[0]), "window_days": 60,
+             "status": "validated", "outcome": {"return_basis": "next_open", "price_basis": "unadjusted_price",
+                "entry_price": 100, "target_price": 100, "benchmark_return_pct": 0, "cash_dividends_excluded": 0}}
+            for c in candidates]
+    for day in days:
+        db.add(TaiwanDailyBar(symbol="1000.TW", market="TW", trade_date=day, open=100, high=101,
+            low=97 if day == days[2] else 99, close=100, volume=100, dataset=DEFAULT_MARKET_BAR_DATASET,
+            adjustment_mode="unadjusted", is_final=True, source_provider="fixture", source_dataset="fixture"))
+    db.flush()
+    queries = []
+
+    def capture(conn, cursor, sql, params, context, many):
+        if "from taiwan_daily_bars" in sql.lower():
+            queries.append((sql.lower(), context.execution_options.get("yield_per")))
+
+    evidence = CalendarEvidenceIndex([cal])
+    connection = db.connection()
+    event.listen(connection, "before_cursor_execute", capture)
+    try:
+        _replay_support_stops(db, candidates[:1], rows[:1], evidence)
+        small_stop = rows[0]["outcome"].pop("stop_loss_simulation")
+        _replay_support_stops(db, candidates, rows, evidence)
+    finally:
+        event.remove(connection, "before_cursor_execute", capture)
+    (small_sql, small_batch), (sql, batch_size) = queries
+    assert "between" not in small_sql and small_batch == 2000
+    if database == "postgresql":
+        assert "symbol = any (" in sql and "trade_date between" in sql and batch_size is None
+    else:
+        assert "symbol in (" in sql and "trade_date in (" in sql and batch_size == 2000
+    stop = rows[0]["outcome"]["stop_loss_simulation"]
+    assert stop == small_stop
+    assert stop["exit_date"] == str(days[2]) and stop["return_pct"] == -2
+    assert rows[1]["outcome"]["stop_loss_simulation"]["status"] == "missing_stop_simulation_bars"
+
+
 def test_pg_concurrent_writers_and_process_cache(pg17):
     env, raw = pg17()
     raw.close()
@@ -403,45 +521,112 @@ def test_cli_warm_failure_keeps_validation_exit_code(runner, exit_code, monkeypa
         main = durable.main
     monkeypatch.setattr(sys, "argv", args)
     assert main() == exit_code
-    assert post.call_args_list == [
-        call("https://backend.invalid" + WARM_ENDPOINT, "fixture",
-             {"market": "TW", "as_of_date": str(AS_OF), "lookback_days": [days]}, timeout=120)
-        for days in (90, 180, 365, 1095)
-    ]
+    post.assert_called_once_with("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+                                 {"market": "TW", "as_of_date": str(AS_OF), "lookback_days": [90]}, timeout=120)
     output = capsys.readouterr().out
-    assert "Warning" in output and "private detail" not in output
+    assert "Warning: validation snapshot warm failed lookback_days=90 (TimeoutError)" in output
+    assert "private detail" not in output
 
 
-@pytest.mark.parametrize("failure", [None, "TimeoutError", "HTTPError", "ValueError"])
-def test_warm_snapshots_requests_each_lookback_independently(failure, monkeypatch, capsys):
+@pytest.mark.parametrize("deadline", [None, 600])
+@pytest.mark.parametrize("failure,stops", [
+    (None, False), (503, False), ("ValueError", False),
+    ("TimeoutError", True), ("URLError", True), (408, True), (504, True),
+])
+def test_warm_snapshots_requests_each_lookback_independently(failure, stops, deadline, monkeypatch, capsys):
     import run_daily_radar_validation as runner
 
     completed = {"status": "completed"}
-    body = BytesIO(b"private detail")
-    second_response = {
-        None: completed,
-        "TimeoutError": TimeoutError("private detail"),
-        "HTTPError": HTTPError("https://backend.invalid", 503, "private detail", {}, body),
-        "ValueError": {"status": "incomplete"},
-    }[failure]
+    if isinstance(failure, int):
+        body = BytesIO(b"private detail")
+        second_response = HTTPError("https://backend.invalid", failure, "private detail", {}, body)
+        error_type = "HTTPError"
+    else:
+        second_response = {
+            None: completed,
+            "TimeoutError": TimeoutError("private detail"),
+            "URLError": URLError(TimeoutError("private detail")),
+            "ValueError": {"status": "incomplete"},
+        }[failure]
+        error_type = failure
     post = Mock(side_effect=[completed, second_response, completed, completed])
-    deadline = Mock(side_effect=lambda seconds: nullcontext())
+    request_deadline = Mock(side_effect=lambda seconds: nullcontext())
     monkeypatch.setattr(runner, "post", post)
-    monkeypatch.setattr(runner, "request_deadline", deadline)
+    monkeypatch.setattr(runner, "request_deadline", request_deadline)
 
-    runner.warm_snapshots("https://backend.invalid/", "fixture", None)
+    runner.warm_snapshots("https://backend.invalid/", "fixture", None, deadline=deadline, clock=lambda: 10)
 
+    lookbacks = (90, 180) if stops else (90, 180, 365, 1095)
     assert post.call_args_list == [
         call("https://backend.invalid" + WARM_ENDPOINT, "fixture",
              {"market": "TW", "lookback_days": [days]}, timeout=120)
-        for days in (90, 180, 365, 1095)
+        for days in lookbacks
     ]
-    assert deadline.call_args_list == [call(120)] * 4
+    assert request_deadline.call_args_list == [call(120)] * len(lookbacks)
     output = capsys.readouterr().out.splitlines()
-    assert output == ([f"Warning: validation snapshot warm failed lookback_days=180 ({failure})"]
-                      if failure else [])
-    if failure == "HTTPError":
+    assert output == ([f"Warning: validation snapshot warm failed lookback_days=180 ({error_type})"]
+                      if error_type else [])
+    if isinstance(failure, int):
         assert body.closed
+
+
+def test_warm_snapshots_caps_each_request_to_remaining_budget(monkeypatch, capsys):
+    import run_daily_radar_validation as runner
+
+    post = Mock(return_value={"status": "completed"})
+    request_deadline = Mock(return_value=nullcontext())
+    monkeypatch.setattr(runner, "post", post)
+    monkeypatch.setattr(runner, "request_deadline", request_deadline)
+    clock = Mock(side_effect=[0, 36.25, 45, 45.5])
+
+    runner.warm_snapshots("https://backend.invalid/", "fixture", None, (90, 180, 365, 1095), 45,
+                          deadline=60, clock=clock)
+
+    assert request_deadline.call_args_list == [call(45), call(23.75), call(15)]
+    assert post.call_args_list == [
+        call("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+             {"market": "TW", "lookback_days": [days]}, timeout=timeout)
+        for days, timeout in [(90, 45), (180, 23.75), (365, 15)]
+    ]
+    assert capsys.readouterr().out.splitlines() == [
+        "Warning: validation snapshot warm skipped lookback_days=1095 (budget_exhausted)"
+    ]
+
+
+@pytest.mark.parametrize("timeout,remaining", [(120, -1), (120, 0), (120, 14.99), (5, 4.99)])
+def test_warm_snapshots_skips_insufficient_budget(timeout, remaining, monkeypatch, capsys):
+    import run_daily_radar_validation as runner
+
+    post = Mock()
+    request_deadline = Mock()
+    monkeypatch.setattr(runner, "post", post)
+    monkeypatch.setattr(runner, "request_deadline", request_deadline)
+
+    runner.warm_snapshots("https://backend.invalid/", "fixture", None, timeout_seconds=timeout,
+                          deadline=remaining, clock=lambda: 0)
+
+    post.assert_not_called()
+    request_deadline.assert_not_called()
+    assert capsys.readouterr().out.splitlines() == [
+        "Warning: validation snapshot warm skipped lookback_days=90 (budget_exhausted)"
+    ]
+
+
+def test_warm_snapshots_stops_when_incomplete_request_uses_last_of_budget(monkeypatch, capsys):
+    import run_daily_radar_validation as runner
+
+    post = Mock(return_value={"status": "incomplete"})
+    monkeypatch.setattr(runner, "post", post)
+    monkeypatch.setattr(runner, "request_deadline", Mock(return_value=nullcontext()))
+
+    runner.warm_snapshots("https://backend.invalid/", "fixture", None, timeout_seconds=5,
+                          deadline=10, clock=Mock(side_effect=[5, 10]))
+
+    post.assert_called_once_with("https://backend.invalid" + WARM_ENDPOINT, "fixture",
+                                 {"market": "TW", "lookback_days": [90]}, timeout=5)
+    assert capsys.readouterr().out.splitlines() == [
+        "Warning: validation snapshot warm failed lookback_days=90 (ValueError)"
+    ]
 
 
 def test_warm_snapshots_uses_requested_lookbacks_and_timeout(monkeypatch):
@@ -458,30 +643,75 @@ def test_warm_snapshots_uses_requested_lookbacks_and_timeout(monkeypatch):
     deadline.assert_called_once_with(45)
 
 
-@pytest.mark.parametrize("run_date,settled_windows,should_warm", [
-    (None, 0, False), (None, 1, True), (str(AS_OF), 0, True),
+@pytest.mark.parametrize("run_date,settled_windows,budget_exhausted,lookbacks", [
+    (str(AS_OF), 0, False, (90, 180, 365, 1095)),
+    (None, 1, False, (90,)),
+    (None, 0, False, None),
+    (None, 5, True, None),
 ])
 def test_jobs_validation_warms_dated_or_newly_settled_windows(
-        run_date, settled_windows, should_warm, monkeypatch, tmp_path):
+        run_date, settled_windows, budget_exhausted, lookbacks, monkeypatch, tmp_path):
     import run_daily_radar_jobs as durable
     import run_daily_radar_validation as legacy
 
     monkeypatch.setenv("ZEABUR_BACKEND_URL", "https://backend.invalid/")
     monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "fixture")
     mode = ["--run-date", run_date] if run_date else ["--resume"]
-    monkeypatch.setattr(sys, "argv", ["runner", "--owner", "validation", "--output-dir", str(tmp_path), *mode])
+    monkeypatch.setattr(sys, "argv", ["runner", "--owner", "validation", "--output-dir", str(tmp_path),
+                                      "--max-seconds", "1200", *mode])
     result = dict(run_date=run_date, status="recorded_or_advanced", advanced_requests=1,
-                  settled_windows=settled_windows, validation_flow={}, stop_reason="idle",
+                  settled_windows=settled_windows, budget_exhausted=budget_exhausted,
+                  validation_flow={}, stop_reason="idle",
                   validation_alerts={}, readiness_deadline_passed=None)
-    monkeypatch.setattr(durable, "run", Mock(return_value=result))
+    clock = Mock(return_value=100.5)
+    monkeypatch.setattr(durable, "time", Mock(monotonic=clock))
+
+    def run(**kwargs):
+        assert kwargs["max_seconds"] == 1200
+        clock.return_value += 100
+        return result
+
+    monkeypatch.setattr(durable, "run", run)
     warm = Mock()
     monkeypatch.setattr(legacy, "warm_snapshots", warm)
 
     assert durable.main() == 0
-    if should_warm:
-        warm.assert_called_once_with("https://backend.invalid/", "fixture", run_date)
+    if lookbacks:
+        warm.assert_called_once_with("https://backend.invalid/", "fixture", run_date,
+                                     lookback_days_list=lookbacks, deadline=1300.5)
     else:
         warm.assert_not_called()
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_jobs_dated_validation_skips_warm_http_when_run_uses_budget(exit_code, monkeypatch, capsys, tmp_path):
+    import run_daily_radar_jobs as durable
+    import run_daily_radar_validation as legacy
+
+    monkeypatch.setenv("ZEABUR_BACKEND_URL", "https://backend.invalid/")
+    monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "fixture")
+    monkeypatch.setattr(sys, "argv", ["runner", "--owner", "validation", "--output-dir", str(tmp_path),
+                                      "--max-seconds", "60", "--run-date", str(AS_OF)])
+    summary = dict(run_date=str(AS_OF), status="failed" if exit_code else "recorded_or_advanced",
+                   advanced_requests=1, settled_windows=5, validation_flow={}, stop_reason="time_budget",
+                   validation_alerts={}, readiness_deadline_passed=not exit_code)
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(durable, "time", Mock(monotonic=clock))
+
+    def run(**kwargs):
+        clock.return_value += kwargs["max_seconds"]
+        return dict(summary, budget_exhausted=True)
+
+    monkeypatch.setattr(durable, "run", run)
+    monkeypatch.setattr(legacy, "warm_snapshots", partial(legacy.warm_snapshots, clock=clock))
+    post = Mock()
+    monkeypatch.setattr(legacy, "post", post)
+
+    assert durable.main() == exit_code
+    post.assert_not_called()
+    warning, output = capsys.readouterr().out.splitlines()
+    assert warning == "Warning: validation snapshot warm skipped lookback_days=90 (budget_exhausted)"
+    assert json.loads(output) == summary
 
 
 def test_failed_warm_rolls_back_only_its_own_transaction(storage, monkeypatch, caplog):
