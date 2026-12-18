@@ -1,11 +1,68 @@
 from datetime import date
+import pytest
 from sqlalchemy import select
+from ai_stock_sentinel.calibration import twse_rights_recovery as twse
+from ai_stock_sentinel.daily_radar.rights_price_replay import REVIEW_RULES_POLICY, reopen_reviewed_action
 from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult,RadarWorkItem
 from ai_stock_sentinel.daily_radar.forward_validation import upsert_forward_validation_results,FORWARD_VALIDATION_VERSION
 from ai_stock_sentinel.daily_radar.jobs import create_job,unit
-from ai_stock_sentinel.daily_radar.work_queue import claim_work
+from ai_stock_sentinel.daily_radar.work_queue import claim_work, ensure_work, finish_work
 from test_radar_jobs import db,NOW
 from test_daily_radar_forward_validation import _add_run,_add_candidate
+
+
+@pytest.mark.parametrize("case,reopen", [
+    ("missing_first_reduction", True), ("missing_last_face_value", True), ("partial_rights", True),
+    ("complete", False), ("covering_report", False), ("no_action", False), ("wrong_action", False),
+    ("wrong_symbol", False), ("wrong_date", False), ("no_cash", False), ("bad_ratio", False),
+    ("v3", False), ("current", False), ("already_scheduled", False), ("next_open", False),
+    ("otc", False), ("other_gap", False), ("other_reason", False),
+])
+def test_v2_reduction_replays_only_once_for_missing_twse_reports(db, case, reopen):
+    scope = {"signal_date": "2026-10-30", "expected_target_date": "2026-11-27",
+             "symbol": "1808.TWO" if case == "otc" else "1808.TW"}
+    if case == "already_scheduled":
+        scope["review_rules_policy_scheduled"] = REVIEW_RULES_POLICY
+    window = ensure_work(db, identity=scope, stage="window", run_date=date(2026, 11, 27),
+                         lane="next_open" if case == "next_open" else "signal_close", scope=scope,
+                         input_revision="a" * 64, state="needs_review", retry_at=NOW)
+    event = {"family": "reduction", "effective_date": "2026-11-12", "start_date": "2026-11-02"}
+    if case != "no_action":
+        event["action"] = {"type": "stock_distribution" if case == "wrong_action" else "cash_reduction",
+                           "effective_date": event["effective_date"], "halt_start": event["start_date"],
+                           "symbol": scope["symbol"], "share_ratio": .8, "cash_per_share": 2, "previous_close": 100}
+        event["action"].update({"wrong_symbol": {"symbol": "2323.TW"}, "wrong_date": {"effective_date": "2026-10-29"},
+                                "no_cash": {"cash_per_share": 0}, "bad_ratio": {"share_ratio": 1}}.get(case, {}))
+    observations = []
+    for path in (twse.EX_RIGHTS, twse.REDUCTION, twse.FACE_VALUE):
+        periods = [("20261030", "20261031"), ("20261101", "20261127")]
+        if case == "covering_report":
+            periods = [("20261001", "20261130")]
+        elif path == twse.EX_RIGHTS and case == "partial_rights":
+            periods[0] = ("20261031", "20261031")
+        elif path == twse.FACE_VALUE and case == "missing_last_face_value":
+            periods.pop()
+        elif path == twse.REDUCTION and case not in {"complete", "partial_rights", "missing_last_face_value"}:
+            periods.pop(0)
+        for start, end in periods:
+            observations.append({"source_url": f"{twse.TWSE}{path}?response=json&startDate={start}&endDate={end}"})
+    reason = "other" if case == "other_reason" else "official_corporate_action_in_window"
+    policy = {"v3": "radar-review-rules-v3", "current": REVIEW_RULES_POLICY}.get(case, "radar-review-rules-v2")
+    window.reason, window.retry_at = reason, None
+    window.result = {"review_rules_policy": policy, "source_observations": observations,
+                     "collection_gap": "other" if case == "other_gap" else None,
+                     "after": [{"outcome": {"official_event_review": {"events": [event]}}}]}
+    db.commit()
+    reopen_reviewed_action(db, window, NOW)
+    db.commit()
+    if reopen:
+        assert window.state == "pending" and window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
+        claim = claim_work(db, work_id=window.id, now=NOW)
+        finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
+        db.commit()
+        assert window.scope["review_rules_policy"] == REVIEW_RULES_POLICY
+        reopen_reviewed_action(db, window, NOW)
+    assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(reopen))
 
 
 def test_older_collected_skip_cannot_replace_newer_validated_outcome(db):

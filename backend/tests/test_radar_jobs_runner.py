@@ -95,6 +95,165 @@ def uploaded_report(tmp_path):
     return key
 
 
+def _gap_receipt(number, day, *, complete=False):
+    from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION
+    ref = dict(id=f'{number:064x}', run_date=day, baseline_digest='a' * 64, baseline_applicable=True,
+               step=1, state='pending')
+    if complete:
+        lane = dict(ready=False, calendar_ready=True, unresolved_count=1, comparison={'known': 0, 'new': 1})
+        ref.update(step=2, state='complete', report=dict(version=COMPARISON_VERSION, market='TW',
+            scope='validation', baseline_digest=ref['baseline_digest'], requested_run_date=day,
+            effective_run_date=day, validation={'signal_close': lane, 'next_open': lane}))
+    return ref
+
+
+@pytest.mark.parametrize('remaining', ['unvisited', 'interrupted', 'parallel', 'summary_only'])
+def test_resume_defers_unfinished_validation_until_idle(tmp_path, remaining):
+    from radar_gap_driver import acknowledge_uploaded
+    day = '2026-11-16'
+    now, requests = [0], []
+    pending = _gap_receipt(1, day)
+    jobs = [{'job_id': 7, 'run_date': day}]
+    if remaining == 'interrupted':
+        (tmp_path / 'jobs.json').write_text(json.dumps({
+            'status': 'in_progress', 'owner': 'validation', 'advanced_requests': 1,
+            'jobs': [dict(job_id=7, run_date=day, state='ready', runnable_now=False)],
+        }))
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True,
+                    parallel_window_advance=remaining != 'summary_only')
+    def write(url, *args, **kwargs):
+        if '/jobs/resume?' in url:
+            return {'jobs': jobs}
+        if url.endswith('/gap-reports/resume'):
+            if remaining == 'unvisited' and jobs:
+                now[0] += 55  # Less than 150 seconds left for work, still ample report budget.
+            return {'reports': [pending]}
+        if '/jobs/7/advance' in url:
+            now[0] += 120
+            return dict(job_id=7, requested_run_date=day, effective_run_date=day, state='pending',
+                        runnable_now=True, advance_slot_busy=remaining == 'summary_only')
+        requests.append(url)
+        return _gap_receipt(1, day, complete=True)
+    options = dict(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                   read=read, write=write, clock=lambda: now[0], max_work=1, max_seconds=300, output_dir=tmp_path)
+    first = run(**options)
+    if remaining in ('unvisited', 'parallel'):
+        assert first['budget_exhausted'] is True
+    if remaining == 'interrupted':
+        assert first['stop_reason'] == 'work_limit'
+    saved = first['gap_reports'][pending['id']]
+    assert first['status'] == 'recorded_or_advanced' and first['errors'] == []
+    assert saved['state'] == 'pending' and saved['step'] == 1 and saved['deferred'] is True
+    acknowledge_uploaded('https://fixture', 'fixture', tmp_path, write=write)
+    assert not requests and not list(tmp_path.glob('readiness-*.json'))
+    jobs.clear()
+    second = run(**options)
+    assert len(requests) == 1 and requests[0].endswith('/advance?step=1')
+    assert second['status'] == 'failed' and second['errors'] == []
+    assert second['gap_reports'][pending['id']]['alerts']['signal_close']['new'] == 1
+    assert (tmp_path / f"readiness-{pending['id']}.json").is_file()
+    acknowledge_uploaded('https://fixture', 'fixture', tmp_path, write=write)
+    assert len(requests) == 2 and requests[-1].endswith('/ack?step=2')
+
+
+@pytest.mark.parametrize('advanced_before_cooldown', [0, 1])
+def test_resume_defer_is_date_specific_and_keeps_sealed_receipts(tmp_path, advanced_before_cooldown):
+    day, cooling = '2026-11-16', '2026-11-13'
+    pending = _gap_receipt(1, day)
+    sealed = _gap_receipt(2, day, complete=True)
+    snapshot = _gap_receipt(3, day, complete=True) | {'delivery_snapshot': True}
+    other = _gap_receipt(4, cooling)
+    reopened = _gap_receipt(5, day, complete=True)
+    refs = [pending, sealed, snapshot, other, reopened]
+    calls = []
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True)
+    def write(url, *args, **kwargs):
+        if '/jobs/resume?' in url:
+            return {'jobs': [{'job_id': 7, 'run_date': day}, {'job_id': 8, 'run_date': cooling}]}
+        if url.endswith('/gap-reports/resume'):
+            return {'reports': refs}
+        if '/jobs/' in url:
+            active = '/jobs/7/' in url
+            date = day if active else cooling
+            return dict(requested_run_date=date, effective_run_date=date, runnable_now=active,
+                        advanced_count=0 if active else advanced_before_cooldown,
+                        state='pending', lanes={} if active else {'next_open': {'states': {'waiting_provider': 1}}})
+        ref = next(r for r in refs if r['id'] in url)
+        calls.append(ref['id'])
+        if ref == reopened:
+            # A sealed report can be invalidated by windows that settled after /resume.
+            return _gap_receipt(5, day) | {'step': 3}
+        return _gap_receipt(4, cooling, complete=True) if ref == other else ref
+    result = run(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                 read=read, write=write, max_work=2, output_dir=tmp_path)
+    assert calls == [sealed['id'], snapshot['id'], other['id'], reopened['id']]
+    assert result['status'] == 'failed' and not result['errors']
+    for ref in (pending, reopened):
+        assert result['gap_reports'][ref['id']]['deferred'] is True
+        assert not (tmp_path / f"readiness-{ref['id']}.json").exists()
+    for ref in (sealed, snapshot, other):
+        assert result['gap_reports'][ref['id']]['alerts']['next_open']['new'] == 1
+        assert (tmp_path / f"readiness-{ref['id']}.json").is_file()
+
+
+@pytest.mark.parametrize('batch,change,valid', [
+    (True, {'deferred': True}, True),
+    (False, {'deferred': True}, False),
+    (True, {}, False),
+    (True, {'deferred': True, 'step': 2}, False),
+    (True, {'deferred': True, 'state': 'complete'}, False),
+    (True, {'deferred': True, 'baseline_digest': 'b' * 64}, False),
+])
+def test_resume_accepts_only_negotiated_matching_deferral_after_cooldown(tmp_path, batch, change, valid):
+    day = '2026-11-16'
+    pending = _gap_receipt(1, day)
+    calls = []
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True,
+                    gap_report_batch_advance=batch)
+    def write(url, *args, **kwargs):
+        if '/jobs/resume?' in url:
+            return {'jobs': [{'job_id': 7, 'run_date': day}]}
+        if url.endswith('/gap-reports/resume'):
+            return {'reports': [pending]}
+        if '/jobs/7/advance' in url:
+            return dict(requested_run_date=day, effective_run_date=day, state='pending', runnable_now=False)
+        calls.append(url)
+        return pending | change
+    result = run(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                 read=read, write=write, output_dir=tmp_path)
+    url, = calls
+    assert url.endswith('/advance?step=1' + ('&max_pages=20&defer_if_runnable=true' if batch else ''))
+    assert not list(tmp_path.glob('readiness-*.json'))
+    if valid:
+        saved = result['gap_reports'][pending['id']]
+        assert result['status'] == 'recorded_or_advanced' and not result['errors']
+        assert saved['deferred'] and saved['step'] == 1 and 'alerts' not in saved
+    else:
+        assert result['status'] == 'failed' and result['errors'][0]['code'] == 'invalid_validation_gap_comparison'
+
+
+def test_resume_validates_deferred_receipt_before_recording_success(tmp_path):
+    day = '2026-11-16'
+    invalid = _gap_receipt(1, day) | {'baseline_digest': 'invalid'}
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True)
+    def write(url, *args, **kwargs):
+        if '/jobs/resume?' in url:
+            return {'jobs': [{'job_id': 7, 'run_date': day}]}
+        if url.endswith('/gap-reports/resume'):
+            return {'reports': [invalid]}
+        assert '/jobs/7/advance' in url
+        return dict(requested_run_date=day, effective_run_date=day, runnable_now=True)
+    result = run(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                 read=read, write=write, max_work=1, output_dir=tmp_path)
+    assert result['status'] == 'failed'
+    assert result['errors'][0]['code'] == 'invalid_validation_gap_comparison'
+    assert not list(tmp_path.glob('readiness-*.json'))
+
+
 def test_acknowledge_uploaded_retries_transient_http(tmp_path):
     from radar_gap_driver import acknowledge_uploaded
 

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from math import isfinite
+from math import isclose, isfinite
 from typing import Any
 
 from sqlalchemy import select, text
@@ -20,6 +20,7 @@ from ai_stock_sentinel.calibration import twse_rights_recovery as twse
 from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.clock import today_taipei
 from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
+from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 from ai_stock_sentinel.data_sources.official_http import official_request_get
 from ai_stock_sentinel.db.models import SharedBackgroundContext, TaiwanDailyBar
 from ai_stock_sentinel.taiwan_symbols import is_supported_taiwan_symbol
@@ -37,6 +38,12 @@ _REPORTS = {
     "TWO": (actions.TPEX_DISTRIBUTIONS, actions.TPEX_REDUCTIONS),
 }
 _TPEX_ISSUE_FIELDS = ("每仟股無償配股", "現金增資股數", "現金增資認購價", "按持股比例仟股認購")
+_FACE_VALUE_DETAIL = "/rwd/zh/change/TWTB7U"
+_DETAIL_PATHS = (twse.RIGHTS_DETAIL, actions.TWSE_REDUCTION_DETAIL, _FACE_VALUE_DETAIL)
+
+
+class _ReportUnavailable(RuntimeError):
+    """The exchange did not return a usable response for this request."""
 
 
 class ArchiveDeadlineExceeded(TimeoutError):
@@ -60,14 +67,25 @@ class _ArchiveBatch:
 
 def _request(get, path, params):
     host = twse.TWSE if path.startswith(("/rwd/", "/exchangeReport/")) else "https://www.tpex.org.tw"
-    response = get(host + path, params=params, timeout=15)
-    if not 200 <= getattr(response, "status_code", 200) < 300:
-        raise ValueError("official_report_http_error")
-    if hasattr(response, "raise_for_status"):
-        response.raise_for_status()
-    payload = response.json()
+    try:
+        response = get(host + path, params=params, timeout=15)
+        if response is None or not 200 <= getattr(response, "status_code", 200) < 300:
+            raise _ReportUnavailable("official_report_http_error")
+        if hasattr(response, "raise_for_status"):
+            response.raise_for_status()
+        payload = response.json()
+    except (ArchiveDeadlineExceeded, _ReportUnavailable):
+        raise
+    except Exception as exc:
+        # JSONDecodeError is also a ValueError. Keep transport/decoding apart
+        # from the identity and financial checks on a successfully parsed row.
+        raise _ReportUnavailable("official_report_unavailable") from exc
+    if not payload:
+        raise _ReportUnavailable("empty_report")
     if not isinstance(payload, dict):
         raise ValueError("invalid_report")
+    if path in _DETAIL_PATHS and (str(payload.get("stat")).lower() != "ok" or payload.get("data") == []):
+        raise _ReportUnavailable("detail_unavailable")
     return payload
 
 
@@ -95,7 +113,8 @@ def _market_rows(get, path, start, end):
     if payload.get("date") != f"{start:%Y%m%d}~{end:%Y%m%d}":
         raise ValueError("unverified_report_range")
     day_key, code_key = ("除權息日期", "代號") if distribution else ("恢復買賣日期", "股票代號")
-    fields = ["除權息前收盤價", "權/息", "現金股利", *_TPEX_ISSUE_FIELDS] if distribution else []
+    fields = (["除權息前收盤價", "權/息", "現金股利", *_TPEX_ISSUE_FIELDS] if distribution
+              else ["最後交易日之收盤價格", "減資原因", "詳細資料"])
     rows = actions.tpex_report_rows(payload, [day_key, code_key, *fields])
     return [(actions._roc_date(row[day_key]), row[code_key], row) for row in rows]
 
@@ -150,23 +169,133 @@ def _distribution(path, code, day, row, capture):
         raise ValueError("complex_distribution")
     requires_quote = path == actions.TPEX_DISTRIBUTIONS and kind != "cash_dividend"
     if requires_quote or "除權息參考價" in row:
-        quoted = actions._numeric(row.get("除權息參考價"))
-        if quoted <= 0 or abs(reference - quoted) > 0.01 + 1e-10:
-            raise ValueError("reference_price_mismatch")
+        _check_reference(row.get("除權息參考價"), reference)
     return kind, previous, reference / previous, ratio
 
 
-def _event(get, path, code, day, row):
+def _check_reference(quoted, expected):
+    quote = actions._numeric(quoted)
+    if quote <= 0 or abs(quote - expected) > 0.01 + 1e-10:
+        raise ValueError("reference_price_mismatch")
+
+
+def _resumption_price(row):
+    fields = ("恢復買賣參考價", "恢復買賣參考價格", "恢復買賣開始交易參考價格", "恢復買賣開始交易參考價",
+              "開始交易參考價", "開始交易參考價格")
+    quotes = {actions._numeric(row[k]) for k in fields if k in row}
+    if len(quotes) != 1:
+        raise ValueError("invalid_resumption_price")
+    return quotes.pop()
+
+
+def _face_value(code, day, notice, capture):
+    previous = actions._numeric(notice["停止買賣前收盤價格"])
+    quoted = _resumption_price(notice)
+    day_key = day.strftime("%Y%m%d")
+    payload, _ = capture(_FACE_VALUE_DETAIL, {"response": "json", "date": day_key})
+    if payload.get("params", {}).get("date") != day_key:
+        raise ValueError("detail_identity_mismatch")
+    rows = twse._report_rows(payload, ["股票代號", "恢復買賣日期", "恢復買賣參考價"])
+    matches = [r for r in rows if str(r["股票代號"]).strip() == code
+               and actions._roc_date(r["恢復買賣日期"]) == day]
+    if len(matches) != 1:
+        raise ValueError("detail_identity_mismatch")
+    terms, = matches
+    # TWTB7U can put the TWTB8U detail link in its reference-price column.
+    # In that format the numeric reference still has to come from TWTB8U.
+    reference = "".join(str(terms["恢復買賣參考價"]).split())
+    if reference.startswith(code + ","):
+        if (reference != notice.get("詳細資料") or not reference.endswith("," + day_key)
+                or "變更股票面額換股率" not in terms):
+            raise ValueError("detail_identity_mismatch")
+    elif actions._numeric(terms["恢復買賣參考價"]) != quoted:
+        raise ValueError("reference_price_mismatch")
+    old = actions._numeric(terms.get("變更前面額", terms.get("舊面額")))
+    new = actions._numeric(terms.get("變更後面額", terms.get("新面額")))
+    if min(old, new, previous) <= 0 or old == new:
+        raise ValueError("invalid_face_value")
+    ratio = old / new
+    if "變更股票面額換股率" in terms:
+        reported = actions._numeric(terms["變更股票面額換股率"])
+        if reported == 1 or not isclose(reported, ratio, rel_tol=1e-8):
+            raise ValueError("invalid_face_value_ratio")
+    factor = new / old
+    _check_reference(quoted, previous * factor)
+    return previous, factor, ratio
+
+
+def _clear_halt_interval(halt_start, day, start, rights_dates):
+    return start <= halt_start < day and not any(halt_start <= d <= day for d in rights_dates)
+
+
+def _prior_detail(archive, code, day, path, row):
+    if archive is None or archive.market != "TW" or not archive.start_date <= day <= archive.end_date:
+        return None
+    if path == twse.EX_RIGHTS and row["權/息"] in ("權", "權息"):
+        kinds = ("stock_distribution", "cash_rights_issue")
+    elif path == twse.REDUCTION and row["減資原因"] == "退還股款":
+        kinds = ("reduction",)
+    elif path == twse.FACE_VALUE:
+        kinds = ("face_value",)
+    else:
+        return None
+    matches = [e for e in archive.events_by_symbol.get(f"{code}.TW", ())
+               if isinstance(e, dict) and e.get("effective_date") == day.isoformat() and e.get("kind") in kinds]
+    if len(matches) == 1 and matches[0].get("status") == "supported":
+        return matches[0]
+    return None
+
+
+def _detail_key(row):
+    return {k: row[k] for k in ("詳細資料", "權/息", "權值+息值") if k in row}
+
+
+def _compatible_detail(prior, path, code, day, row):
+    try:
+        if "detail_key" in prior and prior["detail_key"] != _detail_key(row):
+            return False
+        previous = actions._numeric(row["除權息前收盤價" if path == twse.EX_RIGHTS else "停止買賣前收盤價格"])
+        factor, ratio = number(prior["price_factor"]), number(prior["share_ratio"])
+        if (previous <= 0 or previous != number(prior["previous_close"]) or factor is None
+                or not 0 < factor <= 10 or ratio is None or ratio <= 0):
+            return False
+        if path == twse.EX_RIGHTS:
+            if str(row["詳細資料"]).strip() != f"{code},{day:%Y%m%d}":
+                return False
+            if prior["kind"] == "stock_distribution":
+                # For legacy entries the pre-dividend ratio also tells us
+                # whether cash was included in the verified distribution.
+                basis = factor * ratio
+                has_cash = not isclose(basis, 1, rel_tol=1e-12)
+                if ratio <= 1 or (has_cash and basis > 1) or has_cash != (row["權/息"] == "權息"):
+                    return False
+            elif ratio != 1:
+                return False
+            if "除權息參考價" in row:
+                _check_reference(row["除權息參考價"], previous * factor)
+            elif "notice_sha256" not in prior:
+                return False
+        else:
+            _check_reference(_resumption_price(row), previous * factor)
+        if path == twse.REDUCTION:
+            identifier, filed = (v.strip() for v in str(row["詳細資料"]).split(","))
+            halt = date.fromisoformat(prior.get("halt_start", filed))
+            if (identifier != code or len(filed) != 8 or not filed.isdecimal()
+                    or not date.fromisoformat(filed) <= halt < day or ratio >= 1 or factor * ratio >= 1):
+                return False
+        elif path == twse.FACE_VALUE and (ratio == 1 or not isclose(factor * ratio, 1, rel_tol=1e-8)):
+            return False
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _event(get, path, code, day, row, *, start, rights_dates):
     def capture(detail_path, params):
         detail = _request(get, detail_path, params)
         echo = detail.get("params", {})
-        if any(k in echo and str(echo[k]).strip() != v for k, v in params.items()):
+        if not isinstance(echo, dict) or any(k in echo and str(echo[k]).strip() != v for k, v in params.items()):
             raise ValueError("detail_identity_mismatch")
-        if detail_path == actions.TWSE_REDUCTION_DETAIL:
-            dividend = "原股每股配發現金股利："
-            terms = twse._report_rows(detail, [dividend])
-            if len(terms) != 1 or twse._amount(terms[0][dividend], "元/股"):
-                raise ValueError("complex_reduction")
         return detail, None
 
     kind = "rights"
@@ -175,32 +304,89 @@ def _event(get, path, code, day, row):
     elif path in (twse.REDUCTION, actions.TPEX_REDUCTIONS):
         kind = "reduction"
     event = {"effective_date": day.isoformat(), "kind": kind, "status": "unsupported"}
-    if path in (twse.FACE_VALUE, actions.TPEX_REDUCTIONS):
-        return event | {"reason": f"unsupported_{kind}"}
     try:
-        if path == twse.REDUCTION:
-            reduction, _ = actions._twse_reduction(code, day, row, capture)
+        if path == twse.FACE_VALUE:
+            previous, factor, ratio = _face_value(code, day, row, capture)
+        elif kind == "reduction":
+            if path == twse.REDUCTION:
+                reduction, _ = actions._twse_reduction(code, day, row, capture)
+            else:
+                reduction = actions._tpex_reduction(f"{code}.TWO", day, row)
             if reduction is None or not 0 < reduction.cash_per_share < reduction.previous_close:
                 return event | {"reason": "unsupported_reduction"}
+            if not _clear_halt_interval(reduction.halt_start, day, start, rights_dates):
+                return event | {"reason": "unsupported_reduction"}
+            event["halt_start"] = reduction.halt_start.isoformat()
             previous, ratio = reduction.previous_close, reduction.share_ratio
             factor = (previous - reduction.cash_per_share) / (previous * ratio)
+            _check_reference(_resumption_price(row), previous * factor)
         else:
             kind, previous, factor, ratio = _distribution(path, code, day, row, capture)
         if not (0 < factor <= 10 and isfinite(ratio) and ratio > 0):
             return event | {"reason": "invalid_factor"}
         return event | {"kind": kind, "status": "supported", "previous_close": previous,
                         "price_factor": factor, "share_ratio": ratio}
-    except ArchiveDeadlineExceeded:
-        raise
-    except Exception as exc:
-        # A dated notice is still evidence of an event even when detail is unavailable.
-        return event | {"reason": "invalid_terms" if isinstance(exc, (ValueError, KeyError, TypeError))
-                        else "detail_unavailable"}
+    except _ReportUnavailable:
+        return event | {"reason": "detail_unavailable"}
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+        return event | {"reason": "unsupported_reduction" if path == actions.TPEX_REDUCTIONS else "invalid_terms"}
+
+
+def _collect_event(get, path, code, day, row, archive, start, rights_dates):
+    prior = _prior_detail(archive, code, day, path, row)
+    compatible = prior is not None and _compatible_detail(prior, path, code, day, row)
+    if compatible and path == twse.REDUCTION:
+        if "halt_start" in prior:
+            if not _clear_halt_interval(date.fromisoformat(prior["halt_start"]), day, start, rights_dates):
+                return {"effective_date": str(day), "kind": "reduction", "status": "unsupported",
+                        "reason": "unsupported_reduction"}
+        else:
+            # Older archives lack the halt date. Use the earlier filing date
+            # as a conservative lower bound and fetch on any possible overlap.
+            filed = date.fromisoformat(row["詳細資料"].split(",")[1].strip())
+            compatible = _clear_halt_interval(filed, day, start, rights_dates)
+    if compatible:
+        notice_hash = fingerprint(twse.market_event_facts(path, row))
+        if prior.get("notice_sha256", notice_hash) == notice_hash:
+            return prior | {"notice_sha256": notice_hash, "detail_key": _detail_key(row)}
+    event = _event(get, path, code, day, row, start=start, rights_dates=rights_dates)
+    if event.get("reason") == "detail_unavailable" and prior is not None:
+        if compatible:
+            return dict(prior)
+        # Never publish stale factors against contradictory terms. Leave the
+        # last complete archive in storage until the new detail is available.
+        raise _ReportUnavailable("changed_notice_detail_unavailable")
+    if event["status"] == "supported" and path in _REPORTS["TW"] and event["kind"] != "cash_dividend":
+        event["notice_sha256"] = fingerprint(twse.market_event_facts(path, row))
+        event["detail_key"] = _detail_key(row)
+    return event
+
+
+def _missing_supported_family(archive, events, start, end):
+    start, end = max(start, archive.start_date), min(end, archive.end_date)
+    if start > end:
+        return None
+
+    def identity(event):
+        kind = event["kind"]
+        family = "rights" if kind in ("cash_dividend", "stock_distribution", "cash_rights_issue") else kind
+        return date.fromisoformat(event["effective_date"]), family
+
+    for symbol, prior in archive.events_by_symbol.items():
+        # A conflicting notice still exists and must retain its new unsupported status.
+        current = {identity(event) for event in events.get(symbol, ())}
+        for event in prior:
+            if event.get("status") == "supported":
+                day, family = identity(event)
+                if start <= day <= end and (day, family) not in current:
+                    return family
+    return None
 
 
 def collect_official_corporate_actions_archive(
     as_of_date: date, *, lookback_days: int = CORPORATE_ACTIONS_ARCHIVE_LOOKBACK_DAYS,
     request_get: Callable = official_request_get, markets: Sequence[str] = ("TW", "TWO"),
+    existing_archives: Mapping[str, CorporateActionsArchive] | None = None,
 ) -> _ArchiveBatch:
     if lookback_days < 0:
         raise ValueError("negative_lookback")
@@ -208,6 +394,8 @@ def collect_official_corporate_actions_archive(
     batch = _ArchiveBatch()
     for market in dict.fromkeys(markets):
         paths = _REPORTS[market]
+        archive = (existing_archives or {}).get(market)
+        rights_dates: dict[str, set[date]] = {}
         notices = []
         try:
             for path in paths:
@@ -219,10 +407,18 @@ def collect_official_corporate_actions_archive(
                         raise ValueError("missing_symbol")
                     if is_supported_taiwan_symbol(f"{code}.{market}"):
                         notices.append((path, code, day, row))
+                        if path in (twse.EX_RIGHTS, actions.TPEX_DISTRIBUTIONS):
+                            rights_dates.setdefault(code, set()).add(day)
             # Do not request individual details until all market reports are verified.
             events: dict[str, list[dict]] = {}
             for path, code, day, row in notices:
-                events.setdefault(f"{code}.{market}", []).append(_event(request_get, path, code, day, row))
+                event = _collect_event(request_get, path, code, day, row, archive, start, rights_dates.get(code, ()))
+                events.setdefault(f"{code}.{market}", []).append(event)
+            if archive is not None and archive.market == market:
+                missing = _missing_supported_family(archive, events, start, as_of_date)
+                if missing:
+                    path = {"rights": paths[0], "reduction": paths[1], "face_value": twse.FACE_VALUE}[missing]
+                    raise ValueError("missing_prior_supported_event")
         except Exception as exc:
             batch.errors.append({"market": market, "dataset": path.rsplit("/", 1)[1], "error": type(exc).__name__})
             continue
@@ -276,7 +472,13 @@ def refresh_official_corporate_actions_archive(
     max_as_of_date = max_as_of_date or today_taipei()
     if as_of_date > max_as_of_date:
         return _future_archive_rejected()
-    batch = collect_official_corporate_actions_archive(as_of_date, lookback_days=lookback_days, request_get=request_get)
+    # End only the read transaction we opened before contacting the exchanges.
+    owns_read = not db.in_transaction()
+    existing = load_official_corporate_actions_archives(db)
+    if owns_read:
+        db.rollback()
+    batch = collect_official_corporate_actions_archive(
+        as_of_date, lookback_days=lookback_days, request_get=request_get, existing_archives=existing)
     return persist_official_corporate_actions_archive(db, batch, max_as_of_date=max_as_of_date)
 
 

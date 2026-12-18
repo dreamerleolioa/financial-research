@@ -267,14 +267,14 @@ def _finish_inventory(reports, calendar, as_of_date):
 VALIDATION_AUDIT_CANDIDATES = 200
 
 
-def read_validation_page(db, job, scope, now):
+def read_validation_page(db, job, scope, now, *, snapshot_revision=None):
     """Accumulate one ordered page in the caller's consistent snapshot."""
     from ai_stock_sentinel.daily_radar.planning_inventory import audit_candidate_page, audit_revision
 
     day = job.run_date
     after = scope.get('window_due_after')
     progress = scope.get('closing_audit') or {}
-    revision = audit_revision(db, day)
+    revision = snapshot_revision or audit_revision(db, day)
     if progress.get('reuse') and scope.get('closing_revision') == revision:
         progress.update(revision=revision, first=scope['closing_calendar_start'], final=scope['audit'], ready=True)
         return

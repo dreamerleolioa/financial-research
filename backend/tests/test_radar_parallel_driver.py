@@ -38,6 +38,49 @@ def test_initial_advances_get_budget_before_parallel_probes(tmp_path):
     assert all('?' not in path for path in paths)
 
 
+def test_validation_gets_three_normal_turns_per_audit_even_with_unvisited_history():
+    from radar_window_driver import advance_windows
+
+    jobs = [{'job_id': n, 'run_date': f'2026-11-{n:02d}',
+             'service_class': 'validation' if n == 10 else 'audit'} for n in range(1, 11)]
+    visits = []
+
+    def write(url, *args, **kwargs):
+        day = jobs[int(url.split('/')[-2]) - 1]['run_date']
+        return {'requested_run_date': day, 'effective_run_date': day, 'runnable_now': True}
+
+    advance_windows(jobs, endpoint='https://test.invalid', token='', write=write, limit=12,
+                    deadline=monotonic()+1200, seconds=180, clock=monotonic, record=lambda *args: None,
+                    submitted=lambda job, slot: visits.append(job['job_id']), owner='validation', window_batch=True)
+    assert len(visits) == 12
+    assert all(visits[i:i+4].count(10) == 3 for i in range(0, 12, 4))
+    assert len(set(visits) - {10}) == 3
+
+
+def test_parallel_probe_uses_validation_during_an_audit_turn():
+    from radar_window_driver import advance_windows
+
+    jobs = [{'job_id': key, 'run_date': DATES[key], 'service_class': category}
+            for key, category in (('7', 'validation'), ('9', 'audit'))]
+    observed = Event()
+    visits, errors = [], []
+
+    def write(url, *args, **kwargs):
+        if 'window_only' in url:
+            observed.set()
+        elif '/9/' in url:
+            assert observed.wait(3)
+        return status(url)
+
+    advance_windows(jobs, endpoint='https://test.invalid', token='', write=write, limit=3,
+                    deadline=monotonic()+1200, seconds=180, clock=monotonic,
+                    record=lambda job, slot, result, error: errors.append(error) if error else None,
+                    submitted=lambda job, slot: visits.append((job['job_id'], slot)),
+                    owner='validation', window_batch=True, prior_requests=3)
+    assert not errors
+    assert visits == [('9', 'normal'), ('7', 'window'), ('7', 'normal')]
+
+
 def test_late_response_does_not_hide_internal_failure(tmp_path):
     secondary = Event()
     def write(url, token, payload, **kwargs):

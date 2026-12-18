@@ -6,9 +6,11 @@ from sqlalchemy import and_, select
 
 from ai_stock_sentinel.calibration import official_corporate_actions as actions
 from ai_stock_sentinel.calibration import twse_rights_recovery as twse
+from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.calibration.research_prices import INDEX_URL, STOCK_URL, TPEX, TPEX_STOCK_PATH
 from ai_stock_sentinel.db.models import RadarSourceSnapshot, RadarWorkItem
 from ai_stock_sentinel.daily_radar import signal_action_evidence
+from ai_stock_sentinel.daily_radar.mixed_distribution_evidence import MARKET_PATHS, _official_query
 from ai_stock_sentinel.daily_radar.rights_terms import read_terms, supported_cash_issue_window
 from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore, fingerprint
 from ai_stock_sentinel.daily_radar.source_work import provider_gate_identity
@@ -170,6 +172,44 @@ def _entry_action_replay(db, scope, inside, signal, target, terms_for):
     return True
 
 
+def _v2_reduction_gap(result, event, symbol, start, end):
+    # Legacy reviews may retain only the action identity. Contradictory
+    # recorded terms cannot be repaired by collecting a missing month.
+    action = event.get("action") or {}
+    if (not isinstance(action, dict) or action.get("type") != "cash_reduction"
+            or action.get("symbol", symbol) != symbol or action.get("effective_date") != event["effective_date"]
+            or not isinstance(action.get("halt_start"), str)
+            or not str(start) < action["halt_start"] < event["effective_date"]
+            or action["halt_start"] != event.get("start_date", action["halt_start"])):
+        return False
+    fields = ("share_ratio", "cash_per_share", "previous_close")
+    if any(k in action for k in fields):
+        ratio, cash, previous = (number(action.get(k)) for k in fields)
+        if ratio is None or cash is None or previous is None or not (0 < ratio < 1 and 0 < cash < previous):
+            return False
+
+    # A snapshot may cover several clipped months, or only part of the first
+    # or last one. Require continuous coverage for each separate market report.
+    ranges = {path: [] for path in MARKET_PATHS}
+    for source in result.get("source_observations") or ():
+        try:
+            path, params = _official_query(source.get("source_url") or "")
+            if path in ranges and set(params) == {"response", "startDate", "endDate"}:
+                first, last = (date.fromisoformat(params[k]) for k in ("startDate", "endDate"))
+                ranges[path].append((first.toordinal(), last.toordinal()))
+        except (KeyError, TypeError, ValueError):
+            continue
+    for periods in ranges.values():
+        through = start.toordinal() - 1
+        for first, last in sorted(periods):
+            if first > through + 1:
+                break
+            through = max(through, last)
+        if through < end.toordinal():
+            return True
+    return False
+
+
 def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed_v3):
     if REVIEW_RULES_POLICY in (scope.get("review_rules_policy"), result.get("review_rules_policy")):
         return False
@@ -197,13 +237,16 @@ def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed
         inside = _review_window_events(outcome, signal, target, symbol)
         if not inside:
             continue
-        # A saved action review can retain the concrete source failure from
-        # its last collection even when the stored row kept the older reason.
-        if (window.lane == "signal_close" and symbol.endswith(".TW")
-                and result.get("collection_gap") == "validation_price_source_unavailable"
-                and any(e["family"] == "reduction" for e in inside)
-                and _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end)):
-            return True
+        if window.lane == "signal_close" and symbol.endswith(".TW"):
+            reduction = next((e for e in inside if e["family"] == "reduction"), None)
+            # Before empty TWT49U slices were accepted, v2 could skip the
+            # remaining reports in that month without recording collection_gap.
+            gap = result.get("collection_gap")
+            legacy_gap = (reduction and reviewed_v2 and not reviewed_v3 and gap is None
+                          and _v2_reduction_gap(result, reduction, symbol, start, end))
+            if (reduction and (gap == "validation_price_source_unavailable" or legacy_gap)
+                    and _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end)):
+                return True
         if window.lane == "next_open" and _entry_action_replay(db, scope, inside, start, end, terms_for):
             return True
         if not reviewed_v3 and _v3_action_replay(inside, symbol, window.lane, signal, target, terms_for):

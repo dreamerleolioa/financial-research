@@ -20,8 +20,9 @@ def capabilities(db):
     tables = set(inspect(db.get_bind()).get_table_names())
     migrated = {'radar_jobs', 'radar_work_items', 'radar_job_work', 'radar_work_attempts',
                 'radar_source_snapshots', 'radar_input_manifests', 'radar_run_inputs'} <= tables
+    gap_reports = {'radar_gap_reports', 'radar_gap_report_pages'} <= tables
     return {'version': 'radar-durable-v1', 'enabled': durable_enabled() and snapshots_enabled() and migrated,
-            'scoped_resume': True, 'gap_report_delivery_v1': {'radar_gap_reports', 'radar_gap_report_pages'} <= tables,
+            'scoped_resume': True, 'gap_report_delivery_v1': gap_reports, 'gap_report_batch_advance': gap_reports,
             'publication_scheduling': True, 'parallel_window_advance': True, 'validation_window_batch': True, 'validation_gap_comparison': True,
             'durable_execution': durable_enabled(), 'source_snapshots': snapshots_enabled(), 'migrated': migrated}
 

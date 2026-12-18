@@ -56,6 +56,20 @@ def validation_alert(report, known, run_date, lane):
     return {'known': len(unchanged), 'new': len(keys - unchanged)}
 
 
+def _unfinished_validation_dates(jobs, pending, live_summaries):
+    queued = {job['job_id'] for job in pending}
+    dates = set()
+    for job in jobs:
+        latest = live_summaries.get(job['job_id'], {})
+        # Advancing work queues a follow-up check even if all remaining windows
+        # just entered provider cooldown. The latest status can rule out more work.
+        if latest.get('state') == 'ready' or (latest.get('advanced_count') and latest.get('runnable_now') is False):
+            continue
+        if job['job_id'] in queued or latest.get('runnable_now') is True:
+            dates.add(job['run_date'])
+    return dates
+
+
 def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=100, max_seconds=900,
         require_lanes=(), owner=None, recheck_publication=False, read=get, write=post, clock=time.monotonic, known_validation_gaps=None):
     if (resume == (run_date is not None) or not 1 <= max_work <= 2000 or not 1 <= max_seconds <= 1800):
@@ -135,6 +149,8 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
     if report_refs:
         deadline -= min(240, max_seconds / 3)
     advanced, settled_windows, summaries, errors = 0, 0, {}, []
+    # An interrupted checkpoint's old 'ready' status cannot clear a newly queued job.
+    live_summaries = {}
     validation_flow = {}
     in_flight = {}
     interrupted = []
@@ -212,6 +228,7 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                                          for lane in status.get('lanes', {}).values())
             if previous is None or status.get('observed_at', '') >= previous.get('observed_at', ''):
                 summaries[job['job_id']] = status
+                live_summaries[job['job_id']] = status
         checkpoint()
 
     checkpoint()
@@ -262,7 +279,9 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
     validation_alerts = {}
     completed_reports = {}
     if report_refs:
-        from radar_gap_driver import run_reports
+        from radar_gap_driver import run_reports, validate_ref
+        batch = capability.get('gap_report_batch_advance') is True
+        deferred_dates = _unfinished_validation_dates(jobs, pending, live_summaries) if resume and not batch else set()
 
         def save_report(ref, alerts):
             report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
@@ -270,6 +289,8 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
                 report_progress[ref['id']]['last_change'] = ref['last_change']
             if alerts is not None:
                 report_progress[ref['id']]['alerts'] = alerts
+            elif ref.get('deferred') is True or ref['run_date'] in deferred_dates:
+                report_progress[ref['id']]['deferred'] = True
             checkpoint()
 
         def report_error(ref, exc):
@@ -281,8 +302,22 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
             errors.append(details | {'report_id': ref['id'], 'run_date': ref['run_date']})
             checkpoint()
 
+        active_report_refs = []
+        for ref in report_refs:
+            if (ref['run_date'] in deferred_dates and ref.get('delivery_snapshot') is not True
+                    and ref['state'] == 'pending'):
+                try:
+                    validate_ref(ref)
+                except (TypeError, ValueError) as exc:
+                    report_error(ref, exc)
+                else:
+                    report_progress[ref['id']]['deferred'] = True
+            else:
+                active_report_refs.append(ref)
+
         try:
-            completed_reports = run_reports(refs=report_refs, call=call, write=write,
+            completed_reports = run_reports(refs=active_report_refs, call=call, write=write,
+                max_pages=20 if batch else 1, deferred_dates=deferred_dates, defer_if_runnable=resume and batch,
                 until=overall_deadline, clock=clock, out=out, token=token, compare=comparison_alert, save=save_report,
                 lanes=require_lanes or ('signal_close','next_open'), on_error=report_error)
         except Exception as exc:

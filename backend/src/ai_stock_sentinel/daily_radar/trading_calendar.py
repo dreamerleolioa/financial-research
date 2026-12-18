@@ -50,6 +50,8 @@ class TradingCalendar:
             raise ValueError("calendar_evidence_dates_invalid")
         wanted = {m.strftime("%Y-%m") for m in months(start, end)}
         following = (end.replace(day=28) + timedelta(days=4)).strftime("%Y-%m")
+        if any(not isinstance(report, dict) for report in reports):
+            raise ValueError("calendar_evidence_source_invalid")
         supplied = {r.get("month") for r in reports}
         if not wanted <= supplied or supplied - wanted - {following} or len(reports) != len(supplied):
             raise ValueError("calendar_evidence_month_gap")
@@ -156,35 +158,50 @@ def get_trading_calendar_provider(db: Session = Depends(get_db)):
     return OfficialTradingCalendarProvider(db if isinstance(db, Session) else None)
 
 
+def _check_calendar_conflicts(session, calendar):
+    for previous in stored_calendars(session):
+        if calendars_conflict(previous, calendar):
+            raise ValueError("calendar_evidence_conflict")
+
+
+def _checkpoint_covers(payload, calendar):
+    if not isinstance(payload, dict):
+        return False
+    try:
+        previous = TradingCalendar.parse(payload)
+    except (ValueError, KeyError, TypeError):
+        return False
+    if calendars_conflict(previous, calendar):
+        raise ValueError("calendar_evidence_conflict")
+    return previous.start <= calendar.start and previous.through == calendar.through
+
+
 def save_calendar(session, calendar):
     """Return whether a prepared-run checkpoint actually retained this proof."""
     calendar = TradingCalendar.parse(calendar.payload())
     if not inspect(session.connection()).has_table(DailyRadarPreparedRun.__tablename__):
         return False
+    target = (DailyRadarPreparedRun.market == "TW", DailyRadarPreparedRun.run_date == calendar.through)
+    _check_calendar_conflicts(session, calendar)
+    # Read only the checkpoint so a no-op neither locks the publication row nor
+    # loads a potentially stale prepared run into the session's identity map.
+    payload = session.execute(select(DailyRadarPreparedRun.step_statuses[CALENDAR_STEP].as_json())
+        .where(*target)).scalar_one_or_none()
+    if _checkpoint_covers(payload, calendar):
+        return True
+
+    # A concurrent writer may have accepted new evidence while we waited.
     if session.get_bind().dialect.name == "postgresql":
         session.execute(text("SELECT pg_advisory_xact_lock(904240106)"))
-    for previous in stored_calendars(session):
-        if calendars_conflict(previous, calendar):
-            raise ValueError("calendar_evidence_conflict")
-    prepared = session.execute(select(DailyRadarPreparedRun).where(
-        DailyRadarPreparedRun.market == "TW", DailyRadarPreparedRun.run_date == calendar.through)
+    _check_calendar_conflicts(session, calendar)
+    prepared = session.execute(select(DailyRadarPreparedRun).where(*target)
         .with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
-    if prepared is not None:
-        previous = (prepared.step_statuses or {}).get(CALENDAR_STEP)
-        try:
-            previous = TradingCalendar.parse(previous) if isinstance(previous, dict) else None
-        except (ValueError, KeyError, TypeError):
-            previous = None
-        if previous is not None:
-            lo, hi = max(previous.start, calendar.start), min(previous.through, calendar.through)
-            if lo <= hi and {d for d in previous.sessions if lo <= d <= hi} != {
-                    d for d in calendar.sessions if lo <= d <= hi}:
-                raise ValueError("calendar_evidence_conflict")
-            if previous.start <= calendar.start and previous.through == calendar.through:
-                return True
-        prepared.step_statuses = dict(prepared.step_statuses or {}) | {CALENDAR_STEP: calendar.payload()}
-        return True
-    return False
+    if prepared is None:
+        return False
+    statuses = prepared.step_statuses or {}
+    if not _checkpoint_covers(statuses.get(CALENDAR_STEP), calendar):
+        prepared.step_statuses = dict(statuses) | {CALENDAR_STEP: calendar.payload()}
+    return True
 
 
 def stored_calendars(session, *, as_of_date=None):

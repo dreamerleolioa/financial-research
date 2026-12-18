@@ -113,8 +113,10 @@ class WorkHandlers:
         trade_date = date.fromisoformat(claim.scope.get('trade_date', str(claim.run_date)))
         today = None
         covered = False
+        existing_archives = {}
         if 'trade_date' not in claim.scope:
-            archive = load_official_corporate_actions_archives(self.db, markets=(market,)).get(market)
+            existing_archives = load_official_corporate_actions_archives(self.db, markets=(market,))
+            archive = existing_archives.get(market)
             covered = archive is not None and archive.start_date <= trade_date <= archive.end_date
             today = providers._backend_today()
         self.db.rollback()
@@ -128,7 +130,7 @@ class WorkHandlers:
             try:
                 batch = collect_official_corporate_actions_archive(
                     trade_date, request_get=build_corporate_actions_request_get(budget_seconds=90.0, max_attempts=1),
-                    markets=(market,))
+                    markets=(market,), existing_archives=existing_archives)
                 if market in batch.archives:
                     corp_batch = batch
                 else:

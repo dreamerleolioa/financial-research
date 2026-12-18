@@ -40,28 +40,38 @@ def dated_receipt(registered, intent):
     return ref
 
 
-def _step(original, call, write, until):
-    ref = validate_ref(call(write, '/gap-reports/' + original['id'] + '/advance?step=' + str(original['step']),
-                            {}, until=until, request_limit=90))
-    if (any(ref[k] != original[k] for k in ('id', 'run_date', 'baseline_digest', 'baseline_applicable'))
-            or ref['step'] < original['step']
-            or (ref['step'] == original['step'] and ref['state'] != 'complete')):
+def _step(original, call, write, until, max_pages=1, defer_if_runnable=False):
+    path = f"/gap-reports/{original['id']}/advance?step={original['step']}"
+    if max_pages > 1:
+        path += f'&max_pages={max_pages}'
+    if defer_if_runnable:
+        path += '&defer_if_runnable=true'
+    ref = validate_ref(call(write, path, {}, until=until, request_limit=90))
+    if any(ref[k] != original[k] for k in ('id', 'run_date', 'baseline_digest', 'baseline_applicable')):
+        raise ValueError('invalid_validation_gap_comparison')
+    if ref.get('deferred') is True:
+        if not defer_if_runnable or ref['state'] != 'pending' or ref['step'] != original['step']:
+            raise ValueError('invalid_validation_gap_comparison')
+    elif ref['step'] < original['step'] or (ref['step'] == original['step'] and ref['state'] != 'complete'):
         raise ValueError('invalid_validation_gap_comparison')
     return ref
 
 
 def run_reports(*, refs, call, write, until, clock, out, token, compare, save, on_error,
-                lanes=('signal_close','next_open'), max_steps=2000):
+                lanes=('signal_close','next_open'), max_steps=2000, max_pages=1, deferred_dates=(),
+                defer_if_runnable=False):
     pending = deque(refs)
     completed = {}
     while pending and max_steps and until - clock() >= 45:
         original = pending.popleft()
         max_steps -= 1
         try:
-            ref = _step(validate_ref(original), call, write, until)
+            ref = _step(validate_ref(original), call, write, until, max_pages, defer_if_runnable)
             if ref['state'] == 'pending':
                 save(ref, None)
-                pending.append(ref)
+                # A complete receipt may reopen when its inputs changed during validation.
+                if ref.get('deferred') is not True and ref['run_date'] not in deferred_dates:
+                    pending.append(ref)
                 continue
             report = ref['report']
             if (report.get('version') != COMPARISON_VERSION or report.get('market') != 'TW'

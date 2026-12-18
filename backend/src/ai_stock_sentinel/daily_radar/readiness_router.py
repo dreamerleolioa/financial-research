@@ -1,6 +1,6 @@
 """Authenticated operational reads, separate from public research summaries."""
 from datetime import date
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ai_stock_sentinel.daily_radar.auth import require_daily_radar_internal_auth
 from ai_stock_sentinel.daily_radar.readiness import read_readiness, validation_inventory
 from ai_stock_sentinel.daily_radar.schemas import ValidationGapBaseline
-from .gap_reports import acknowledge, advance, comparison_report, pending, register, resume_reports
+from .gap_reports import MAX_BATCH_PAGES, acknowledge, advance, comparison_report, pending, register, resume_reports
 from ai_stock_sentinel.db.session import get_db
 
 router = APIRouter()
@@ -52,8 +52,10 @@ def resume_gap_reports(db: Session = Depends(get_db)):
 
 
 @router.post('/internal/daily-radar/gap-reports/{key}/advance', dependencies=[Depends(require_daily_radar_internal_auth)])
-def advance_gap_report(key: str, step: int = Query(ge=0), db: Session = Depends(get_db)):
-    return advance(db, key, expected_step=step)
+def advance_gap_report(key: str, step: int = Query(ge=0), db: Session = Depends(get_db),
+                       max_pages: Annotated[int, Query(ge=1, le=MAX_BATCH_PAGES)] = 1,
+                       defer_if_runnable: bool = False):
+    return advance(db, key, expected_step=step, max_pages=max_pages, defer_if_runnable=defer_if_runnable)
 
 
 @router.post('/internal/daily-radar/gap-reports/{key}/ack', dependencies=[Depends(require_daily_radar_internal_auth)])

@@ -5,10 +5,11 @@ import pytest
 from sqlalchemy import select, text
 
 from ai_stock_sentinel.daily_radar.jobs import reconcile_job
+from ai_stock_sentinel.daily_radar.planning_inventory import audit_revision
 from ai_stock_sentinel.daily_radar.readiness import validation_inventory
 from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult, DailyRadarPreparedRun
 from radar_calendar_support import calendar
-from test_daily_radar_validation_read import add_result
+from test_daily_radar_validation_read import add_candidate, add_result, add_run
 from test_radar_job_postgres import pg_engine
 from test_radar_jobs import db
 from test_radar_window_replanning import DAY, NOW, active, setup
@@ -339,12 +340,75 @@ def test_signal_alone_proves_an_immediate_observation(db, price, status):
     assert complete_window_diagnostic(candidate, {'status': status}, [DAY])
 
 
+def test_immature_later_result_and_calendar_do_not_restart_earlier_pages(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import readiness
+
+    monkeypatch.setattr(readiness, 'VALIDATION_AUDIT_CANDIDATES', 1)
+    job, _, row = later_result(db)
+    run = add_run(db, DAY, count=2)
+    for symbol in ('2233.TW', '2234.TW'):
+        add_candidate(db, run, symbol)
+    db.commit()
+    now = NOW + timedelta(minutes=51)
+    reconcile_job(db, job.id, now=now, audit=True)
+    first = job.scope['closing_audit']
+    assert first['processed_candidates'] == 1
+    # The June 1 signal's five-session window matured on June 8, its ten-session
+    # window only on June 15. The latter must not extend the evidence cutoff.
+    later = DAY + timedelta(days=7)
+    add_result(db, row.candidate, window=10, target_date=later)
+    db.add(DailyRadarPreparedRun(run_date=later, market='TW', selected_symbols=[], universe=[],
+        symbol_count=0, step_statuses={'validation-calendar': calendar(DAY-timedelta(days=364), later).payload()}))
+    db.commit()
+    assert audit_revision(db, DAY) == first['revision']
+    reconcile_job(db, job.id, now=now, audit=True)
+    assert job.scope['closing_audit']['processed_candidates'] == 2
+    reconcile_job(db, job.id, now=now, audit=True)
+    assert job.state == 'ready' and job.scope['intent_complete']
+    assert job.scope['audit']['validation'] == validation_inventory(db, as_of_date=DAY, settle_later_results=True)
+
+
+def test_repair_to_mature_later_result_restarts_closing_audit(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import readiness
+
+    monkeypatch.setattr(readiness, 'VALIDATION_AUDIT_CANDIDATES', 1)
+    job, _, row = later_result(db)
+    add_candidate(db, add_run(db, DAY), '2233.TW')
+    db.commit()
+    now = NOW + timedelta(minutes=51)
+    reconcile_job(db, job.id, now=now, audit=True)
+    first = job.scope['closing_audit']
+    assert first['processed_candidates'] == 1
+    row.outcome = {}
+    db.commit()
+    assert audit_revision(db, DAY) != first['revision']
+    reconcile_job(db, job.id, now=now, audit=True)
+    assert job.scope['closing_audit']['processed_candidates'] == 1
+    reconcile_job(db, job.id, now=now, audit=True)
+    assert not job.scope['intent_complete']
+    assert job.scope['audit']['validation']['signal_close']['reasons']['newer_validation_result_preserved'] == 1
+
+
+@pytest.mark.parametrize('case', ['mature', 'by_cutoff', 'closed_signal', 'missing_calendar', 'short_calendar'])
+def test_audit_keeps_mature_and_unproven_results(db, case):
+    signal = DAY - timedelta(days={'mature': 7, 'closed_signal': 1}.get(case, 3))
+    candidate = add_candidate(db, add_run(db, signal))
+    if case != 'missing_calendar':
+        end = DAY - timedelta(days=1) if case == 'short_calendar' else DAY
+        db.add(DailyRadarPreparedRun(run_date=end, market='TW', selected_symbols=[], universe=[],
+            symbol_count=0, step_statuses={'validation-calendar': calendar(DAY-timedelta(days=364), end).payload()}))
+    db.commit()
+    original = audit_revision(db, DAY)
+    add_result(db, candidate, target_date=DAY if case == 'by_cutoff' else DAY + timedelta(days=7))
+    db.commit()
+    assert audit_revision(db, DAY) != original
+
+
 def test_final_audit_rechecks_lock_on_evidence_from_an_earlier_page(pg_engine, monkeypatch):
     from sqlalchemy.orm import Session
     from ai_stock_sentinel.db.models import Base
     from ai_stock_sentinel.daily_radar import readiness
     from ai_stock_sentinel.daily_radar.work_executor import advance_job
-    from test_daily_radar_validation_read import add_candidate, add_run
 
     Base.metadata.create_all(pg_engine)
     monkeypatch.setattr(readiness, 'VALIDATION_AUDIT_CANDIDATES', 1)
@@ -373,7 +437,6 @@ def test_final_audit_rechecks_lock_on_evidence_from_an_earlier_page(pg_engine, m
 def test_lock_on_an_immature_later_result_does_not_block_closing(pg_engine):
     from sqlalchemy.orm import Session
     from ai_stock_sentinel.db.models import Base
-    from test_daily_radar_validation_read import add_candidate, add_run
 
     Base.metadata.create_all(pg_engine)
     with Session(pg_engine) as db, Session(pg_engine) as writer:
