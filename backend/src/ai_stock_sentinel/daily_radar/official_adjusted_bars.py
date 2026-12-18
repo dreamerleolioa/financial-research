@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from ai_stock_sentinel.calibration import official_corporate_actions as actions
 from ai_stock_sentinel.calibration import twse_rights_recovery as twse
 from ai_stock_sentinel.calibration.forward_validation import number
+from ai_stock_sentinel.calibration.official_corporate_actions import _check_reference, _resumption_price
 from ai_stock_sentinel.clock import today_taipei
 from ai_stock_sentinel.daily_radar.market_bar_provider import MarketDailyBar
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
@@ -173,21 +174,6 @@ def _distribution(path, code, day, row, capture):
     return kind, previous, reference / previous, ratio
 
 
-def _check_reference(quoted, expected):
-    quote = actions._numeric(quoted)
-    if quote <= 0 or abs(quote - expected) > 0.01 + 1e-10:
-        raise ValueError("reference_price_mismatch")
-
-
-def _resumption_price(row):
-    fields = ("恢復買賣參考價", "恢復買賣參考價格", "恢復買賣開始交易參考價格", "恢復買賣開始交易參考價",
-              "開始交易參考價", "開始交易參考價格")
-    quotes = {actions._numeric(row[k]) for k in fields if k in row}
-    if len(quotes) != 1:
-        raise ValueError("invalid_resumption_price")
-    return quotes.pop()
-
-
 def _face_value(code, day, notice, capture):
     previous = actions._numeric(notice["停止買賣前收盤價格"])
     quoted = _resumption_price(notice)
@@ -233,7 +219,7 @@ def _prior_detail(archive, code, day, path, row):
         return None
     if path == twse.EX_RIGHTS and row["權/息"] in ("權", "權息"):
         kinds = ("stock_distribution", "cash_rights_issue")
-    elif path == twse.REDUCTION and row["減資原因"] == "退還股款":
+    elif path == twse.REDUCTION and row["減資原因"] in {"退還股款", "彌補虧損"}:
         kinds = ("reduction",)
     elif path == twse.FACE_VALUE:
         kinds = ("face_value",)
@@ -247,7 +233,10 @@ def _prior_detail(archive, code, day, path, row):
 
 
 def _detail_key(row):
-    return {k: row[k] for k in ("詳細資料", "權/息", "權值+息值") if k in row}
+    key = {k: row[k] for k in ("詳細資料", "權/息", "權值+息值") if k in row}
+    if row.get("減資原因") == "彌補虧損":
+        key["減資原因"] = row["減資原因"]
+    return key
 
 
 def _compatible_detail(prior, path, code, day, row):
@@ -280,8 +269,10 @@ def _compatible_detail(prior, path, code, day, row):
         if path == twse.REDUCTION:
             identifier, filed = (v.strip() for v in str(row["詳細資料"]).split(","))
             halt = date.fromisoformat(prior.get("halt_start", filed))
+            compatible = ((row["減資原因"] == "退還股款" and factor * ratio < 1)
+                          or (row["減資原因"] == "彌補虧損" and isclose(factor * ratio, 1, rel_tol=1e-8)))
             if (identifier != code or len(filed) != 8 or not filed.isdecimal()
-                    or not date.fromisoformat(filed) <= halt < day or ratio >= 1 or factor * ratio >= 1):
+                    or not date.fromisoformat(filed) <= halt < day or ratio >= 1 or not compatible):
                 return False
         elif path == twse.FACE_VALUE and (ratio == 1 or not isclose(factor * ratio, 1, rel_tol=1e-8)):
             return False
@@ -312,7 +303,9 @@ def _event(get, path, code, day, row, *, start, rights_dates):
                 reduction, _ = actions._twse_reduction(code, day, row, capture)
             else:
                 reduction = actions._tpex_reduction(f"{code}.TWO", day, row)
-            if reduction is None or not 0 < reduction.cash_per_share < reduction.previous_close:
+            if (reduction is None or not 0 < reduction.share_ratio < 1
+                    or not actions._valid_reduction_cash(reduction.reason, reduction.cash_per_share)
+                    or reduction.cash_per_share >= reduction.previous_close):
                 return event | {"reason": "unsupported_reduction"}
             if not _clear_halt_interval(reduction.halt_start, day, start, rights_dates):
                 return event | {"reason": "unsupported_reduction"}

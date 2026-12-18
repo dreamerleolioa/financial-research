@@ -5,7 +5,45 @@ from test_radar_bounded_planning import DAY, SIGNAL, seed
 from test_daily_radar_validation_read import add_candidate, add_run
 from ai_stock_sentinel.daily_radar.readiness_router import compare_validation_gaps
 from ai_stock_sentinel.daily_radar.schemas import ValidationGapBaseline
-from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION
+from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION, digest, validation_gap_key
+
+
+def test_known_validation_gaps_are_unique_reviewed_windows():
+    import json
+    import re
+    from pathlib import Path
+    from ai_stock_sentinel.radar_gap_contract import GAP_FIELDS
+
+    path = Path(__file__).resolve().parents[2] / ".github/data/daily-radar-known-validation-gaps.json"
+    baseline = json.loads(path.read_text())
+    assert baseline["version"] == "radar-known-validation-gaps-v1"
+    assert baseline["as_of_date"] == "2026-12-16"
+    gaps = baseline["gaps"]
+    keys = [validation_gap_key(gap) for gap in gaps]
+    assert keys == sorted(keys)
+    # Different candidates can share an outcome revision. Actions hashes the entire window identity.
+    hashes = [digest(key) for key in keys]
+    assert len(gaps) == len(set(hashes)) == 2411
+    ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=baseline["as_of_date"], hashes=hashes)
+    for gap in gaps:
+        assert gap.keys() == {*GAP_FIELDS, "next_action"}
+        assert gap["expected_target_date"] <= baseline["as_of_date"]
+        assert all(re.fullmatch("[0-9a-f]{64}", gap[field])
+                   for field in ("candidate_revision", "calendar_revision", "gap_revision"))
+    anchor = "signal_price_anchor_mismatch"
+    missing = "tpex_cmode_historical_snapshot_unavailable"
+    reviewed = {
+        3895: (60, "2026-12-07", anchor), 6423: (40, "2026-11-30", "official_corporate_action_in_window"),
+        7166: (40, "2026-12-03", anchor), 7198: (40, "2026-12-03", missing),
+        7261: (40, "2026-12-03", anchor), 7570: (40, "2026-12-04", anchor),
+        7575: (40, "2026-12-04", missing), 12612: (20, "2026-11-30", missing),
+    }
+    added = [gap for gap in gaps if gap["candidate_id"] in reviewed]
+    assert len(added) == len(reviewed)
+    assert {gap["candidate_id"]: (gap["window_days"], gap["expected_target_date"], gap["reason"])
+            for gap in added} == reviewed
+    assert all((gap["return_basis"], gap["validation_version"], gap["state"], gap["next_action"]) ==
+               ("signal_close", "daily-radar-forward-validation-v2", "retryable", "needs_review") for gap in added)
 
 
 def test_partial_report_survives_retry_and_matches_reference(db, monkeypatch):

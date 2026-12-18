@@ -79,7 +79,9 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
     from ai_stock_sentinel.daily_radar.observation_validation import evaluate_observation
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
     from ai_stock_sentinel.daily_radar.window_identity import bind_window
-    from ai_stock_sentinel.daily_radar.trading_status import delisted_outcome, suspended_outcome, vendor_price_targets
+    from ai_stock_sentinel.daily_radar.trading_status import (
+        delisted_outcome, historical_cmode_outcome, no_trade_outcome, suspended_outcome, vendor_price_targets,
+    )
     from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
     from ai_stock_sentinel.daily_radar.work_queue import LostLease
     from yfinance.exceptions import YFRateLimitError
@@ -133,13 +135,16 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
                 adapter=DAILY_RADAR_FORWARD_ADAPTER, window_days=len(days) - 1,
                 as_of_date=calendar.through, benchmark_symbol=request.benchmark_symbol,
                 validation_version=FORWARD_VALIDATION_VERSION, hit_threshold_pct=0,
-                trading_calendar=calendar.sessions,
+                trading_calendar=calendar.sessions, allowed_no_trade_dates=accepted.allowed_no_trade_dates,
             )
             if delisted := delisted_outcome(row, candidate, days, official, accepted.reason):
                 outcomes.append(delisted)
                 continue
             if suspended := suspended_outcome(row, candidate, days, official):
                 outcomes.append(suspended)
+                continue
+            if no_trade := no_trade_outcome(row, candidate, days, official):
+                outcomes.append(no_trade)
                 continue
             if (accepted.reason == "official_corporate_action_in_window" and row["skip_reason"] in
                     {"missing_future_price", "missing_benchmark"}):
@@ -162,6 +167,9 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
                 )[0]
                 if lifecycle["skip_reason"] == "trading_terminated_in_window":
                     outcomes.append(bind_validation_input(candidate, lifecycle))
+                    continue
+                if missing := historical_cmode_outcome(row, candidate, days, official, accepted.reason):
+                    outcomes.append(missing)
                     continue
             if accepted.reason and row["skip_reason"] in {"missing_future_price", "missing_benchmark"}:
                 reason = accepted.reason
@@ -197,6 +205,7 @@ def _collect_locked_signal_prices(candidates, windows_by_candidate, *, calendar,
                 row["outcome"]["observation_diagnostic"] = evaluate_observation(
                     candidate, price_series=accepted.stock, benchmark_prices=accepted.benchmark,
                     window_days=len(days) - 1, as_of_date=calendar.through,
+                    allowed_no_trade_dates=accepted.allowed_no_trade_dates,
                 )
                 row = accepted.with_proof(bind_window(row, days[1:], "signal_close"))
             outcomes.append(bind_validation_input(candidate, row))

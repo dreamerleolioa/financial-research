@@ -10,6 +10,134 @@ from test_radar_price_acceptance import CANDIDATE, DAYS, bar, official
 from test_radar_jobs import db
 
 
+@pytest.mark.parametrize("archive", [False, True])
+def test_durable_otc_window_uses_target_snapshot_or_parks_without_retry(db, monkeypatch, archive):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from ai_stock_sentinel.calibration import research_prices
+    from ai_stock_sentinel.daily_radar.durable_providers import CachedForwardPrices
+    from ai_stock_sentinel.daily_radar.jobs import create_job, reconcile_job
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
+    from ai_stock_sentinel.daily_radar.work_executor import advance_job
+    from ai_stock_sentinel.daily_radar.work_queue import claim_work
+    from ai_stock_sentinel.db.models import DailyRadarPreparedRun, RadarWorkItem
+    from radar_calendar_support import calendar
+    from test_daily_radar_validation_read import add_candidate, add_run
+    from test_radar_tpex_trading_status import cmode_snapshot, provider_for
+
+    signal, target = date(2026, 11, 27), date(2026, 12, 4)
+    now = datetime(2026, 12, 7, 9, tzinfo=timezone.utc)
+    candidate = add_candidate(db, add_run(db, signal), "8084.TWO")
+    candidate.data_dates = {"ohlcv": str(signal)}
+    candidate.input_snapshot = candidate.input_snapshot | {"ohlcv": {"close": 100}}
+    sessions = calendar(target - timedelta(days=364), target)
+    db.add(DailyRadarPreparedRun(run_date=target, market="TW", selected_symbols=[], universe=[], symbol_count=0,
+        step_statuses={"validation-calendar": sessions.payload()}))
+    db.commit()
+    job = create_job(db, run_date=target, lanes=["signal_close"], now=now)
+    window, = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == "window"))
+    window.state, window.reason, window.retry_at = "waiting_provider", "official_validation_price_missing", now
+    db.commit()
+
+    store = SourceSnapshotStore(db.get_bind(), clock=lambda: now - timedelta(days=3))
+    if archive:
+        _, receipt = cmode_snapshot(store, "1151204")
+    cmode_snapshot(SourceSnapshotStore(db.get_bind(), clock=lambda: now), "1151207")
+    provider, _ = provider_for(cmode_date="1151207")
+    monkeypatch.setattr(research_prices, "official_request_get", provider.official_getter)
+    monkeypatch.setattr(OfficialPriceCollector, "_collect_range", lambda *args: official([bar(signal, 100)]))
+    monkeypatch.setattr(CachedForwardPrices, "fetch", lambda *args, **kw: {})
+    assert advance_job(db, job.id, now=now, window_only=True)["advanced_count"] == 1
+    db.refresh(window)
+    if archive:
+        assert (window.state, window.reason) == ("ready", REASON)
+        saved, = window.result["after"]
+        assert saved["outcome"][KEY]["sources"] == [receipt]
+        assert receipt in window.result["source_observations"]
+    else:
+        reason = "tpex_cmode_historical_snapshot_unavailable"
+        assert (window.state, window.reason, window.retry_at) == ("needs_review", reason, None)
+        later = now + timedelta(hours=2)
+        reconcile_job(db, job.id, now=later, audit=True)
+        assert claim_work(db, work_id=window.id, now=later) is None
+        db.refresh(window)
+        assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, 1)
+
+
+@pytest.mark.parametrize("symbol", ["1725.TW", "4174.TWO"])
+@pytest.mark.parametrize("basis", ["signal_close", "next_open"])
+def test_target_no_trade_requires_replayable_original_report(symbol, basis):
+    from ai_stock_sentinel.daily_radar.readiness import classify_window
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_radar_price_acceptance import no_trade_case, evaluate_no_trade_case
+
+    case = no_trade_case(symbol, defect="target")
+    c, days, evidence, _, _ = case
+    target = days[-1]
+    row = evaluate_no_trade_case(case, basis)
+    assert (row["status"], row["skip_reason"], row["target_date"]) == ("skipped", "target_session_no_trade", str(target))
+    assert "forward_return_pct" not in row["outcome"]
+    proof = row["outcome"]["official_target_no_trade"]
+    assert proof["version"] == "official-target-no-trade-v1"
+    assert proof["source"] == evidence.no_trade_dates[str(target)]
+    assert proof["report"] == evidence.no_trade_reports[proof["source"]["source_url"]]
+
+    def matches(value):
+        return terminal_evidence_matches(c, value, basis=basis, sessions=days[1:], as_of_date=target)
+
+    assert matches(row)
+    assert classify_window(c, row, basis=basis, window=60, as_of_date=target,
+                           calendar=SimpleNamespace(sessions=days, through=target))[0] == "terminal"
+    for fault in ("hash", "code", "month", "duplicate_param", "price", "missing", "duplicate"):
+        bad = deepcopy(row)
+        changed = bad["outcome"]["official_target_no_trade"]
+        raw, source = changed["report"], changed["source"]
+        table = raw["tables"][0] if "tables" in raw else raw
+        if fault == "hash":
+            source["snapshot_sha256"] = "f" * 64
+        elif fault == "code":
+            source["source_url"] = source["source_url"].replace(symbol.split(".")[0], "1111")
+        elif fault == "month":
+            raw["date"] = "20261101"
+        elif fault == "duplicate_param":
+            source["source_url"] += "&response=json"
+        elif fault == "price":
+            table["data"][-1][3] = "100"
+        elif fault == "missing":
+            table["data"].pop()
+        else:
+            table["data"].append(table["data"][-1])
+        table["totalCount" if "tables" in raw else "total"] = len(table["data"])
+        if fault != "hash":
+            source["snapshot_sha256"] = fingerprint(raw)
+        assert not matches(bad)
+
+
+@pytest.mark.parametrize("basis", ["signal_close", "next_open"])
+def test_no_trade_terminal_rejects_wrong_calendar_and_survives_late_gap(db, basis):
+    from ai_stock_sentinel.daily_radar.forward_validation import (
+        exclude_persisted_daily_radar_windows, upsert_forward_validation_results,
+    )
+    from test_daily_radar_forward_validation import _add_candidate, _add_run
+    from test_radar_price_acceptance import no_trade_case, evaluate_no_trade_case
+
+    case = no_trade_case("1725.TW", defect="target")
+    c, days, *_ = case
+    record = _add_candidate(db, _add_run(db, run_date=days[0]), symbol=c["symbol"])
+    c["candidate_id"] = record.id
+    row = evaluate_no_trade_case(case, basis)
+    calendar = SimpleNamespace(sessions=days, through=days[-1])
+    with pytest.raises(ValueError, match="invalid_target_no_trade_evidence"):
+        upsert_forward_validation_results(db, [row | {"window_days": 59}], calendar=calendar)
+    assert upsert_forward_validation_results(db, [row], calendar=calendar)["records_written"] == 1
+    db.flush()
+    late = row | {"skip_reason": "official_validation_price_missing", "target_date": None, "outcome": {}}
+    assert upsert_forward_validation_results(db, [late], calendar=calendar)["records_written"] == 0
+    assert not exclude_persisted_daily_radar_windows(db, {f"id:{record.id}": [60]}, as_of_date=days[-1],
+        benchmark_symbol="TAIEX", validation_version=row["validation_version"], calendar=calendar)
+
+
 def proof(target=DAYS[-1], resume="115/06/05", *, covering=False):
     from ai_stock_sentinel.calibration.official_corporate_actions import TWSE_REDUCTION_DETAIL
     from ai_stock_sentinel.calibration.twse_rights_recovery import REDUCTION
@@ -69,6 +197,29 @@ def test_forged_persisted_halt_cannot_pass_terminal_integrity():
     row=evaluate(proof(),[])
     row['outcome'][KEY]['symbol']='9999.TW'
     assert not terminal_evidence_matches(CANDIDATE,row,basis='signal_close',sessions=DAYS[1:],as_of_date=DAYS[-1])
+
+
+@pytest.mark.parametrize("symbol,target", [("6141.TW", date(2026, 12, 16)), ("4534.TWO", date(2026, 11, 12))])
+def test_loss_reduction_halt_closes_target_and_replays_only_matching_reports(symbol, target):
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.trading_status import matches
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case(symbol)
+    days = [d for d in case.days if d <= target]
+    evidence = OfficialPriceCollector(case.provider, return_basis="signal_close").collect(symbol, days[0], target)
+    row, = _collect_locked_signal_prices(
+        [case.candidate], None, calendar=SimpleNamespace(sessions=days, through=target),
+        request=SimpleNamespace(windows=[len(days) - 1], benchmark_symbol="TAIEX"),
+        collect_official=lambda *args: evidence, fetch_prices=lambda *a, **kw: pytest.fail("unneeded vendor request"))
+    assert (row["status"], row["skip_reason"], row["target_date"]) == ("skipped", REASON, str(target))
+    proof = row["outcome"][KEY]
+    assert proof["event_type"] == "loss_reduction" and proof["resume_date"] == str(case.days[-1])
+    assert matches(proof, symbol=symbol, target=target)
+    assert not matches(proof | {"event_type": "cash_reduction"}, symbol=symbol, target=target)
+    assert not matches(proof, symbol=symbol, target=case.days[-1])
+    for basis in ("signal_close", "next_open"):
+        assert terminal_evidence_matches(case.candidate, row, basis=basis, sessions=days[1:], as_of_date=target)
 
 
 def test_committed_suspension_survives_a_late_missing_price_writer(db):

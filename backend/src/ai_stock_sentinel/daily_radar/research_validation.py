@@ -1,6 +1,7 @@
 """Versioned next-open price research, isolated from legacy close-based results."""
 from dataclasses import replace
 from collections import Counter
+from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 from math import isclose
@@ -30,6 +31,7 @@ from ai_stock_sentinel.daily_radar.price_acceptance import (
     AcceptedPrices, accept_next_open_prices, lock_reviewed_next_open, refused_prices,
 )
 from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
+from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_REASON
 from ai_stock_sentinel.daily_radar.work_queue import LostLease
 
 
@@ -37,7 +39,7 @@ RESEARCH_VALIDATION_VERSION = rights.RESEARCH_VERSION
 RESEARCH_PRICE_BASIS = "unadjusted_price"
 RESEARCH_COSTS = (0.0, 0.5, 1.0)
 RESEARCH_TERMINAL_REASONS = TERMINAL_FORWARD_VALIDATION_SKIP_REASONS | {
-    "stock_split_in_window", "candidate_price_date_missing", "future_candidate_price",
+    "stock_split_in_window", "candidate_price_date_missing", "future_candidate_price", NO_TRADE_REASON,
 } | corporate_actions.TERMINAL_REASONS
 RESEARCH_RESUME_BATCH_SIZE = 512
 RESEARCH_RESUME_VERSIONS = ("daily-radar-next-open-price-v1", RESEARCH_VALIDATION_VERSION)
@@ -235,7 +237,8 @@ def simulate_support_stop(candidate, signal, days, prices, entry, target, benchm
 
 
 def evaluate_research_window(candidate, *, price_series, benchmark_prices,
-                             window_days, as_of_date, benchmark_symbol, trading_calendar=None, validate_signal_session=False):
+                             window_days, as_of_date, benchmark_symbol, trading_calendar=None, validate_signal_session=False,
+                             allowed_no_trade_dates: Collection[date] = ()):
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
     signal = parse_date(candidate.get("record_date"))
     base = {"candidate_id": candidate.get("candidate_id"), "symbol": candidate.get("symbol"),
@@ -270,11 +273,15 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
         if (as_of_date - signal).days >= window_days * 2:
             return skip("missing_benchmark")
         return skip("window_not_mature", pending=True)
-    days = calendar[:window_days]
+    sessions = calendar[:window_days]
+    if any(day in allowed_no_trade_dates for day in (signal, sessions[0], sessions[-1])):
+        return skip("missing_future_price", target_date=sessions[-1])
+    days = [d for d in sessions if d not in allowed_no_trade_dates]
     prices = _index(price_series)
     missing_dates = [day for day in days if day not in prices]
-    missing_benchmark_dates = [day for day in days if day not in benchmark]
-    if any(series.get(day, {}).get("ohlc_conflict_fields") for series in (prices, benchmark) for day in days):
+    missing_benchmark_dates = [day for day in sessions if day not in benchmark]
+    series_days = ((prices, days), (benchmark, sessions))
+    if any(series.get(day, {}).get("ohlc_conflict_fields") for series, required in series_days for day in required):
         unavailable = set(missing_dates + missing_benchmark_dates)
         if signal not in benchmark:
             unavailable.add(signal)
@@ -292,8 +299,8 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
     if benchmark_entry is None or benchmark_entry <= 0:
         return skip("missing_benchmark_entry_open")
     split_event = None
-    for series in (prices, benchmark):
-        for day in days:
+    for series, required in series_days:
+        for day in required:
             row = series[day]
             if row.get("price_basis") != RESEARCH_PRICE_BASIS:
                 return skip("price_basis_mismatch")
@@ -318,7 +325,7 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
                 return skip("invalid_research_ohlc")
     if split_event is not None:
         row = skip("stock_split_in_window", target_date=days[-1])
-        row["outcome"].update(session_dates=[str(d) for d in days], split_event=split_event)
+        row["outcome"].update(session_dates=[str(d) for d in sessions], split_event=split_event)
         return row
     target = prices[days[-1]]["close"]
     gross = pct_return(entry, target)
@@ -339,7 +346,7 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
         **total_return_metrics(entry, target, earned_cash, benchmark_return),
         "stop_loss_simulation": simulate_support_stop(candidate, signal, days, prices, entry, target, benchmark_return),
         "price_sources": sorted({prices[d]["price_source"] for d in days}),
-        "benchmark_price_sources": sorted({benchmark[d]["price_source"] for d in days}),
+        "benchmark_price_sources": sorted({benchmark[d]["price_source"] for d in sessions}),
         "corporate_action_sources": sorted({prices[d].get("corporate_action_source", prices[d]["price_source"]) for d in days}),
         "recovery_provenance": [{"date": str(d), "price_source": prices[d]["price_source"],
             "corporate_action_source": prices[d]["corporate_action_source"],
@@ -354,7 +361,7 @@ def evaluate_research_window(candidate, *, price_series, benchmark_prices,
     }
     from ai_stock_sentinel.daily_radar.window_identity import bind_window
     return bind_window(bind_validation_input(candidate, base | {"status": "validated", "target_date": days[-1].isoformat(),
-                   "skip_reason": None, "outcome": payload}), days, 'next_open')
+                   "skip_reason": None, "outcome": payload}), sessions, 'next_open')
 
 
 def _recover_rights_window(candidate, row, yahoo, marked, benchmark, calendar, *, as_of_date, scoped, provider,
@@ -459,6 +466,13 @@ def _distribution_matches_monthly(event, notice, terms, *, has_companions):
             and isclose(cash, recovered_cash, rel_tol=1e-7, abs_tol=1e-7))
 
 
+def _reduction_matches_monthly(event, notice):
+    # Only legacy cash reductions can have a date-only monthly inventory.
+    return (notice.get("family") == "reduction" and notice["effective_date"] == event["effective_date"]
+            and notice.get("start_date", event["halt_start"]) == event["halt_start"]
+            and (notice.get("action") == event or ("action" not in notice and event["type"] == "cash_reduction")))
+
+
 def _recovery_matches_official_events(outcome, events, days, *, rights_terms=None):
     from ai_stock_sentinel.daily_radar.terminal_integrity import (
         _source, valid_companion_cash_dividends, valid_companion_cash_issues,
@@ -488,8 +502,12 @@ def _recovery_matches_official_events(outcome, events, days, *, rights_terms=Non
         return False
     event = proof["event"]
     effective = event["effective_date"]
-    expected = ("reduction" if event["type"] == "cash_reduction" else "rights", effective)
     reason, symbol = outcome.get("skip_reason"), outcome["symbol"]
+    reduction = reason in corporate_actions.REDUCTION_TYPES
+    if reduction and (not corporate_actions.valid_reduction_event(event, reason)
+                      or event.get("symbol") != symbol or event.get("halt_start") not in scope
+                      or effective not in scope or event["halt_start"] >= effective):
+        return False
     if (not valid_companion_cash_issues(proof, reason, symbol, scope, effective)
             or not valid_companion_cash_dividends(proof, reason, symbol, scope, effective, proof.get("halt_dates"))):
         return False
@@ -499,12 +517,10 @@ def _recovery_matches_official_events(outcome, events, days, *, rights_terms=Non
         notices = [e for e in events or () if signal < e["effective_date"]
                    and e.get("start_date", e["effective_date"]) <= target]
         monthly = {e["effective_date"]: e for e in notices}
-        if (event["type"] != "cash_reduction" or event.get("symbol") != symbol or len(monthly) != len(notices)
+        if (not reduction or len(monthly) != len(notices)
                 or monthly.keys() != {effective, *(d["effective_date"] for d in dividends)}):
             return False
-        main = monthly[effective]
-        if (main.get("family") != "reduction" or main.get("action", event) != event
-                or main.get("start_date", event["halt_start"]) != event["halt_start"]):
+        if not _reduction_matches_monthly(event, monthly[effective]):
             return False
         for dividend in dividends:
             notice = monthly[dividend["effective_date"]]
@@ -516,7 +532,7 @@ def _recovery_matches_official_events(outcome, events, days, *, rights_terms=Non
                 return False
         return True
     if event["type"] != "stock_distribution":
-        return [(e["family"], e["effective_date"]) for e in notices] == [expected] and not companions
+        return reduction and not companions and len(notices) == 1 and _reduction_matches_monthly(event, notices[0])
     monthly = {e["effective_date"]: e for e in notices}
     if len(monthly) != len(notices) or monthly.keys() != {effective, *(c["effective_date"] for c in companions)}:
         return False
@@ -637,7 +653,7 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
         # for incomplete or ambiguous source data.
         entry_kind = (official.rights_terms.get(entry_date) or {}).get("kind")
         incomplete = (accepted.reason or not set(map(str, days)).issubset(r["date"] for r in benchmark)
-                      or not set(map(str, days)).issubset(r["date"] for r in yahoo))
+                      or not {r["date"] for r in accepted.stock}.issubset(r["date"] for r in yahoo))
         unknown_otc = candidate["symbol"].endswith(".TWO") and not (entry_kind or entering[0].get("action"))
         if len(entering) != 1 or incomplete or unknown_otc or entry_kind == "cash_rights_issue":
             accepted = AcceptedPrices(reason="official_corporate_action_in_window")
@@ -682,20 +698,27 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
         candidate, price_series=stock, benchmark_prices=accepted.benchmark,
         window_days=len(days) - 1, as_of_date=as_of_date, benchmark_symbol=benchmark_symbol,
         trading_calendar=calendar.sessions, validate_signal_session=True,
+        allowed_no_trade_dates=accepted.allowed_no_trade_dates,
     )
     if not accepted.reason:
         if base["status"] != "validated":
             return base
         result = accepted.with_proof(base)
         vendor_dates = {row["date"] for row in yahoo}
-        if not {str(day) for day in days}.issubset(vendor_dates):
+        if not {r["date"] for r in accepted.stock}.issubset(vendor_dates):
             result["outcome"][VENDOR_UNAVAILABLE] = True
         return result
-    from ai_stock_sentinel.daily_radar.trading_status import delisted_outcome, suspended_outcome
+    from ai_stock_sentinel.daily_radar.trading_status import (
+        delisted_outcome, historical_cmode_outcome, no_trade_outcome, suspended_outcome,
+    )
     if delisted := delisted_outcome(base, candidate, days, official, accepted.reason):
         return delisted
     if suspended := suspended_outcome(base, candidate, days, official):
         return suspended
+    if no_trade := no_trade_outcome(base, candidate, days, official):
+        return no_trade
+    if missing := historical_cmode_outcome(base, candidate, days, official, accepted.reason):
+        return missing
     if (accepted.reason == "official_corporate_action_in_window"
             and _action_waits_for_vendor_prices(official, days, yahoo, benchmark, symbol=candidate["symbol"],
                                                source_unavailable=price_source_unavailable)):

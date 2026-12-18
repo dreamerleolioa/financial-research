@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -32,6 +32,7 @@ from ai_stock_sentinel.daily_radar.observation_validation import (
     canonical_radar_run_ids, evaluate_observation, load_observation_origins, observation_report, strategy_cohort,
 )
 from ai_stock_sentinel.daily_radar.scoring import RULE_VERSION, SCORING_VERSION
+from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_KEY, NO_TRADE_REASON, matches_no_trade
 from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_inputs, checked_validation_inputs
 from ai_stock_sentinel.db.models import (
     DailyRadarCandidate,
@@ -40,7 +41,7 @@ from ai_stock_sentinel.db.models import (
 )
 
 
-SIGNAL_TERMINAL_REASONS = TERMINAL_FORWARD_VALIDATION_SKIP_REASONS | corporate_actions.TERMINAL_REASONS
+SIGNAL_TERMINAL_REASONS = TERMINAL_FORWARD_VALIDATION_SKIP_REASONS | corporate_actions.TERMINAL_REASONS | {NO_TRADE_REASON}
 FORWARD_VALIDATION_VERSION = "daily-radar-forward-validation-v2"
 FORWARD_VALIDATION_REPORT_VERSION = "daily-radar-forward-validation-report-v2"
 DEFAULT_HIT_THRESHOLD_PCT = 0.0
@@ -255,6 +256,7 @@ def evaluate_forward_window(
     benchmark_symbol: str,
     validation_version: str,
     hit_threshold_pct: float,
+    allowed_no_trade_dates: Collection[date] = (),
 ) -> dict[str, Any]:
     result = shared_forward_validation.evaluate_forward_window(
         candidate,
@@ -266,6 +268,7 @@ def evaluate_forward_window(
         benchmark_symbol=benchmark_symbol,
         validation_version=validation_version,
         hit_threshold_pct=hit_threshold_pct,
+        allowed_no_trade_dates=allowed_no_trade_dates,
     )
     prices = {str(candidate.get("symbol")): price_series}
     results = _with_market_lifecycle_diagnostics(
@@ -273,7 +276,7 @@ def evaluate_forward_window(
     )
     diagnosed = _with_observation_diagnostics(
         [candidate], results, price_series_by_symbol=prices,
-        benchmark_prices=benchmark_prices, as_of_date=as_of_date,
+        benchmark_prices=benchmark_prices, as_of_date=as_of_date, allowed_no_trade_dates=allowed_no_trade_dates,
     )[0]
     from ai_stock_sentinel.daily_radar.window_identity import bind_window
     return bind_window(diagnosed, shared_forward_validation.normalize_price_series(benchmark_prices).keys(), 'signal_close')
@@ -344,7 +347,7 @@ def _proven_termination(*, symbol, signal_date, target_date, evaluation_date, pa
 
 
 def _with_observation_diagnostics(candidates, outcomes, *, price_series_by_symbol,
-                                 benchmark_prices, as_of_date):
+                                 benchmark_prices, as_of_date, allowed_no_trade_dates=()):
     from ai_stock_sentinel.calibration.forward_validation import candidate_key
     by_key = {candidate_key(candidate): candidate for candidate in candidates}
     enriched = []
@@ -356,7 +359,7 @@ def _with_observation_diagnostics(candidates, outcomes, *, price_series_by_symbo
         diagnostic = evaluate_observation(
             candidate, price_series=price_series_by_symbol.get(str(candidate.get("symbol"))) or [],
             benchmark_prices=benchmark_prices, window_days=int(outcome["window_days"]),
-            as_of_date=as_of_date,
+            as_of_date=as_of_date, allowed_no_trade_dates=allowed_no_trade_dates,
         )
         enriched.append(dict(outcome) | {"outcome": dict(outcome["outcome"]) | {
             "observation_diagnostic": diagnostic,
@@ -684,10 +687,26 @@ def upsert_forward_validation_results(
         has_suspension = (outcome.get("skip_reason") == "target_session_suspended"
                           or existing is not None and existing.skip_reason == "target_session_suspended")
         expected_day = None
-        if has_suspension or DELISTING_KEY in incoming_payload or DELISTING_KEY in saved_payload:
+        has_no_trade = (outcome.get("skip_reason") == NO_TRADE_REASON or NO_TRADE_KEY in incoming_payload
+                        or existing is not None and existing.skip_reason == NO_TRADE_REASON)
+        if has_suspension or has_no_trade or DELISTING_KEY in incoming_payload or DELISTING_KEY in saved_payload:
             window_calendar = calendar or (load_calendar(session, start_date=signal_date, as_of_date=incoming_cutoff)
                                            if incoming_cutoff else None)
             expected_day = expected_target(window_calendar, signal_date, int(outcome["window_days"]), incoming_cutoff)
+        if outcome.get("skip_reason") == NO_TRADE_REASON or NO_TRADE_KEY in incoming_payload:
+            if (expected_day is None or outcome.get("skip_reason") != NO_TRADE_REASON or outcome.get("status") != "skipped"
+                    or _parse_date(outcome.get("target_date")) != expected_day
+                    or incoming_payload.get("expected_target_date") != str(expected_day)
+                    or not matches_no_trade(incoming_payload.get(NO_TRADE_KEY), symbol=candidate_symbol, target=expected_day)):
+                raise ValueError("invalid_target_no_trade_evidence")
+            if existing is not None and existing.status == "validated":
+                continue
+        if (existing is not None and existing.skip_reason == NO_TRADE_REASON and existing.status == "skipped"
+                and expected_day is not None and existing.target_date == expected_day
+                and existing.evaluation_as_of_date is not None and existing.evaluation_as_of_date >= expected_day
+                and saved_payload.get("expected_target_date") == str(expected_day)
+                and matches_no_trade(saved_payload.get(NO_TRADE_KEY), symbol=candidate_symbol, target=expected_day)):
+            continue
         if DELISTING_KEY in incoming_payload:
             if (expected_day is None or outcome.get("skip_reason") != "trading_terminated_in_window"
                     or outcome.get("status") != "skipped" or _parse_date(outcome.get("target_date")) != expected_day
@@ -960,6 +979,7 @@ def persisted_forward_validation_outcomes(
     evaluated_by_cutoff: bool = False,
     summary_fields_only: bool = False,
     candidate_revisions: dict[str, str] | None = None,
+    preserve_origin_drift: bool = False,
 ) -> list[dict[str, Any]]:
     """Read saved windows. A shared revision cache belongs to this candidate snapshot batch only."""
     candidate_by_id = {
@@ -1057,7 +1077,10 @@ def persisted_forward_validation_outcomes(
             }
         )
     outcomes.sort(key=lambda row: (row["signal_date"], row["candidate_id"], row["window_days"]))
-    return checked_validation_inputs(candidate_by_id.values(), outcomes, revisions=candidate_revisions)
+    # Only the inventory classifier needs the original validated status to
+    # distinguish repairable diagnostics. Reports still reject stale proofs.
+    return checked_validation_inputs(candidate_by_id.values(), outcomes, revisions=candidate_revisions,
+        preserve_origin_drift=preserve_origin_drift and validation_version == FORWARD_VALIDATION_VERSION)
 
 
 def default_due_start_date(as_of_date: date, max_window: int = max(DEFAULT_FORWARD_WINDOWS)) -> date:
@@ -1119,6 +1142,12 @@ def exclude_persisted_daily_radar_windows(
             target = expected_target(calendar, row["run_date"], row["window_days"], row["evaluation_as_of_date"])
             return (row["status"] == "skipped" and target is not None and _parse_date(row["target_date"]) == target
                     and row["outcome"].get("expected_target_date") == str(target))
+        if row["skip_reason"] == NO_TRADE_REASON:
+            from ai_stock_sentinel.daily_radar.trading_status import expected_target
+            target = expected_target(calendar, row["run_date"], row["window_days"], row["evaluation_as_of_date"])
+            return (row["status"] == "skipped" and target is not None and _parse_date(row["target_date"]) == target
+                    and _mapping(row["outcome"]).get("expected_target_date") == str(target)
+                    and matches_no_trade(_mapping(row["outcome"]).get(NO_TRADE_KEY), symbol=row["symbol"], target=target))
         if row['skip_reason'] == 'target_session_suspended':
             from ai_stock_sentinel.daily_radar.trading_status import KEY, matches
             from ai_stock_sentinel.daily_radar.trading_status import expected_target

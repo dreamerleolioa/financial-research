@@ -41,6 +41,49 @@ def proof(db, start=date(2026, 6, 1), end=date(2026, 6, 30), closed=()):
     return row
 
 
+def test_cmode_gap_revision_matches_persisted_signal_close_projection(storage, monkeypatch):
+    import json
+    from datetime import timedelta
+    from pathlib import Path
+    from ai_stock_sentinel.daily_radar import validation_inputs
+    from ai_stock_sentinel.daily_radar.forward_validation import (
+        persisted_forward_validation_outcomes, upsert_forward_validation_results,
+    )
+    from ai_stock_sentinel.daily_radar.readiness import classify_window, recovery_action
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_radar_tpex_trading_status import evaluate, provider_for
+
+    db, _ = storage
+    path = Path(__file__).resolve().parents[2] / ".github/data/daily-radar-known-validation-gaps.json"
+    reason = "tpex_cmode_historical_snapshot_unavailable"
+    gaps = [g for g in json.loads(path.read_text())["gaps"] if g["reason"] == reason]
+    assert [g["candidate_id"] for g in gaps] == [7198, 7575, 12612]
+    for gap in gaps:
+        target = date.fromisoformat(gap["expected_target_date"])
+        window = gap["window_days"]
+        sessions = calendar(target - timedelta(days=90), target)
+        days = list(sessions.sessions[-window-1:])
+        record = add_candidate(db, add_run(db, days[0]), "8084.TWO")
+        # Only the reviewed candidate revision is available offline, not the original scoring snapshot.
+        monkeypatch.setattr(validation_inputs, "validation_candidate_revision",
+                            lambda candidate: gap["candidate_revision"])
+        provider, _ = provider_for(cmode_date="1151217")
+        candidate, row = evaluate(provider, "8084.TWO", days, "signal_close", monkeypatch)
+        candidate["candidate_id"] = row["candidate_id"] = record.id
+        summary = upsert_forward_validation_results(db, [row], calendar=sessions)
+        assert summary["records_written"] == summary["retryable_skipped_count"] == 1
+        saved, = persisted_forward_validation_outcomes(db, [candidate], windows=[window], as_of_date=target)
+        assert (saved["status"], saved["skip_reason"], saved["target_date"]) == ("skipped", reason, None)
+        assert saved["outcome"] == {
+            "expected_target_date": str(target), "skip_reason": reason,
+            "validation_input": {"version": "radar-validation-input-v1", "candidate_revision": gap["candidate_revision"]},
+        }
+        assert fingerprint({k: saved[k] for k in ("status", "skip_reason", "target_date", "outcome")}) == gap["gap_revision"]
+        assert classify_window(candidate, saved, basis="signal_close", window=window, as_of_date=target,
+                               calendar=sessions) == ("retryable", reason, target)
+        assert recovery_action(reason) == gap["next_action"] == "needs_review"
+
+
 def test_published_radar_and_unfinished_bases_are_reported_independently(storage):
     db, engine = storage
     candidate = add_candidate(db, add_run(db))

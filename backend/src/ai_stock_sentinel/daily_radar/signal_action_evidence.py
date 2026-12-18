@@ -65,7 +65,7 @@ def _covers_sources(sources, reason, symbol, day, halt, dates):
             ):
                 detail = True
             if (
-                reason == actions.CASH_REDUCTION_HALT
+                reason in actions.REDUCTION_TYPES
                 and url.path == actions.TWSE_REDUCTION_DETAIL
                 and len(get("FILE_DATE")) == 8
                 and get("FILE_DATE").isdecimal()
@@ -76,7 +76,7 @@ def _covers_sources(sources, reason, symbol, day, halt, dates):
 
 
 def _report_paths(symbol, reason):
-    reduction = reason == actions.CASH_REDUCTION_HALT
+    reduction = reason in actions.REDUCTION_TYPES
     if symbol.endswith(".TW"):
         return (
             (twse.REDUCTION, actions.TWSE_REDUCTION_DETAIL)
@@ -120,7 +120,7 @@ def _reported_action(proof, symbol, day, reason, dates):
     payload, source, query = reports[listing]
     code = symbol.split(".")[0]
     effective = date.fromisoformat(day)
-    reduction = reason == actions.CASH_REDUCTION_HALT
+    reduction = reason in actions.REDUCTION_TYPES
     field = "恢復買賣日期" if reduction else ("資料日期" if listed else "除權息日期")
     if listed:
         params = {k: query[k][0] for k in ("startDate", "endDate")}
@@ -167,7 +167,8 @@ def _reported_action(proof, symbol, day, reason, dates):
         previous = actions._numeric(row["除權息前收盤價"])
         raw_terms, terms_source, _ = reports[twse.RIGHTS_DETAIL if listed else actions.TPEX_DISTRIBUTIONS]
         share_text = distribution_share_text(raw_terms, terms_source, symbol, day)
-        if (basis["kind"] != "verified_ex_distribution_anchor" or basis["rights_terms"] != terms
+        if (day != dates[1] or reason != actions.STOCK_DISTRIBUTION
+                or basis["kind"] != "verified_ex_distribution_anchor" or basis["rights_terms"] != terms
                 or basis["ex_date"] != day or basis["raw_close"] != previous
                 or not distribution_scale_matches(number(basis["scale"]), previous, terms, share_text)):
             return None
@@ -215,9 +216,13 @@ def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
         seen.add(effective)
         if event["family"] == "reduction":
             action = event.get("action") or {}
-            if not action:
+            if not isinstance(action, dict) or not isinstance(action.get("type"), str):
                 return None
-            terminals.append((event, actions.CASH_REDUCTION_HALT, action, {}))
+            reason = actions.REDUCTION_REASONS.get(action.get("type"))
+            if reason is None or (reason == actions.LOSS_REDUCTION_HALT
+                                  and not actions.valid_reduction_event(action, reason)):
+                return None
+            terminals.append((event, reason, action, {}))
         elif event["family"] == "rights":
             terms = rights_terms.get(effective) or {}
             if terms.get("kind") == "stock_distribution" and terms.get("free_shares_per_thousand") is not None:
@@ -236,7 +241,7 @@ def _select_terminal_event(events, scope, rights_terms, *, symbol=None):
     terminal, = terminals
     event, reason, _, terms = terminal
     if companions:
-        if reason == actions.CASH_REDUCTION_HALT:
+        if reason in actions.REDUCTION_TYPES:
             if (not reduction_with_cash_dividends(events, symbol)
                     or any(t.get("kind") in {"cash_rights_issue", "stock_distribution"} for _, t in companions)):
                 return None
@@ -269,6 +274,10 @@ def classify_action(candidate, sessions, official, *, anchor_evidence=None):
     if reason == actions.STOCK_DISTRIBUTION:
         action = _distribution_action(symbol, effective, event["previous_close"], terms)
     halt = action.get("halt_start")
+    if reason in actions.REDUCTION_TYPES and (
+            halt not in dates[1:] or halt >= effective or action.get("effective_date") != effective
+            or event.get("start_date", halt) != halt):
+        return None
     halted = {d for d in dates if halt and halt <= d < effective}
     if any(day in official.stock for day in halted) or not _quotes_follow_calendar(official, dates):
         return None
@@ -315,7 +324,7 @@ def classify_action(candidate, sessions, official, *, anchor_evidence=None):
         "stock_closes": {r["date"]: r["close"] for r in stock},
         "sources": [distinct[k] for k in sorted(distinct)],
     }
-    reduction_dividends = reason == actions.CASH_REDUCTION_HALT and bool(companions)
+    reduction_dividends = reason in actions.REDUCTION_TYPES and bool(companions)
     if mixed or reduction_dividends:
         from ai_stock_sentinel.daily_radar.mixed_distribution_evidence import MARKET_PATHS, PRICE_PATHS
         market_paths = MARKET_PATHS if mixed else {twse.REDUCTION, twse.EX_RIGHTS}
@@ -371,7 +380,7 @@ def _replay_reduction_with_dividends(proof, symbol, dates, active):
     details = {}
     reports = proof["action_reports"]
     sources = {s["source_url"]: s for s in proof["sources"]}
-    if (not valid_companion_cash_dividends(proof, actions.CASH_REDUCTION_HALT, symbol, active[1:],
+    if (not valid_companion_cash_dividends(proof, proof["reason"], symbol, active[1:],
                                            proof["action"]["effective_date"], ())
             or len(sources) != len(proof["sources"])
             or any(url not in reports for url in sources if urlsplit(url).path in fields)):
@@ -432,7 +441,7 @@ def matches(proof, reason, symbol, dates, *, published_close=None):
         return False
     reduction_dividends = proof["version"] == REDUCTION_WITH_DIVIDENDS_VERSION
     if (reduction_dividends != ("companion_cash_dividends" in proof)
-            or reduction_dividends and (reason != actions.CASH_REDUCTION_HALT or not symbol.endswith(".TW"))):
+            or reduction_dividends and (reason not in actions.REDUCTION_TYPES or not symbol.endswith(".TW"))):
         return False
     if proof.get("sha256") != fingerprint({k: v for k, v in proof.items() if k != "sha256"}):
         return False
@@ -458,23 +467,23 @@ def matches(proof, reason, symbol, dates, *, published_close=None):
         if not (reason == actions.STOCK_DISTRIBUTION and symbol.endswith(".TW")
                 and halt is None and ratio > 1 and 0 < cash < previous):
             return False
-    elif reason == actions.CASH_REDUCTION_HALT:
-        if not (halt in dates[1:] and halt < day and 0 < ratio < 1 and cash > 0):
+    elif reason in actions.REDUCTION_TYPES:
+        if not (halt in dates[1:] and halt < day and actions.valid_reduction_event(action, reason)):
             return False
     elif reason != actions.STOCK_DISTRIBUTION or halt is not None or ratio <= 1 or (
         cash != 0 if symbol.endswith(".TW") else not (0 <= cash < previous)
     ):
         return False
-    otc_mixed = (symbol.endswith(".TWO") and reason == actions.STOCK_DISTRIBUTION
-                 and proof["version"] == VERSION and cash > 0)
-    if "basis_evidence" in proof and (day != dates[1] or not (otc_mixed or proof["version"] == MIXED_VERSION)):
+    distribution = (reason == actions.STOCK_DISTRIBUTION and proof["version"] == VERSION
+                    and (symbol.endswith(".TWO") or symbol.endswith(".TW") and cash == 0))
+    if "basis_evidence" in proof and (day != dates[1] or not (distribution or proof["version"] == MIXED_VERSION)):
         return False
     active = [d for d in dates if not halt or not halt <= d < day]
     closes = proof.get("stock_closes") or {}
     try:
-        if otc_mixed and (published_close is not None or "basis_evidence" in proof):
+        if distribution and ("basis_evidence" in proof or published_close is not None):
             basis = proof.get("basis_evidence", {})
-            if not isclose(closes[dates[0]] * basis.get("scale", 1), number(published_close),
+            if not isclose(closes[dates[0]] * (number(basis["scale"]) if basis else 1), number(published_close),
                            abs_tol=.00005 if basis else PRICE_ABS_TOL, rel_tol=1e-7):
                 return False
         replay = proof

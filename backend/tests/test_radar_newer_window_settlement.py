@@ -115,6 +115,47 @@ def test_damaged_handoff_evidence_reopens_the_queue_without_changing_result(db):
     assert not job.scope['intent_complete']
 
 
+@pytest.mark.parametrize('basis', ['signal_close', 'next_open'])
+def test_later_evidence_accepts_rebound_signal_or_origin_independent_next_open(db, basis):
+    from ai_stock_sentinel.daily_radar.forward_validation import forward_validation_candidates_from_runs
+    from ai_stock_sentinel.daily_radar.later_validation import later_results, later_window_evidence
+    from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+    from ai_stock_sentinel.daily_radar.window_identity import identity
+
+    _, _, row = later_result(db)
+    original = forward_validation_candidates_from_runs(db, market='TW')[0]
+    cal = calendar(row.signal_date, DAY)
+    later = calendar(row.signal_date, row.evaluation_as_of_date)
+    if basis == 'next_open':
+        # This row was already a repeat when evaluated, so only the core proof can settle it.
+        add_candidate(db, add_run(db, row.signal_date - timedelta(days=3)), original['symbol'])
+        original = forward_validation_candidates_from_runs(db, market='TW', candidate_ids=[row.candidate_id])[0]
+        row.validation_version = RESEARCH_VALIDATION_VERSION
+        payload = {k: v for k, v in row.outcome.items() if k != 'observation_diagnostic'}
+        payload.update(return_basis=basis, price_basis='unadjusted_price',
+                       validation_window=identity(row.signal_date, cal.sessions[1:], basis))
+        row.outcome = bind_validation_input(original, {'validation_version': row.validation_version,
+                                                         'outcome': payload})['outcome']
+    add_candidate(db, add_run(db, row.signal_date - timedelta(days=4)), original['symbol'])
+    db.commit()
+    current = forward_validation_candidates_from_runs(db, market='TW', candidate_ids=[row.candidate_id])[0]
+
+    def evidence():
+        rows = later_results(db, [current], versions=[row.validation_version], windows=[5], cutoff=DAY)
+        return later_window_evidence(current, rows[row.candidate_id, 5, row.validation_version],
+            basis=basis, window=5, calendar=cal, target=DAY, later_calendar=later)
+
+    if basis == 'signal_close':
+        assert evidence() is None
+        diagnostic = row.outcome['observation_diagnostic'] | {'status': 'not_first_observation',
+            'first_seen_date': current['observation_origin']['first_seen_date'], 'origin_scope': 'available_public_history'}
+        row.outcome = bind_validation_input(current, {'outcome': row.outcome | {
+            'observation_diagnostic': diagnostic}})['outcome']
+        db.commit()
+    assert evidence() == {'evaluation_as_of_date': str(row.evaluation_as_of_date), 'state': 'validated', 'reason': None}
+
+
 @pytest.mark.parametrize('defect', [None, 'date', 'sessions', 'event'])
 def test_later_split_proof_can_identify_target_with_no_row_target(db, defect):
     from ai_stock_sentinel.daily_radar.jobs import create_job
@@ -181,7 +222,7 @@ def test_new_job_cannot_certify_older_shared_work_with_ordinary_same_day_result(
 
 
 @pytest.mark.parametrize('damage', [None, 'digest', 'missing_bars', 'wrong_sessions', 'wrong_price',
-                                    'wrong_benchmark_return', 'wrong_diagnostic'])
+                                    'wrong_benchmark_return', 'wrong_diagnostic', 'no_trade'])
 def test_later_price_lock_verifies_archived_bars_before_settlement(db, damage):
     from ai_stock_sentinel.daily_radar.price_acceptance import PRICE_EVIDENCE, VERSION
     from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
@@ -199,6 +240,12 @@ def test_later_price_lock_verifies_archived_bars_before_settlement(db, damage):
     proof = {'version': VERSION, 'symbol': work.scope['symbol'], 'return_basis': 'signal_close',
         'signal_date': dates[0], 'stock': bars, 'benchmark': benchmark}
     proof['sha256'] = '0'*64 if damage == 'digest' else fingerprint(proof)
+    if damage == 'no_trade':
+        proof['stock'] = [r for r in bars if r['date'] != dates[-2]]
+        proof['no_trade_sessions'] = [{'date': dates[-2], 'official_price_report': {
+            'source_url': 'https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date=20260601&stockNo='
+                          + work.scope['symbol'].split('.')[0]}}]
+        proof['sha256'] = fingerprint({k: v for k, v in proof.items() if k != 'sha256'})
     if damage == 'missing_bars':
         proof.pop('stock')
     row.outcome = row.outcome | {PRICE_EVIDENCE: proof, 'max_favorable_excursion_pct': 6}
@@ -207,7 +254,7 @@ def test_later_price_lock_verifies_archived_bars_before_settlement(db, damage):
         row.outcome = row.outcome | {'observation_diagnostic': diagnostic}
     db.commit()
     reconcile_job(db, job.id, now=NOW+timedelta(minutes=51), audit=True)
-    assert work.state == ('needs_review' if damage else 'ready')
+    assert work.state == ('needs_review' if damage and damage != 'no_trade' else 'ready')
     assert row.outcome[PRICE_EVIDENCE] == proof
 
 

@@ -9,6 +9,7 @@ from ai_stock_sentinel.daily_radar.rights_price_replay import (
     REVIEW_RULES_POLICIES, REVIEW_RULES_POLICY, REVIEW_RULES_REASONS, reopen_reviewed_action,
 )
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+from ai_stock_sentinel.daily_radar.validation_inputs import ORIGIN_SHIFTED, UNVERIFIED
 from ai_stock_sentinel.daily_radar.work_queue import CLAIMABLE, ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
 
 POLICY = 'radar-durable-v1'
@@ -284,7 +285,9 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         # Legacy conflicts/events need one collection to retain concrete evidence.
         # The evaluator parks an event that the existing rules cannot resolve.
         collect_review_evidence = item['reason'] in {'conflicting_price_records', 'official_corporate_action_in_window'}
-        invalid_input = item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'}
+        repair_origin = (item['return_basis'] == 'signal_close' and item['state'] == 'missing_diagnostic'
+                         and item['reason'] == ORIGIN_SHIFTED)
+        invalid_input = item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'} and not repair_origin
         manual = invalid_input or (item['next_action'] == 'needs_review' and not collect_review_evidence)
         def create_window(key):
             return ensure_work(db, identity=key, stage='window', lane=item['return_basis'], run_date=job.run_date,
@@ -295,7 +298,7 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         work = previous or create_window(identity)
         if date.fromisoformat(work.scope['as_of_date']) > job.run_date:
             work = create_window(identity | {'cutoff': str(job.run_date)})
-        if item['reason'] == 'newer_validation_result_preserved':
+        if item['reason'] == 'newer_validation_result_preserved' or repair_origin:
             locked_work = db.scalar(select(RadarWorkItem).where(RadarWorkItem.id == work.id)
                 .with_for_update(skip_locked=True).execution_options(populate_existing=True))
             if locked_work is None:
@@ -303,6 +306,11 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         if work.state != 'running' and work.reason != CONFLICT:
             if 'settled_by' in (work.result or {}):
                 work.result = {'manual_repair_required': True} if manual else {}
+            # The old classifier may have parked this exact work identity
+            # before a first-to-repeat change could be proved. Keep other holds.
+            if repair_origin and work.state == 'needs_review' and work.reason == UNVERIFIED:
+                work.state, work.reason, work.retry_at = 'pending', ORIGIN_SHIFTED, now
+                work.scope = work.scope | {k: item[k] for k in ('state', 'reason', 'next_action')}
             if not manual and item['reason'] == 'official_corporate_action_in_window' and work.state == 'needs_review':
                 result = work.result or {}
                 policies = (result.get('review_rules_policy'), work.scope.get('review_rules_policy'),

@@ -33,6 +33,51 @@ def static_context(payloads):
     return SimpleNamespace(fetch=lambda **kwargs: iter(payloads))
 
 
+def _repair_observation_origin(db, existing, candidate, *, scope, calendar, asof):
+    """The caller holds the publication and result locks and checked the collected revision."""
+    from ai_stock_sentinel.daily_radar.forward_validation import candidate_forward_validation_benchmark_symbol
+    from ai_stock_sentinel.daily_radar.history_repair import result_snapshot
+    from ai_stock_sentinel.daily_radar.observation_validation import evaluate_observation
+    from ai_stock_sentinel.daily_radar.price_acceptance import PRICE_EVIDENCE, verify_price_lock
+    from ai_stock_sentinel.daily_radar.readiness import classify_window
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input, ORIGIN_SHIFTED, UNVERIFIED
+
+    def review(reason):
+        return {'state': 'needs_review', 'reason': reason, 'result': {'manual_repair_required': True}}
+
+    # Use the complete locked payload. The inventory projection omits frozen bars.
+    saved = result_snapshot(existing)
+    options = dict(basis=scope['return_basis'], window=scope['window_days'], as_of_date=asof, calendar=calendar)
+    state, reason, target = classify_window(candidate, saved, **options)
+    if (state, reason) != ('missing_diagnostic', ORIGIN_SHIFTED):
+        return review(reason or UNVERIFIED)
+    payload = saved['outcome']
+    if (saved['signal_date'] != candidate['record_date']
+            or saved['benchmark_symbol'] != candidate_forward_validation_benchmark_symbol(candidate.get('input_snapshot'))
+            or payload.get('target_date', str(target)) != str(target)
+            or payload.get('historical_repair')):
+        return review('validation_result_preserved')
+    try:
+        if PRICE_EVIDENCE in payload and payload[PRICE_EVIDENCE] is None:
+            return review('invalid_validation_price_lock')
+        verify_price_lock(saved, symbol=candidate['symbol'], basis='signal_close')
+    except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError):
+        return review('invalid_validation_price_lock')
+    diagnostic = evaluate_observation(candidate, price_series=(), benchmark_prices=(),
+        window_days=scope['window_days'], as_of_date=asof)
+    if diagnostic['status'] != 'not_first_observation':
+        return review(UNVERIFIED)
+    repaired = bind_validation_input(candidate, saved | {'outcome': payload | {'observation_diagnostic': diagnostic}})
+    if classify_window(candidate, repaired, **options) != ('validated', None, target):
+        return review(UNVERIFIED)
+    existing.outcome = repaired['outcome']
+    db.flush()
+    db.refresh(existing)
+    if classify_window(candidate, result_snapshot(existing), **options) != ('validated', None, target):
+        raise LostLease('radar_window_inputs_changed')
+    return {'state': 'ready', 'result': {'expected_target_date': str(target), 'repaired': ORIGIN_SHIFTED}}
+
+
 class WorkHandlers:
     def __init__(self, db):
         self.db = db
@@ -124,6 +169,26 @@ class WorkHandlers:
         if not bars or any(b.market != market or b.trade_date != trade_date or not b.is_final for b in bars):
             raise ValueError('market_bar_identity_or_coverage_invalid')
 
+        cmode_status = 'skipped'
+        if market == 'TWO' and today is not None and trade_date == today and self.store is not None:
+            from ai_stock_sentinel.calibration.research_prices import RecoveringResearchPriceProvider, TPEX_CMODE_PATH
+            try:
+                if self.store.lookup_archived_tpex_cmode(trade_date) is not None:
+                    self.store.prepare_cmode_fence()
+                    cmode_status = 'reused'
+                else:
+                    provider = RecoveringResearchPriceProvider(source_store=self.store, max_requests=1)
+                    payload, _ = provider.capture_tpex_report(TPEX_CMODE_PATH, {}, reuse=False)
+                    expected_roc = f"{trade_date.year - 1911:03d}{trade_date:%m%d}"
+                    if any(isinstance(item, dict) and item.get("Date") == expected_roc for item in payload):
+                        cmode_status = 'captured'
+                    else:
+                        cmode_status = 'stale_date'
+                        logger.warning('tpex_cmode archive stale_date trade_date=%s', trade_date)
+            except Exception as exc:
+                cmode_status = 'failed'
+                logger.warning('tpex_cmode archive failed trade_date=%s error_type=%s', trade_date, type(exc).__name__)
+
         corp_batch = None
         archive_status = 'reused' if covered else 'skipped'
         if today is not None and trade_date <= today and not covered:
@@ -147,7 +212,8 @@ class WorkHandlers:
             if corp_batch is not None:
                 saved = persist_official_corporate_actions_archive(db, corp_batch, max_as_of_date=today)
                 status = 'refreshed' if market in saved['markets_written'] else 'skipped'
-            return {'state': 'ready', 'result': {'records_written': count, 'corporate_actions_archive': status}}
+            return {'state': 'ready', 'result': {'records_written': count, 'corporate_actions_archive': status,
+                                                 'tpex_cmode_archive': cmode_status}}
         return Collected(apply)
 
     def collect_prepare(self, claim):
@@ -327,6 +393,8 @@ class WorkHandlers:
         from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult
         from ai_stock_sentinel.daily_radar.readiness import classify_window, recovery_action, validation_candidate_revision
         from ai_stock_sentinel.daily_radar.later_validation import later_results, later_window_evidence
+        from ai_stock_sentinel.daily_radar.history_repair import result_snapshot
+        from ai_stock_sentinel.daily_radar.validation_inputs import validation_inputs_match
         from ai_stock_sentinel.daily_radar.validation_preparation import ValidationAcceptanceConflict
         scope = claim.scope
         signal, asof = date.fromisoformat(scope['signal_date']), date.fromisoformat(scope['as_of_date'])
@@ -353,10 +421,15 @@ class WorkHandlers:
                 .execution_options(populate_existing=True))
             return db.scalar(query.with_for_update() if lock else query)
         existing = result_row(self.db)
-        expected = {(scope['candidate_id'], scope['window_days'], scope['validation_version']):
-                    forward_validation_result_revision(existing)}
+        key = (scope['candidate_id'], scope['window_days'], scope['validation_version'])
+        expected = {key: forward_validation_result_revision(existing)}
         bundle = None
-        if existing is None or not existing.evaluation_as_of_date or existing.evaluation_as_of_date <= asof:
+        later = existing is not None and existing.evaluation_as_of_date and existing.evaluation_as_of_date > asof
+        # A stale signal proof must be resolved locally or left for review.
+        # Inspect the saved row even for claims planned by an older classifier.
+        check_signal = (not later and scope['return_basis'] == 'signal_close' and existing is not None
+                        and existing.status == 'validated' and not validation_inputs_match(candidates[0], result_snapshot(existing)))
+        if not later and not check_signal:
             provider = (CachedForwardPrices(self.db, store=self.store) if scope['return_basis'] == 'signal_close'
                         else RecoveringResearchPriceProvider(session=self.db, source_store=self.store))
             from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
@@ -368,6 +441,7 @@ class WorkHandlers:
                 calendar_provider=SimpleNamespace(fetch=lambda **kwargs: calendar), candidate_ids=[scope['candidate_id']],
                 prepare_only=True, official_price_collector=collector)
         revision = [validation_candidate_revision(c) for c in (bundle.candidates if bundle else candidates)]
+        archived_cmode = self.store.prepare_cmode_fence()
 
         def settle_later(db, existing, current, latest):
             cutoff = existing.evaluation_as_of_date
@@ -388,6 +462,8 @@ class WorkHandlers:
 
         def apply(db):
             from ai_stock_sentinel.daily_radar.input_manifests import serialize_publication
+            if archived_cmode is not None:
+                self.store.verify_cmode_archive(db, archived_cmode)
             serialize_publication(db, market='TW', run_date=signal)
             current = forward_validation_candidates_from_runs(db, market='TW', start_date=signal, end_date=signal,
                 candidate_ids=[scope['candidate_id']])
@@ -398,9 +474,11 @@ class WorkHandlers:
                 raise LostLease('radar_window_inputs_changed')
             existing = result_row(db, lock=True)
             if bundle is None:
-                if existing is None or not existing.evaluation_as_of_date or existing.evaluation_as_of_date <= asof:
+                if existing is not None and existing.evaluation_as_of_date and existing.evaluation_as_of_date > asof:
+                    return settle_later(db, existing, current, latest)
+                if not check_signal or forward_validation_result_revision(existing) != expected[key]:
                     raise LostLease('radar_window_inputs_changed')
-                return settle_later(db, existing, current, latest)
+                return _repair_observation_origin(db, existing, current[0], scope=scope, calendar=latest, asof=asof)
             from ai_stock_sentinel.daily_radar.trading_status import CONFLICT, suspension_conflicts
             conflicts = [
                 {'candidate_id': scope['candidate_id'], 'window_days': scope['window_days'],

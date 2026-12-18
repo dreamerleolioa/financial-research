@@ -3,7 +3,7 @@ from ai_stock_sentinel.daily_radar.repository import public_run_predicate
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date
 from typing import Any, NamedTuple
 
@@ -74,7 +74,7 @@ def load_observation_origins(session: Any, candidates: Sequence[Mapping[str, Any
 
 def evaluate_observation(candidate: Mapping[str, Any], *, price_series: Sequence[Mapping[str, Any]],
                          benchmark_prices: Sequence[Mapping[str, Any]], window_days: int,
-                         as_of_date: date | None) -> dict[str, Any]:
+                         as_of_date: date | None, allowed_no_trade_dates: Collection[date] = ()) -> dict[str, Any]:
     origin = candidate.get("observation_origin") or {}
     signal = parse_date(candidate.get("record_date"))
     result = {
@@ -115,10 +115,13 @@ def evaluate_observation(candidate: Mapping[str, Any], *, price_series: Sequence
                    and (close := number(row.get("close"))) is not None and close > 0})[:window_days]
     if len(days) != window_days:
         return result | {"missing_reason": "window_not_mature"}
+    if signal in allowed_no_trade_dates or days[-1] in allowed_no_trade_dates:
+        return result | {"missing_reason": "candidate_history_gap_or_invalid_ohlc"}
+    active = set(days).difference(allowed_no_trade_dates)
     rows, conflicting = {}, set()
     for row in price_series:
         day = parse_date(row.get("date"))
-        if day not in days:
+        if day not in active:
             continue
         prices = {field: number(row.get(field)) for field in OHLC_PRICE_FIELDS}
         close, high, low = (prices[key] for key in ("close", "high", "low"))
@@ -130,11 +133,13 @@ def evaluate_observation(candidate: Mapping[str, Any], *, price_series: Sequence
         rows[day] = dict(rows.get(day, {})) | {
             field: value for field, value in prices.items() if value is not None and value > 0
         }
-    if conflicting or any(day not in rows for day in days):
+    if conflicting or not active.issubset(rows):
         return result | {"missing_reason": "candidate_history_gap_or_invalid_ohlc"}
     minimum, above_count = entry, 0
     result["status"] = "unconfirmed"
     for elapsed, day in enumerate(days, 1):
+        if day not in active:
+            continue
         close, low = rows[day]["close"], rows[day]["low"]
         minimum = min(minimum, low)
         result.update(waiting_end_date=day.isoformat(),

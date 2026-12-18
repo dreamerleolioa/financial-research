@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 import math
@@ -98,6 +98,7 @@ def evaluate_forward_window(
     validation_version: str,
     hit_threshold_pct: float,
     trading_calendar: Sequence[date] | None = None,
+    allowed_no_trade_dates: Collection[date] = (),
 ) -> dict[str, Any]:
     signal_date = parse_date(candidate.get("record_date"))
     symbol = str(candidate.get("symbol") or "")
@@ -128,8 +129,18 @@ def evaluate_forward_window(
         if len(expected_days) < window_days:
             return _skip(base, "window_not_mature")
 
-    candidate_prices = normalize_price_series(price_series)
     benchmark_by_date = normalize_price_series(benchmark_prices)
+    skipped = set()
+    if allowed_no_trade_dates:
+        days = expected_days if expected_days is not None else [
+            day for day, _ in future_price_rows(benchmark_by_date, signal_date, as_of_date)][:window_days]
+        if len(days) < window_days:
+            return _skip(base, "missing_benchmark")
+        if signal_date in allowed_no_trade_dates or days[-1] in allowed_no_trade_dates:
+            return _skip(base, "missing_future_price")
+        skipped = set(days[:-1]).intersection(allowed_no_trade_dates)
+        price_series = [row for row in price_series if parse_date(row.get("date")) not in skipped]
+    candidate_prices = normalize_price_series(price_series)
     if adapter.reject_price_conflicts:
         relevant_days = expected_days
         if relevant_days is None:
@@ -142,7 +153,7 @@ def evaluate_forward_window(
     if expected_days is not None:
         for series, reason, required in (
             (benchmark_by_date, "missing_benchmark", [signal_date, *expected_days]),
-            (candidate_prices, "missing_future_price", expected_days),
+            (candidate_prices, "missing_future_price", [day for day in expected_days if day not in skipped]),
         ):
             missing = [day.isoformat() for day in required if day not in series]
             if missing:
@@ -158,7 +169,7 @@ def evaluate_forward_window(
         return _skip(base, "missing_candidate_entry_price")
 
     candidate_future_rows = future_price_rows(candidate_prices, signal_date, as_of_date)
-    if len(candidate_future_rows) < window_days:
+    if len(candidate_future_rows) < window_days - len(skipped):
         return _skip(base, "missing_future_price")
 
     benchmark_entry = close_on(benchmark_by_date, signal_date)
@@ -171,7 +182,7 @@ def evaluate_forward_window(
         for row_date, _benchmark_row in benchmark_window_rows
         if row_date in candidate_prices
     ]
-    if len(window_rows) < window_days:
+    if len(window_rows) < window_days - len(skipped):
         return _skip(base, "missing_future_price")
     target_date, target_price = window_rows[-1][0], window_rows[-1][1]["close"]
     benchmark_target = benchmark_window_rows[-1][1]["close"]

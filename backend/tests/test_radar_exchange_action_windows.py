@@ -137,6 +137,60 @@ def test_signal_cash_reduction_needs_exact_halt_and_official_evidence():
     assert classify_action(CANDIDATE, days, source) is None
 
 
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+def test_loss_reduction_signal_close_reparses_official_evidence(symbol):
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.forward_validation import SIGNAL_TERMINAL_REASONS
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+    from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case(symbol)
+    days = case.days
+    official = OfficialPriceCollector(case.provider, return_basis="signal_close").collect(symbol, days[0], days[-1])
+    assert not official.unavailable_dates and set(map(str, days)) <= official.event_coverage
+    row, = _collect_locked_signal_prices(
+        [case.candidate], None, calendar=case.calendar,
+        request=SimpleNamespace(windows=[len(days) - 1], benchmark_symbol="TAIEX"),
+        collect_official=lambda *args: official, fetch_prices=lambda *a, **kw: {})
+    assert (row["status"], row["skip_reason"]) == ("skipped", "loss_reduction_halt_in_window")
+    assert row["skip_reason"] in SIGNAL_TERMINAL_REASONS
+
+    def matches(result):
+        return terminal_evidence_matches(case.candidate, result, basis="signal_close",
+                                         sessions=days[1:], as_of_date=days[-1])
+
+    assert matches(row)
+    for defect in ("refund", "issue", "reference", "missing_reference", "halt", "cash", "wrong_type"):
+        changed = deepcopy(row)
+        proof = changed["outcome"][signal.KEY]
+        if defect in ("halt", "cash", "wrong_type"):
+            proof["action"].update({"halt": {"halt_start": str(days[0])}, "cash": {"cash_per_share": 0.1},
+                                    "wrong_type": {"type": "cash_reduction"}}[defect])
+        else:
+            key = "revivt"
+            if symbol.endswith(".TW"):
+                key = "TWTAUU" if defect in ("reference", "missing_reference") else "TWTAVUDetail"
+            url, raw = next((u, r) for u, r in proof["action_reports"].items() if key in u)
+            table = raw.get("tables", [raw])[0]
+            record = table["data"][0]
+            if defect == "missing_reference":
+                table["fields"].pop()
+                record.pop()
+            elif defect == "reference":
+                record[-1] = "126"
+            elif key == "TWTAVUDetail":
+                record[3 if defect == "refund" else 5] = "1 元/股" if defect == "refund" else "1 股"
+            else:
+                record[4] = (record[4].replace("0.00000000 元/股", "1 元/股") if defect == "refund"
+                             else record[4].replace("NA", "1 股", 1))
+            next(s for s in proof["sources"] if s["source_url"] == url)["snapshot_sha256"] = fingerprint(raw)
+        proof["sha256"] = fingerprint({k: v for k, v in proof.items() if k != "sha256"})
+        assert not matches(changed), defect
+
+
 def test_reduction_with_dividend_after_resumption_stays_in_review():
     from dataclasses import replace
     from ai_stock_sentinel.calibration import twse_rights_recovery as twse
@@ -172,7 +226,7 @@ def test_reduction_with_dividend_after_resumption_stays_in_review():
     assert row["outcome"]["official_event_review"]["events"] == evidence.events
 
 
-def reduction_dividend_window(*, dividend_days=("2026-09-23",), notice="息", detail_changes=None):
+def reduction_dividend_window(*, dividend_days=("2026-09-23",), notice="息", detail_changes=None, loss=False):
     import json
     from pathlib import Path
     from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
@@ -195,12 +249,12 @@ def reduction_dividend_window(*, dividend_days=("2026-09-23",), notice="息", de
             price = close / 0.8 if day < "2026-11-23" else close
             cash = (1.875 if day < "2026-11-23" else 1.5) if day in dividend_days else 0
             yahoo.append(bar(day, price, "yfinance") | {"volume": 1000, "stock_splits": 0, "dividends": cash})
-        elif day == "2026-11-12":
-            yahoo.append(bar(day, 0, "yfinance") | {"volume": 0, "stock_splits": 0.8, "dividends": 2})
+        elif day == ("2026-11-11" if loss else "2026-11-12"):
+            yahoo.append(bar(day, 0, "yfinance") | {"volume": 0, "stock_splits": 0.8, "dividends": 0 if loss else 2})
     benchmark = [r | {"price_source": "yfinance", "stock_splits": 0, "dividends": 0} for r in index]
     reduction_detail = json.loads((Path(__file__).parent / "fixtures/next_open_corporate_actions.json").read_text())[
         "twse-reduction-detail-example"]
-    reduction_detail["data"][0][:5] = ["1808", "潤隆", "115/11/11", "800 股", "2.00 元/股"]
+    reduction_detail["data"][0][:5] = ["1808", "潤隆", "115/11/11", "800 股", "0 元/股" if loss else "2.00 元/股"]
 
     def capture(path, params):
         if path == actions.TWSE_REDUCTION_DETAIL:
@@ -214,9 +268,10 @@ def reduction_dividend_window(*, dividend_days=("2026-09-23",), notice="息", de
         else:
             first, last = (str(date.fromisoformat(params[k])) for k in ("startDate", "endDate"))
             raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
-                   "fields": ["恢復買賣日期", "股票代號", "停止買賣前收盤價格", "減資原因", "詳細資料"], "data": []}
+                   "fields": ["恢復買賣日期", "股票代號", "停止買賣前收盤價格", "減資原因", "詳細資料", "恢復買賣參考價"], "data": []}
             if path == twse.REDUCTION and first <= "2026-11-23" <= last:
-                raw["data"].append(["115/11/23", "1808", "31.00", "退還股款", "1808,20261102"])
+                raw["data"].append(["115/11/23", "1808", "31.00", "彌補虧損" if loss else "退還股款",
+                                    "1808,20261102", "38.75" if loss else "36.25"])
             if path == twse.EX_RIGHTS:
                 raw["fields"] = ["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料"]
                 for day in dividend_days:
@@ -246,6 +301,27 @@ def prove_reduction_dividends(case):
     from ai_stock_sentinel.calibration import official_corporate_actions as actions
     return actions.prove_window("1808.TW", case.days[0], len(case.days) - 1, case.days[-1],
                                 yahoo_rows=case.yahoo, benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+
+
+def test_loss_reduction_keeps_a_separate_cash_dividend_on_its_own_session():
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+
+    case = reduction_dividend_window(loss=True)
+    reason, proof = signal.classify_action(case.candidate, case.days, case.official)
+    assert reason == actions.LOSS_REDUCTION_HALT and proof["action"]["cash_per_share"] == 0
+    assert proof["companion_cash_dividends"][0]["cash_per_share"] == 1.5
+    assert signal.matches(proof, reason, "1808.TW", case.dates, published_close=35)
+    row = _evaluate_locked_next_open(
+        case.candidate, case.days, yahoo=case.yahoo, benchmark=case.benchmark, official=case.official,
+        provider=case.provider, as_of_date=case.days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    assert row["skip_reason"] == reason
+    assert terminal_evidence_matches(case.candidate, row, basis="next_open", sessions=case.days[1:], as_of_date=case.days[-1])
+    case.yahoo[4]["dividends"] = 1.5
+    with pytest.raises(ValueError, match="provider_event_mismatch"):
+        prove_reduction_dividends(case)
 
 
 @pytest.mark.parametrize(("before_cash", "dividend_days"), [
@@ -569,6 +645,75 @@ def test_listed_pure_distribution_with_next_month_dividend_stays_in_review():
     assert evidence.rights_terms[str(days[1])]["kind"] == "stock_distribution"
     assert classify_action(candidate, days[:2], evidence)[1]["action"]["cash_per_share"] == 0
     assert classify_action(candidate, days, evidence) is None
+
+
+@pytest.mark.parametrize("symbol", ["9906.TW", "1815.TWO"])
+def test_pure_distribution_anchor_replays_only_uniform_history(symbol):
+    from datetime import timedelta
+    from urllib.parse import urlencode
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
+    from ai_stock_sentinel.calibration.research_prices import RecoveringResearchPriceProvider, TPEX, TPEX_STOCK_PATH
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_radar_entry_action_scope import anchored_signal
+    from test_signal_mixed_distribution import CASH, FREE, BONUS, ISSUE, receipt
+
+    days = [date(2026, 9, 9), date(2026, 9, 10)]
+    if symbol == "9906.TW":
+        # Simulate 60 benchmark sessions across all four monthly reports.
+        target = date(2026, 12, 9)
+        days.extend(sorted(d for n in range(89) if (d := target - timedelta(days=n)).weekday() < 5)[-59:])
+        assert len(days) == 61
+    code = symbol.split(".")[0]
+
+    def capture(path, params):
+        if path == twse.RIGHTS_DETAIL:
+            row = {"股票代號": code, CASH: "0 元／股", FREE: "8.5 股", BONUS: "0 股",
+                   ISSUE: "0 股", "每股認購金額": "0 元／股", "按股東持股比例每千股認購": "0 股"}
+            raw = {"stat": "OK", "fields": list(row), "data": [list(row.values())]}
+        elif "date" in params:
+            unit = "價" if "stockNo" in params else "指數"
+            raw = {"stat": "OK", "title": f"115年 {code} 各日成交資訊", "date": params["date"],
+                   "fields": ["日期", "成交股數", "成交金額", *[k + unit for k in ("開盤", "最高", "最低", "收盤")]],
+                   "data": [[f"115/{d:%m/%d}", 1000, 100000, *([100] * 4)] for d in days
+                            if d.strftime("%Y%m01") == params["date"]]}
+        else:
+            raw = {"stat": "OK", "strDate": params["startDate"], "endDate": params["endDate"],
+                   "fields": ["恢復買賣日期", "股票代號"], "data": []}
+            if path == twse.EX_RIGHTS:
+                raw.update(fields=["資料日期", "股票代號", "除權息前收盤價", "權/息", "詳細資料"],
+                           data=[["115年09月10日", code, "100", "權", f"{code},20260910"]]
+                           if params["startDate"] <= "20260910" <= params["endDate"] else [])
+        return raw, receipt(path, params, raw)
+
+    def tpex(path, params):
+        raw = {"stat": "ok", "code": code, "date": "20260909~20260910"}
+        if path == TPEX_STOCK_PATH:
+            raw["date"] = "20260901"
+            fields = ["日 期", "開盤", "最高", "最低", "收盤"]
+            rows = [[f"115/09/{d:%d}", *([100] * 4)] for d in days]
+        elif path == actions.TPEX_DISTRIBUTIONS:
+            fields = ["除權息日期", "代號", "除權息前收盤價", "權/息", "現金股利", "每仟股無償配股",
+                      "現金增資股數", "現金增資認購價", "按持股比例仟股認購"]
+            rows = [["115/09/10", code, "100", "除權", "0", "8.5", "0", "0", "0"]]
+        else:
+            fields = ["恢復買賣日期", "股票代號", "最後交易日之收盤價格", "減資原因", "詳細資料"]
+            rows = []
+        raw["tables"] = [{"fields": fields, "data": rows, "totalCount": len(rows)}]
+        return raw, {"source_url": f"{TPEX}{path}?{urlencode(params)}", "snapshot_sha256": fingerprint(raw),
+                     "captured_at": "2026-12-10T09:00:00+00:00"}
+
+    provider = RecoveringResearchPriceProvider()
+    provider.capture_twse_report, provider.capture_tpex_report = capture, tpex
+    evidence = OfficialPriceCollector(provider, return_basis="signal_close").collect(symbol, days[0], days[-1])
+    result = anchored_signal(symbol, days, evidence, .99158515)
+    assert result["target_date"] == str(days[-1])
+    stripped = deepcopy(result["outcome"][signal.KEY])
+    stripped.pop("basis_evidence")
+    stripped["sha256"] = fingerprint({k: v for k, v in stripped.items() if k != "sha256"})
+    assert not signal.matches(stripped, result["skip_reason"], symbol, list(map(str, days)), published_close=99.158515)
+    anchored_signal(symbol, days, evidence, .991, valid=False)
 
 
 def test_signal_mixed_distribution_requires_a_unique_effective_date_for_each_companion():

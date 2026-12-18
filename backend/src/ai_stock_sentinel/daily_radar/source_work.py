@@ -57,7 +57,7 @@ def _provider_backoff(exc, now):
     return status == 429 or isinstance(exc, YFRateLimitError) or _retry_after(exc, now) > 0
 
 
-def _reserve(store, request):
+def _reserve(store, request, *, reuse=True):
     request_hash = fingerprint(request)
     with Session(store.bind, expire_on_commit=False) as db, db.begin():
         now = database_now(db)
@@ -82,8 +82,9 @@ def _reserve(store, request):
             .with_for_update(skip_locked=True).execution_options(populate_existing=True))
         if locked_source is None:
             return None, [source.work_key], now + timedelta(seconds=10)
-        if source.state == "ready" and source.retry_at is not None and aware(source.retry_at) <= now:
-            source.state = "pending"
+        if source.state == "ready" and (not reuse or (source.retry_at is not None and aware(source.retry_at) <= now)):
+            # Only a ready source uses retry_at as its cache expiry. A forced fetch is due now.
+            source.state, source.retry_at = "pending", now
             db.flush()
         claim = claim_work(db, work_id=source.id, lease_seconds=SOURCE_LEASE_SECONDS)
         if claim is None:
@@ -106,12 +107,12 @@ def _reopen_gate(gate, now):
         gate.updated_at = now
 
 
-def capture_source(store, *, request, fetch):
-    reservation, keys, retry_at = _reserve(store, request)
+def capture_source(store, *, request, fetch, reuse=True):
+    reservation, keys, retry_at = _reserve(store, request, reuse=reuse)
     if reservation is None:
         # The winning request may have committed between our cache lookup and
         # reservation. Consume that evidence rather than wait for its TTL.
-        if (cached := store._lookup(request)) is not None:
+        if reuse and (cached := store._lookup(request)) is not None:
             return cached
         store.dependencies.update({key: retry_at.isoformat() for key in keys})
         raise SourceDependencyBusy(keys, retry_at)

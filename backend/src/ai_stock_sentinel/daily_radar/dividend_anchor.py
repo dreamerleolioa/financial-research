@@ -74,13 +74,17 @@ def prove_history(candidate, snapshot, stock, index, scale):
 def distribution_scale_matches(scale, raw, terms, share_text):
     from ai_stock_sentinel.calibration.official_corporate_actions import MAX_OFFICIAL_SHARE_ROUNDING, _rounding_radius
 
-    cash, free = number(terms.get("cash_per_share")), number(terms.get("free_shares_per_thousand"))
-    if (not scale or scale <= 0 or not raw or raw <= 0 or cash is None or not 0 < cash < raw
+    # read_terms omits the cash key on a verified pure rights notice.
+    cash = number(terms.get("cash_per_share", 0 if terms.get("kind") == "stock_distribution" else None))
+    free = number(terms.get("free_shares_per_thousand"))
+    if (not scale or scale <= 0 or not raw or raw <= 0 or cash is None or not 0 <= cash < raw
             or free is None or free <= 0 or free != number(share_text)
-            or terms.get("subscription_shares_per_thousand") or terms.get("subscription_price")):
+            or terms.get("issued_shares") or terms.get("subscription_shares_per_thousand") or terms.get("subscription_price")):
         return False
     radius = float(_rounding_radius(share_text, MAX_OFFICIAL_SHARE_ROUNDING))
     low, high = 1 + (free - radius) / 1000, 1 + (free + radius) / 1000
+    if cash == 0:
+        return 1 / high - 1e-5 <= scale <= 1 / low + 1e-5
     # Each convention has its own interval; scales between them remain invalid.
     for numerator, offset in ((1 - cash / raw, 0), (1, cash / raw)):
         if numerator / high - offset - 1e-5 <= scale <= numerator / low - offset + 1e-5:
@@ -132,9 +136,10 @@ def recover(candidate, days, vendor, official, provider, load_snapshot):
         scale = (raw - cash[dates[1]]) / raw
         extra = {"kind": "verified_ex_dividend_anchor", "ex_date": dates[1], "raw_close": raw,
                  "cash_per_share": cash[dates[1]]}
-    elif event.get("notice") in {"權息", "除權息"} and (
+    elif event.get("notice") in {"權", "除權", "權息", "除權息"} and (
             terms := official.rights_terms.get(dates[1], {})).get("kind") == "stock_distribution":
-        if terms.get("symbol") != candidate["symbol"] or terms.get("date") != dates[1]:
+        if (terms.get("symbol") != candidate["symbol"] or terms.get("date") != dates[1]
+                or (event["notice"] in {"權", "除權"}) != (number(terms.get("cash_per_share", 0)) == 0)):
             return None
         anchor = number(candidate["input_snapshot"]["ohlcv"].get("close"))
         if anchor is None:

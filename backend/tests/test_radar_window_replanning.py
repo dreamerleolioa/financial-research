@@ -426,14 +426,14 @@ def test_v3_reopens_only_new_rules_after_v2(db, symbol, lane, reason, notices, r
     db.refresh(window)
     if reopen:
         assert window.state == "pending"
-        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
+        assert window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
         claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
         assert claim and claim.work_id == window.id
         finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
         db.commit()
         reconcile_job(db, job.id, now=NOW)
         db.refresh(window)
-        assert window.scope["review_rules_policy"] == "radar-review-rules-v4"
+        assert window.scope["review_rules_policy"] == REVIEW_RULES_POLICY
     assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(reopen))
     assert "review_rules_policy_scheduled" not in window.scope
 
@@ -474,7 +474,7 @@ def test_v3_checks_archived_distribution_before_reopening_next_open(db, free_sha
         assert (window.reason, window.retry_at) == (reason, None)
         assert "review_rules_policy_scheduled" not in window.scope
     else:
-        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
+        assert window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
 
 
 @pytest.mark.parametrize("paid", [True, False])
@@ -736,13 +736,13 @@ def test_v4_reconciles_affected_v3_windows_once(db, lane, symbol, reason, event_
     db.commit()
     reconcile_job(db, job.id, now=NOW)
     if expected:
-        assert window.state == "pending" and window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v4"
+        assert window.state == "pending" and window.scope["review_rules_policy_scheduled"] == REVIEW_RULES_POLICY
         claim = claim_work(db, job_id=job.id, slot="window", now=NOW)
         assert claim and claim.work_id == window.id
         finish_work(db, claim, state="needs_review", reason=reason, result=window.result, now=NOW)
         db.commit()
         reconcile_job(db, job.id, now=NOW)
-        assert window.scope["review_rules_policy"] == "radar-review-rules-v4"
+        assert window.scope["review_rules_policy"] == REVIEW_RULES_POLICY
     assert (window.state, window.retry_at, window.attempt_count) == ("needs_review", None, int(expected))
 
 

@@ -379,6 +379,35 @@ def test_action_on_calendar_closed_day_remains_unresolved(db):
     assert tool.result_snapshot(row) == before
 
 
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+def test_loss_reduction_scope_requires_exact_zero_refund_and_halt_interval(symbol):
+    from ai_stock_sentinel.daily_radar import next_open_action_scope as scope
+    from ai_stock_sentinel.daily_radar.rights_price_replay import _v2_reduction_gap
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case(symbol)
+    days = case.days
+    notice, = scope._events(symbol, days[0], days[-1], case.provider)
+    event = notice["action"]
+    assert event == {"type": "loss_reduction", "symbol": symbol, "effective_date": str(days[-1]),
+                     "halt_start": str(days[2]), "share_ratio": 0.8, "cash_per_share": 0.0, "previous_close": 100}
+    listed = symbol.endswith(".TW")
+    action, sources = (actions._twse_action if listed else actions._tpex_action)(
+        symbol, days[1:], case.provider.capture_twse_report if listed else case.provider.capture_tpex_report)
+    assert action.reduction_shares_per_thousand == "800"
+    proof = {"event": event, "sources": sources}
+    fact = scope._fact("corporate", proof, symbol)
+    assert fact["start_date"] == str(days[2])
+    scope._confirm(fact, [notice], case.provider)
+    assert not scope.excluded_actions({actions.PROVENANCE_KEY: proof}, symbol, days[0], days[1:3], days[-1])
+    assert _v2_reduction_gap({}, notice, symbol, days[0], days[-1])
+    for changes in ({"cash_per_share": 1}, {"cash_per_share": None}, {"share_ratio": 1},
+                    {"type": "cash_reduction"}, {"previous_close": 0}, {"halt_start": str(days[-1])}):
+        bad = event | changes
+        assert scope._fact("corporate", proof | {"event": bad}, symbol) is None
+        assert not _v2_reduction_gap({}, notice | {"action": bad}, symbol, days[0], days[-1])
+
+
 def test_action_interval_classification_agrees_with_independent_day_set_oracle():
     from ai_stock_sentinel.daily_radar.next_open_action_scope import excluded_actions
     signal = date(2026,1,1)
