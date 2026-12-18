@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from ai_stock_sentinel.calibration.forward_validation import number, parse_date
 from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
 from ai_stock_sentinel.daily_radar.forward_validation import _proven_termination
+from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_KEY, NO_TRADE_REASON, matches_no_trade
 
 
 def _source(proof):
@@ -34,7 +35,7 @@ def valid_companion_cash_issues(proof, reason, symbol, days, effective):
 def valid_companion_cash_dividends(proof, reason, symbol, days, effective, halt_dates):
     if "companion_cash_dividends" not in proof:
         return "companion_cash_dividend_reports" not in proof
-    return (reason == actions.CASH_REDUCTION_HALT and symbol.endswith(".TW")
+    return (reason in actions.REDUCTION_TYPES and symbol.endswith(".TW")
             and isinstance(halt_dates, (list, tuple, set, frozenset))
             and _valid_companion_details(proof, proof["companion_cash_dividends"], symbol, days, (effective, *halt_dates),
                                          ("previous_close", "cash_per_share"), canonical_url=True))
@@ -159,6 +160,10 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
         return row.get('status') == 'skipped' and parse_date(row.get('target_date')) == target and _proven_termination(
             symbol=candidate['symbol'], signal_date=signal, target_date=target,
             evaluation_date=evaluation, payload=payload)
+    if reason == NO_TRADE_REASON:
+        return (row.get("status") == "skipped" and evaluation >= target and parse_date(row.get("target_date")) == target
+                and payload.get("expected_target_date") == str(target)
+                and matches_no_trade(payload.get(NO_TRADE_KEY), symbol=candidate["symbol"], target=target))
     if reason == 'target_session_suspended':
         from ai_stock_sentinel.daily_radar.trading_status import KEY, matches
         return (evaluation >= target and parse_date(row.get('target_date')) == target
@@ -214,6 +219,13 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
                 and (bool(adjusted) or has_first_session_reference(proof, signal, days))
                 and event.get('halt_start') is None and proof.get('halt_dates') == [])
     halt = parse_date(event.get('halt_start'))
-    return (event.get('type') == 'cash_reduction' and 0 < ratio < 1 and cash > 0
+    if reason == actions.LOSS_REDUCTION_HALT and "reviewed_official_window" in payload:
+        from ai_stock_sentinel.daily_radar.price_acceptance import verify_price_lock
+
+        try:
+            verify_price_lock(row, symbol=candidate["symbol"], basis=basis)
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+            return False
+    return (actions.valid_reduction_event(event, reason)
             and halt in sessions and halt < effective
             and proof.get('halt_dates') == [str(d) for d in sessions if halt <= d < effective])

@@ -5,6 +5,18 @@ import pytest
 from ai_stock_sentinel.daily_radar import dividend_anchor as anchor
 
 
+def test_pure_distribution_scale_is_bounded_by_reported_precision():
+    terms = {"cash_per_share": 0, "free_shares_per_thousand": 8.5}
+    matches = anchor.distribution_scale_matches
+    assert matches(.99158515, 100, terms, "8.5")
+    for scale in (1 / 1.00855 - .000011, 1 / 1.00845 + .000011):
+        assert not matches(scale, 100, terms, "8.5")
+    assert not matches(.99158515, 100, terms, "8.4")
+    for changes in ({"subscription_price": 15}, {"subscription_shares_per_thousand": 30},
+                    {"cash_per_share": -1}, {"cash_per_share": None}):
+        assert not matches(.99158515, 100, terms | changes, "8.5")
+
+
 def sample():
     day = date(2026, 9, 15)
     dates = [str(day - timedelta(days=20-i)) for i in range(21)]

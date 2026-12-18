@@ -20,6 +20,14 @@ DELISTING_KEY = "official_tpex_delisting"
 REASON = 'target_session_suspended'
 KEY = 'official_target_suspension'
 VERSION = 'official-target-suspension-v1'
+NO_TRADE_REASON = "target_session_no_trade"
+NO_TRADE_KEY = "official_target_no_trade"
+NO_TRADE_VERSION = "official-target-no-trade-v1"
+HISTORICAL_CMODE_UNAVAILABLE = "tpex_cmode_historical_snapshot_unavailable"
+
+
+class HistoricalCmodeUnavailable(ValueError):
+    """A newer trading-status report cannot establish a past suspension."""
 
 
 def _parse_suspension(provider, symbol, target):
@@ -46,10 +54,11 @@ def _parse_suspension(provider, symbol, target):
         sources=[source]
     else:
         return None
-    if action is None or not action.halt_start <= target < action.effective_date:
+    if (action is None or action.reason not in actions.REDUCTION_TYPES
+            or not action.halt_start <= target < action.effective_date):
         return None
     return {'version':VERSION,'symbol':symbol,'target_date':str(target),'halt_start':str(action.halt_start),
-            'resume_date':str(action.effective_date),'event_type':'cash_reduction','sources':sources}
+            'resume_date':str(action.effective_date),'event_type':actions.REDUCTION_TYPES[action.reason],'sources':sources}
 
 
 def _report_rows(table, required):
@@ -114,15 +123,31 @@ def matches_delisting(proof, *, symbol, signal_date, target_date):
 def _parse_tpex_cmode_halt(provider, symbol, target):
     if not symbol.endswith(".TWO"):
         return None
-    report, source = provider.capture_tpex_report(TPEX_CMODE_PATH, {})
-    if not isinstance(report, list) or any(not isinstance(row, dict) for row in report):
-        raise ValueError("official_cmode_report_invalid")
     expected_date = f"{target.year - 1911:03d}{target:%m%d}"
-    own = [row for row in report if row.get("SecuritiesCompanyCode") == symbol.removesuffix(".TWO")
-           and row.get("Date") == expected_date]
+    code = symbol.removesuffix(".TWO")
+    lookup = getattr(provider, "lookup_archived_tpex_cmode", None)
+    archived = lookup(target) if lookup else None
+
+    def suspension(report, source):
+        if not isinstance(report, list) or any(not isinstance(row, dict) for row in report):
+            raise ValueError("official_cmode_report_invalid")
+        own = [row for row in report if row.get("SecuritiesCompanyCode") == code and row.get("Date") == expected_date]
+        if len(own) == 1 and own[0].get("SuspensionOfTrading") == "Ｙ":
+            return {"version": VERSION, "symbol": symbol, "target_date": str(target),
+                    "event_type": "tpex_cmode_suspension", "sources": [source], "reports": [report]}
+        return None
+
+    if archived is not None and (proof := suspension(*archived)):
+        return proof
+    report, source = provider.capture_tpex_report(TPEX_CMODE_PATH, {})
+    proof = suspension(report, source)
+    if proof or archived is not None or any(row.get("Date") == expected_date for row in report):
+        return proof
+    own = [row for row in report if row.get("SecuritiesCompanyCode") == code]
     if len(own) == 1 and own[0].get("SuspensionOfTrading") == "Ｙ":
-        return {"version": VERSION, "symbol": symbol, "target_date": str(target),
-                "event_type": "tpex_cmode_suspension", "sources": [source]}
+        day = own[0].get("Date")
+        if isinstance(day, str) and re.fullmatch(r"[0-9]{7}", day) and actions._roc_date(day) > target:
+            raise HistoricalCmodeUnavailable(HISTORICAL_CMODE_UNAVAILABLE)
     return None
 
 
@@ -196,11 +221,8 @@ def collect_target_suspension(provider, symbol, target):
     from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
     from ai_stock_sentinel.daily_radar.work_queue import LostLease
 
-    error = None
-    parsers = [_parse_suspension, _parse_historical_halt]
-    if symbol.endswith(".TWO"):
-        parsers.append(_parse_tpex_cmode_halt)
-    for parser in parsers:
+    error = retryable_error = None
+    for parser in (_parse_suspension, _parse_historical_halt):
         reports.clear()
         try:
             event = parser(replay, symbol, target)
@@ -208,9 +230,21 @@ def collect_target_suspension(provider, symbol, target):
             raise
         except (SourceDependencyBusy, ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
             error = exc
+            if isinstance(exc, OSError) or getattr(exc, "retryable", False):
+                retryable_error = exc
             continue
         if event:
             return event | {"reports": reports}
+    if symbol.endswith(".TWO"):
+        # This parser can read either the archive or the live report. Keep only the one it proved.
+        try:
+            if event := _parse_tpex_cmode_halt(provider, symbol, target):
+                return event
+        except HistoricalCmodeUnavailable:
+            # A dated report may still prove the halt after a transient transport failure.
+            if retryable_error:
+                raise retryable_error
+            raise
     if error:
         raise error
     return None
@@ -272,6 +306,70 @@ def suspended_outcome(row, candidate, days, official):
         'outcome':{'expected_target_date':str(days[-1]),KEY:official.target_suspension}})
 
 
+def historical_cmode_outcome(row, candidate, days, official, reason):
+    from ai_stock_sentinel.daily_radar.price_acceptance import refused_prices
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+
+    if (reason != "official_validation_price_missing" or not getattr(official, "cmode_historical_unavailable", False)
+            or row.get("skip_reason") not in {"missing_future_price", "missing_benchmark"}):
+        return None
+    # The later receipt is a collection observation, never evidence for this window.
+    refused = refused_prices(row | {"target_date": str(days[-1])}, HISTORICAL_CMODE_UNAVAILABLE)
+    return bind_validation_input(candidate, refused)
+
+
+def matches_no_trade(proof, *, symbol, target):
+    from ai_stock_sentinel.calibration.research_prices import STOCK_URL, TPEX_STOCK_PATH, stock_session_exceptions
+
+    if (not isinstance(proof, dict) or not isinstance(target, date) or proof.get("version") != NO_TRADE_VERSION
+            or proof.get("symbol") != symbol or proof.get("target_date") != str(target)):
+        return False
+    try:
+        report, source = proof["report"], proof["source"]
+        first = target.replace(day=1)
+        code = symbol.split(".")[0]
+        if symbol.endswith(".TW"):
+            host, path = "www.twse.com.tw", urlsplit(STOCK_URL).path
+            params = {"response": "json", "date": first.strftime("%Y%m%d"), "stockNo": code}
+        elif symbol.endswith(".TWO"):
+            host, path = "www.tpex.org.tw", TPEX_STOCK_PATH
+            params = {"response": "json", "date": first.strftime("%Y/%m/%d"), "code": code}
+        else:
+            return False
+        if not _report_matches(report, source, host, path, params):
+            return False
+        _, no_trade = stock_session_exceptions(symbol, first, report)
+        return target in no_trade
+    except (KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError):
+        return False
+
+
+def _no_trade_proof(official, symbol, target):
+    from ai_stock_sentinel.daily_radar.price_acceptance import has_trade
+
+    source = getattr(official, "no_trade_dates", {}).get(str(target))
+    if (not source or str(target) in official.partial_stock_dates or has_trade(official.stock, target)):
+        return None
+    proof = {"version": NO_TRADE_VERSION, "symbol": symbol, "target_date": str(target),
+             "source": source, "report": official.no_trade_reports.get(source.get("source_url"))}
+    return proof if matches_no_trade(proof, symbol=symbol, target=target) else None
+
+
+def no_trade_outcome(row, candidate, days, official):
+    from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
+
+    if row.get("skip_reason") not in {"missing_future_price", "missing_benchmark"}:
+        return None
+    target = days[-1]
+    proof = _no_trade_proof(official, candidate["symbol"], target)
+    if proof is None:
+        return None
+    return bind_validation_input(candidate, row | {
+        "status": "skipped", "skip_reason": NO_TRADE_REASON, "target_date": str(target),
+        "outcome": {"expected_target_date": str(target), NO_TRADE_KEY: proof},
+    })
+
+
 def _proven_delisting(official, symbol, signal, target):
     from ai_stock_sentinel.daily_radar.price_acceptance import has_trade
     proof = getattr(official, "target_delisting", None)
@@ -282,7 +380,8 @@ def _proven_delisting(official, symbol, signal, target):
 def vendor_price_targets(windows, by_target, symbol, accept_prices):
     # Several signals can share a target. Keep the fetch if any of them still
     # needs vendor inputs, including for a competing corporate-action review.
-    open_targets = {day for day, evidence in by_target.items() if not proven_suspension(evidence, symbol, day)}
+    open_targets = {day for day, evidence in by_target.items()
+                    if not proven_suspension(evidence, symbol, day) and not _no_trade_proof(evidence, symbol, day)}
     needed = set()
     for candidate, days in windows:
         target = days[-1]

@@ -44,6 +44,23 @@ def prices(closes, *, lows=None):
     return rows
 
 
+def test_no_trade_skips_prices_but_keeps_elapsed_calendar_and_target():
+    from ai_stock_sentinel.daily_radar.observation_validation import evaluate_observation, complete_window_diagnostic
+    rows = prices([106, 1, 107, 100])
+    benchmark = prices([100] * 4)
+    sessions = [date.fromisoformat(row["date"]) for row in benchmark[1:]]
+    kwargs = dict(benchmark_prices=benchmark, window_days=4, as_of_date=sessions[-1])
+    active = rows[:2] + rows[3:]
+    assert evaluate_observation(candidate(), price_series=active, **kwargs)["status"] == "insufficient_data"
+    for series in (active, rows):
+        diagnostic = evaluate_observation(candidate(), price_series=series, allowed_no_trade_dates={sessions[1]}, **kwargs)
+        assert diagnostic["status"] == "confirmed" and diagnostic["lead_trading_days"] == 3
+        assert diagnostic["waiting_max_adverse_excursion_pct"] == 0
+        assert complete_window_diagnostic(candidate(), diagnostic, sessions)
+    assert evaluate_observation(candidate(), price_series=rows[:-1], allowed_no_trade_dates={sessions[-1]},
+                                **kwargs)["status"] == "insufficient_data"
+
+
 def evaluate(c, rows, *, window=5, benchmark=None, as_of=None):
     return evaluate_forward_window(
         c, price_series=rows, benchmark_prices=benchmark if benchmark is not None else prices([100] * 20),

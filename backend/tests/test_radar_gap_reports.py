@@ -5,7 +5,45 @@ from test_radar_bounded_planning import DAY, SIGNAL, seed
 from test_daily_radar_validation_read import add_candidate, add_run
 from ai_stock_sentinel.daily_radar.readiness_router import compare_validation_gaps
 from ai_stock_sentinel.daily_radar.schemas import ValidationGapBaseline
-from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION
+from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION, digest, validation_gap_key
+
+
+def test_known_validation_gaps_are_unique_reviewed_windows():
+    import json
+    import re
+    from pathlib import Path
+    from ai_stock_sentinel.radar_gap_contract import GAP_FIELDS
+
+    path = Path(__file__).resolve().parents[2] / ".github/data/daily-radar-known-validation-gaps.json"
+    baseline = json.loads(path.read_text())
+    assert baseline["version"] == "radar-known-validation-gaps-v1"
+    assert baseline["as_of_date"] == "2026-12-16"
+    gaps = baseline["gaps"]
+    keys = [validation_gap_key(gap) for gap in gaps]
+    assert keys == sorted(keys)
+    # Different candidates can share an outcome revision. Actions hashes the entire window identity.
+    hashes = [digest(key) for key in keys]
+    assert len(gaps) == len(set(hashes)) == 2411
+    ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=baseline["as_of_date"], hashes=hashes)
+    for gap in gaps:
+        assert gap.keys() == {*GAP_FIELDS, "next_action"}
+        assert gap["expected_target_date"] <= baseline["as_of_date"]
+        assert all(re.fullmatch("[0-9a-f]{64}", gap[field])
+                   for field in ("candidate_revision", "calendar_revision", "gap_revision"))
+    anchor = "signal_price_anchor_mismatch"
+    missing = "tpex_cmode_historical_snapshot_unavailable"
+    reviewed = {
+        3895: (60, "2026-12-07", anchor), 6423: (40, "2026-11-30", "official_corporate_action_in_window"),
+        7166: (40, "2026-12-03", anchor), 7198: (40, "2026-12-03", missing),
+        7261: (40, "2026-12-03", anchor), 7570: (40, "2026-12-04", anchor),
+        7575: (40, "2026-12-04", missing), 12612: (20, "2026-11-30", missing),
+    }
+    added = [gap for gap in gaps if gap["candidate_id"] in reviewed]
+    assert len(added) == len(reviewed)
+    assert {gap["candidate_id"]: (gap["window_days"], gap["expected_target_date"], gap["reason"])
+            for gap in added} == reviewed
+    assert all((gap["return_basis"], gap["validation_version"], gap["state"], gap["next_action"]) ==
+               ("signal_close", "daily-radar-forward-validation-v2", "retryable", "needs_review") for gap in added)
 
 
 def test_partial_report_survives_retry_and_matches_reference(db, monkeypatch):
@@ -138,6 +176,73 @@ def test_concurrent_page_replay_commits_once_and_migration_round_trips(pg_engine
 import pytest
 
 
+def _summarized_pages(db):
+    from sqlalchemy import select
+    from ai_stock_sentinel.db.models import RadarGapReportPage as Page
+    numbers = db.scalars(select(Page.page_number).where(Page.summary.is_not(None)).order_by(Page.page_number)).all()
+    db.rollback()
+    return numbers
+
+
+def test_batch_seals_at_page_limit_and_replays_only_once(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 2)
+    seed(db, 9)
+    db.autoflush = False  # Match the API session during the final consistency check.
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    expected = compare_validation_gaps(DAY, baseline, db)
+    db.rollback()
+    key = gap_reports.register(db, DAY, baseline)['id']
+    first = gap_reports.advance(db, key, expected_step=0)
+    assert first['step'] == 1 and first['state'] == 'pending' and _summarized_pages(db) == [0]
+    second = gap_reports.advance(db, key, expected_step=1, max_pages=2)
+    assert second['step'] == 2 and second['state'] == 'pending'
+    assert gap_reports.advance(db, key, expected_step=1, max_pages=2) == second
+    assert _summarized_pages(db) == [0, 1, 2]
+    sealed = gap_reports.advance(db, key, expected_step=2, max_pages=2)
+    assert sealed['step'] == 3 and sealed['state'] == 'complete' and sealed['report'] == expected
+    assert gap_reports.advance(db, key, expected_step=2, max_pages=2) == sealed
+    assert not gap_reports.acknowledge(db, key, 2)['acknowledged']
+    assert gap_reports.acknowledge(db, key, 3)['acknowledged']
+
+
+@pytest.mark.parametrize('seconds', [None, 0.25])
+def test_batch_time_limit_stops_before_next_page_or_seal(db, monkeypatch, seconds):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 2)
+    seed(db, 4)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    key = gap_reports.register(db, DAY, baseline)['id']
+    now = [0.0]
+    count = gap_reports._count_inventory
+    def slow_page(*args):
+        count(*args)
+        now[0] += 8.0 if seconds is None else seconds
+    monkeypatch.setattr(gap_reports, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(gap_reports, '_count_inventory', slow_page)
+    for step in range(2):
+        ref = gap_reports.advance(db, key, expected_step=step, max_pages=20, max_seconds=seconds)
+        assert ref['state'] == 'pending' and ref['step'] == step + 1
+        assert _summarized_pages(db) == list(range(step + 1))
+    sealed = gap_reports.advance(db, key, expected_step=2, max_pages=20)
+    assert sealed['report'] == compare_validation_gaps(DAY, baseline, db)
+
+
+def test_batch_stops_on_membership_rebuild(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 2)
+    seed(db, 6)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    key = gap_reports.register(db, DAY, baseline)['id']
+    replacing = add_run(db, SIGNAL, count=1)
+    add_candidate(db, replacing, '2317.TW')
+    db.commit()
+    rebuilt = gap_reports.advance(db, key, expected_step=0, max_pages=20)
+    assert rebuilt['state'] == 'pending' and rebuilt['step'] == 1 and not _summarized_pages(db)
+    sealed = gap_reports.advance(db, key, expected_step=1, max_pages=20)
+    assert sealed['report'] == compare_validation_gaps(DAY, baseline, db)
+
+
 @pytest.fixture(params=['sqlite', 'postgres'])
 def workflow_db(request):
     if request.param == 'sqlite':
@@ -149,6 +254,233 @@ def workflow_db(request):
         Base.metadata.create_all(engine)
         with Session(engine) as session:
             yield session
+
+
+def _workflow_client(db, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session
+    from ai_stock_sentinel.daily_radar import jobs_router, readiness_router
+    from ai_stock_sentinel.db.session import get_db
+    monkeypatch.setenv('DAILY_RADAR_INTERNAL_TOKEN', 'fixture')
+    monkeypatch.setenv('DAILY_RADAR_DURABLE_EXECUTION_ENABLED', 'true')
+    monkeypatch.setenv('DAILY_RADAR_SOURCE_SNAPSHOTS_ENABLED', 'true')
+    monkeypatch.delenv('RADAR_GAP_REPORT_PAGES', raising=False)
+    app = FastAPI()
+    app.include_router(jobs_router.router)
+    app.include_router(readiness_router.router)
+    def connection():
+        with Session(db.get_bind(), autoflush=False) as reader:
+            yield reader
+    app.dependency_overrides[get_db] = connection
+    return TestClient(app, headers={'Authorization': 'Bearer fixture'})
+
+
+def _resume_at_work_limit(client, output_dir):
+    from run_daily_radar_jobs import run
+
+    advances = {}
+
+    def read(url, token, **kwargs):
+        return client.get(url).raise_for_status().json()
+
+    def write(url, token, payload, **kwargs):
+        if '/jobs/' in url and '/advance' in url:
+            # Leave work outstanding on the last request, using the real job_status.
+            return read(url.split('/advance')[0], token)
+        response = client.post(url, json=payload).raise_for_status().json()
+        if '/gap-reports/' in url and '/advance?' in url:
+            assert 'defer_if_runnable=true' in url
+            advances[response['id']] = response
+        return response
+
+    result = run(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                 max_work=1, output_dir=output_dir, read=read, write=write)
+    assert not result['errors'] and result['stop_reason'] == 'work_limit'
+    assert result['jobs'][0]['runnable_now'] is True
+    return result, advances
+
+
+@pytest.mark.parametrize('candidate_count', [0, 1])
+def test_resume_seals_report_with_only_closing_audit_left(workflow_db, monkeypatch, tmp_path, candidate_count):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    from ai_stock_sentinel.daily_radar.work_queue import utcnow
+    from ai_stock_sentinel.db.models import RadarJob
+
+    db = workflow_db
+    seed(db, candidate_count)
+    db.add(RadarJob(job_key='audit', run_date=DAY, market='TW', lanes=['signal_close'],
+                    next_attempt_at=utcnow(), scope={'scheduler_owner': 'validation',
+                                                    'closing_audit': {'processed_candidates': 0}}))
+    db.commit()
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    key = gap_reports.register(db, DAY, baseline)['id']
+    with _workflow_client(db, monkeypatch) as client:
+        result, advances = _resume_at_work_limit(client, tmp_path)
+    assert result['jobs'][0]['closing_audit'] == {'processed_candidates': 0}
+    assert advances.keys() == {key} and advances[key]['state'] == 'complete'
+    assert (tmp_path / f'readiness-{key}.json').is_file()
+    alerts = result['gap_reports'][key]['alerts']
+    if candidate_count:
+        assert alerts['signal_close']['new'] > 0 and result['status'] == 'failed'
+    else:
+        assert all(alert['new'] == 0 for alert in alerts.values())
+        assert result['status'] == 'recorded_or_advanced'
+
+
+def test_resume_rotates_ten_deferred_window_reports_to_deliver_eleventh(workflow_db, monkeypatch, tmp_path):
+    from ai_stock_sentinel.daily_radar import gap_reports, jobs
+    from ai_stock_sentinel.daily_radar.work_queue import ensure_work, utcnow
+    from ai_stock_sentinel.db.models import RadarJob
+
+    db = workflow_db
+    seed(db, 0)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY - timedelta(days=10), hashes=[])
+    due = utcnow() - timedelta(days=1)
+    blocked = set()
+    for offset in range(1, 11):
+        day = DAY - timedelta(days=offset)
+        key = gap_reports.register(db, day, baseline)['id']
+        blocked.add(key)
+        job = RadarJob(job_key=f'window-{offset}', run_date=day, market='TW', lanes=['signal_close'],
+                       next_attempt_at=due, scope={'scheduler_owner': 'validation'})
+        db.add(job)
+        db.flush()
+        window = ensure_work(db, identity={'offset': offset}, stage='window', lane='signal_close',
+                             run_date=day, scope={}, input_revision='a' * 64, retry_at=due)
+        jobs.member(db, job, window)
+        db.commit()
+    ready = gap_reports.register(db, DAY, baseline)['id']
+    with _workflow_client(db, monkeypatch) as client:
+        first, advances = _resume_at_work_limit(client, tmp_path / 'first')
+        assert first['status'] == 'recorded_or_advanced'
+        assert advances.keys() == blocked and all(ref['deferred'] for ref in advances.values())
+        assert all(saved['deferred'] and 'alerts' not in saved for saved in first['gap_reports'].values())
+        assert not list((tmp_path / 'first').glob('readiness-*.json'))
+        pending = gap_reports.pending(db, limit=11)
+        assert pending[0]['id'] == ready and {ref['id'] for ref in pending[1:]} == blocked
+        second, _ = _resume_at_work_limit(client, tmp_path / 'second')
+        assert second['status'] == 'recorded_or_advanced'
+        assert second['gap_reports'][ready]['state'] == 'complete'
+        assert (tmp_path / 'second' / f'readiness-{ready}.json').is_file()
+
+
+def test_resume_defers_report_outside_twenty_due_jobs_until_window_settles(workflow_db, monkeypatch, tmp_path):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    from ai_stock_sentinel.db.models import RadarJob
+    from run_daily_radar_jobs import run
+    from test_daily_radar_validation_read import add_result
+    from test_radar_window_replanning import DAY as day, NOW, active, setup
+
+    db = workflow_db
+    candidate, job = setup(db)
+    window, = active(db, job)
+    job.next_attempt_at = NOW
+    for i in range(1, 21):
+        db.add(RadarJob(job_key=f'earlier-{i}', run_date=day - timedelta(days=i), market='TW',
+                        lanes=['signal_close'], state='pending', next_attempt_at=NOW - timedelta(minutes=1),
+                        scope={'scheduler_owner': 'validation', 'window_planning': {'state': 'planning'}}))
+    research = add_result(db, candidate, version=gap_reports.RESEARCH_VALIDATION_VERSION, diagnostic=False)
+    research.outcome = research.outcome | {'return_basis': 'next_open', 'price_basis': 'unadjusted_price'}
+    db.commit()
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=day, hashes=[])
+    ref = gap_reports.register(db, day, baseline)
+    with _workflow_client(db, monkeypatch) as client:
+        def read(url, token, **kwargs):
+            return client.get(url).raise_for_status().json() | {'parallel_window_advance': False}
+        def write(url, token, payload, **kwargs):
+            if '/jobs/' in url and '/advance' in url:
+                return {'requested_run_date': first_day, 'effective_run_date': first_day}
+            return client.post(url, json=payload).raise_for_status().json()
+        first_day = str(day - timedelta(days=20))
+        options = dict(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                       read=read, write=write, max_work=1)
+        first = run(**options, output_dir=tmp_path / 'first')
+        assert len(first['job_refs']) == 20 and str(day) not in {j['run_date'] for j in first['job_refs']}
+        assert first['status'] == 'recorded_or_advanced' and not first['errors']
+        saved = first['gap_reports'][ref['id']]
+        assert saved['deferred'] and saved['step'] == 0 and 'alerts' not in saved
+        assert not list((tmp_path / 'first').glob('readiness-*.json'))
+        assert gap_reports.pending(db) == [ref] and not _summarized_pages(db)
+        window.state, job.state, job.next_attempt_at = 'ready', 'ready', None
+        add_result(db, candidate)
+        db.commit()
+        second = run(**options, output_dir=tmp_path / 'second')
+        saved = second['gap_reports'][ref['id']]
+        assert second['status'] == 'recorded_or_advanced' and saved['state'] == 'complete'
+        assert saved['alerts']['signal_close']['new'] == 0
+        assert (tmp_path / 'second' / f"readiness-{ref['id']}.json").is_file()
+
+
+def test_resume_rechecks_cooldown_lease_and_planning_without_deferring_background_audits(db):
+    from ai_stock_sentinel.daily_radar import jobs
+    from test_radar_window_replanning import DAY as day, NOW, active, setup
+
+    _, job = setup(db, owner='validation')
+    work, = active(db, job)
+    later = NOW + timedelta(minutes=1)
+    job.scope = {'scheduler_owner': 'validation', 'closing_audit': {'processed_candidates': 2},
+                 'window_result_audit': {'state': 'planning'}, 'inherit_cursor': None}
+    work.state, work.retry_at = 'waiting_provider', later
+    db.flush()
+    assert not jobs.has_runnable_validation_work(db, day, NOW)
+    assert jobs.has_runnable_validation_work(db, day, later)
+    work.not_before = later + timedelta(seconds=1)
+    db.flush()
+    assert not jobs.has_runnable_validation_work(db, day, later)
+    work.not_before = NOW
+    work.state, work.lease_token, work.lease_expires_at = 'running', 'lease', later
+    db.flush()
+    assert not jobs.has_runnable_validation_work(db, day, NOW)
+    assert jobs.has_runnable_validation_work(db, day, later)
+    work.state, work.lease_token, work.lease_expires_at = 'ready', None, None
+    db.flush()
+    assert not jobs.has_runnable_validation_work(db, day, later)
+    for scope in ({'window_planning': {'state': 'planning'}}, {'inherit_cursor': 0}):
+        job.scope = scope
+        db.flush()
+        assert jobs.has_runnable_validation_work(db, day, NOW)
+        assert not jobs.has_runnable_validation_work(db, day - timedelta(days=1), NOW)
+
+
+def test_batch_api_and_driver_keep_dated_deadline_strict(workflow_db, monkeypatch, tmp_path):
+    import json
+    from ai_stock_sentinel.daily_radar import gap_reports
+    from run_daily_radar_jobs import run
+
+    seed(workflow_db, 6)
+    monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 2)
+    day = str(DAY)
+    baseline = tmp_path / 'known.json'
+    baseline.write_text(json.dumps({'version': 'radar-known-validation-gaps-v1', 'as_of_date': day, 'gaps': []}))
+    now, advances = [0], []
+    with _workflow_client(workflow_db, monkeypatch) as client:
+        def read(url, token, **kwargs):
+            return client.get(url).raise_for_status().json()
+        def write(url, token, payload, **kwargs):
+            if '/jobs/' in url:
+                now[0] += 20
+                return {'requested_run_date': day, 'effective_run_date': day, 'runnable_now': True}
+            if '/advance?' in url:
+                advances.append(url)
+            return client.post(url, json=payload).raise_for_status().json()
+        options = dict(endpoint='https://fixture', token='fixture', owner='validation', run_date=day,
+                       read=read, write=write, clock=lambda: now[0], max_work=1,
+                       require_lanes=('signal_close', 'next_open'), known_validation_gaps=baseline)
+        assert client.get('/internal/daily-radar/capabilities').json()['gap_report_batch_advance'] is True
+        short = run(**options, max_seconds=60, output_dir=tmp_path / 'short')
+        assert short['status'] == 'failed' and short['errors'][-1]['code'] == 'gap_report_pending'
+        key, = short['gap_reports']
+        path = f'/internal/daily-radar/gap-reports/{key}/advance?step=0'
+        for invalid in (0, 51):
+            assert client.post(f'{path}&max_pages={invalid}').status_code == 422
+        deferred = client.post(path + '&defer_if_runnable=true').raise_for_status().json()
+        assert deferred['deferred'] and deferred['state'] == 'pending' and deferred['step'] == 0
+        full = run(**options, max_seconds=300, output_dir=tmp_path / 'full')
+        assert advances == ['https://fixture' + path + '&max_pages=20']
+        assert full['status'] == 'failed' and full['readiness_deadline_passed'] is False
+        assert full['errors'] == [] and full['validation_alerts']['signal_close']['new'] > 0
+        assert full['gap_reports'][key]['state'] == 'complete'
 
 
 def test_workflow_deadline_persists_and_next_resume_publishes_report(workflow_db, monkeypatch, tmp_path):
@@ -436,22 +768,31 @@ def test_runner_with_older_pagination_contract_can_still_resume(tmp_path):
 def test_delivered_snapshot_replay_keeps_original_result_and_change_metadata(db):
     from sqlalchemy import update
     from ai_stock_sentinel.daily_radar import gap_reports
-    from ai_stock_sentinel.db.models import DailyRadarCandidate
+    from ai_stock_sentinel.db.models import DailyRadarCandidate, RadarJob
     _, candidates = seed(db, 3)
     cid = candidates[0].id
+    db.add(RadarJob(job_key='planning', run_date=DAY, market='TW', lanes=['next_open'],
+                    scope={'window_planning': {'state': 'planning'}}))
+    db.commit()
     baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
     sealed = gap_reports.register(db, DAY, baseline)
+    def resume(ref):
+        return gap_reports.advance(db, ref['id'], expected_step=ref['step'], defer_if_runnable=True)
+    assert resume(sealed) == sealed | {'deferred': True}
     while sealed['state'] == 'pending':
         sealed = gap_reports.advance(db, sealed['id'], expected_step=sealed['step'])
+    assert resume(sealed) == sealed
     db.execute(update(DailyRadarCandidate).where(DailyRadarCandidate.id == cid).values(observation_score=1))
     db.commit()
     assert gap_reports.advance(db, sealed['id'], expected_step=sealed['step'])['state']=='pending'
     frozen = next(r for r in gap_reports.pending(db) if r.get('delivery_snapshot'))
     db.rollback()
     assert frozen.get('last_change') == sealed.get('last_change')
+    assert resume(frozen) == frozen
     assert gap_reports.acknowledge(db, frozen['id'], frozen['step'])['acknowledged']
     replay = gap_reports.advance(db, frozen['id'], expected_step=frozen['step'])
     assert replay == frozen and replay['report'] == sealed['report']
+    assert resume(frozen) == frozen
     assert frozen['id'] not in {r['id'] for r in gap_reports.pending(db)}
 
 

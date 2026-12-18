@@ -11,7 +11,7 @@ import os
 from importlib.metadata import version
 from urllib.parse import urlencode, urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ai_stock_sentinel.db.models import RadarSourceSnapshot
@@ -50,8 +50,9 @@ class SourceSnapshotStore:
         self.seen = {}
         self.captured_count = 0
         self.dependencies = {}
+        self._cmode_fence = None
 
-    def capture(self, *, provider, url, params, fetch, parser_version=PARSER_VERSION):
+    def capture(self, *, provider, url, params, fetch, parser_version=PARSER_VERSION, reuse=True):
         parsed = urlsplit(url)
         from ai_stock_sentinel.daily_radar.disclosed_rights import URL as mops_rights_url
         mops = provider == "mops_rights" and url == mops_rights_url
@@ -64,7 +65,7 @@ class SourceSnapshotStore:
                for key in params):
             raise ValueError("research_source_snapshot_secret_parameter")
         request = {"provider": provider, "url": url, "params": params, "parser_version": parser_version}
-        return self._capture_request(request, fetch=fetch)
+        return self._capture_request(request, fetch=fetch, reuse=reuse)
 
     @staticmethod
     def _sdk_request(operation, params):
@@ -139,13 +140,98 @@ class SourceSnapshotStore:
                 return result
         return None
 
+    def lookup_archived_tpex_cmode(self, target_date: date, *, limit: int | None = None, batch_size: int = 25):
+        """The undated endpoint rolls daily. Only its embedded date can select historical evidence."""
+        from ai_stock_sentinel.calibration.research_prices import TPEX, TPEX_CMODE_PATH
+
+        self._cmode_fence = None
+        if limit is not None and limit <= 0:
+            return None
+        if type(batch_size) is not int or batch_size <= 0:
+            raise ValueError("cmode_batch_size_invalid")
+        request_hash = fingerprint({"provider": "tpex", "url": TPEX + TPEX_CMODE_PATH,
+                                    "params": {}, "parser_version": PARSER_VERSION})
+        expected = f"{target_date.year - 1911:03d}{target_date:%m%d}"
+        query = select(RadarSourceSnapshot).where(
+            RadarSourceSnapshot.request_hash == request_hash,
+        ).order_by(RadarSourceSnapshot.captured_at.desc(), RadarSourceSnapshot.id.desc())
+
+        def matches(row):
+            return isinstance(row.payload, list) and any(
+                isinstance(item, dict) and item.get("Date") == expected for item in row.payload)
+
+        def older_than(cursor):
+            return query.where(or_(
+                RadarSourceSnapshot.captured_at < cursor.captured_at,
+                and_(RadarSourceSnapshot.captured_at == cursor.captured_at, RadarSourceSnapshot.id < cursor.id),
+            ))
+
+        def find_older(db, latest):
+            if limit is None and db.bind.dialect.name == "postgresql":
+                row = db.scalar(older_than(latest).where(
+                    RadarSourceSnapshot.payload.contains([{"Date": expected}])).limit(1))
+                return row if row is not None and matches(row) else None
+
+            # An explicit limit counts the head and every inspected report, including non-matches.
+            cursor, scanned = latest, 1
+            while limit is None or scanned < limit:
+                size = batch_size if limit is None else min(batch_size, limit - scanned)
+                page = db.scalars(older_than(cursor).limit(size).execution_options(yield_per=1))
+                count = 0
+                for row in page:
+                    if matches(row):
+                        return row
+                    cursor = row
+                    count += 1
+                if count < size:
+                    break
+                scanned += count
+            return None
+
+        with Session(self.bind) as db:
+            latest = db.scalar(query.limit(1))
+            if latest is None:
+                return None
+            if matches(latest):
+                result = self._read(latest)
+                self.seen[request_hash] = deepcopy(result[1])
+                return result
+            if limit == 1 or (row := find_older(db, latest)) is None:
+                return None
+            result = self._read(row)
+            receipt = deepcopy(result[1])
+            self._cmode_fence = (receipt, self._read(latest)[1])
+            self.seen[request_hash] = receipt
+            return result
+
+    def prepare_cmode_fence(self):
+        """Fence the observed request head, then recheck the specific archived receipt at acceptance."""
+        if self._cmode_fence is None:
+            return None
+        archived, head = self._cmode_fence
+        self._cmode_fence = None
+        key = head["request_hash"]
+        # A live fallback after a non-halt archive already has its own observed head.
+        if self.seen.get(key) != archived:
+            return None
+        self.seen[key] = head
+        return archived
+
+    def verify_cmode_archive(self, db, receipt):
+        from ai_stock_sentinel.daily_radar.work_queue import LostLease
+
+        row = db.get(RadarSourceSnapshot, receipt["snapshot_id"], populate_existing=True, with_for_update={"read": True})
+        if row is None or self._read(row)[1] != receipt:
+            raise LostLease("radar_source_revision_changed")
+        self.seen[receipt["request_hash"]] = receipt
+
     def _capture_request(self, request, *, fetch, reuse=True):
         if reuse and (cached := self._lookup(request)) is not None:
             return cached
         from ai_stock_sentinel.daily_radar.work_queue import durable_enabled
         if durable_enabled() and request.get("operation") != "technical-adjusted-history":
             from ai_stock_sentinel.daily_radar.source_work import capture_source
-            return capture_source(self, request=request, fetch=fetch)
+            return capture_source(self, request=request, fetch=fetch, reuse=reuse)
         # No archive transaction remains open while calling the provider.
         payload = fetch()
         return self.record(request, payload)

@@ -282,6 +282,89 @@ def test_flow_marks_maturity_unknown_without_calendar(db):
     assert report['flow']['unresolved'] == report['unknown_maturity_count'] == 5
 
 
+def test_validation_closing_batches_stop_at_page_and_time_budgets(db, monkeypatch):
+    from ai_stock_sentinel.daily_radar import closing_audit, readiness
+
+    monkeypatch.setattr(readiness, 'VALIDATION_AUDIT_CANDIDATES', 1)
+    seed(db, 13, done=True)
+    job = jobs.create_job(db, run_date=DAY, lanes=jobs.OWNER_LANES['validation'], now=NOW, owner='validation')
+    finish_plan(db, job)
+    for work in db.scalars(select(RadarWorkItem)):
+        work.state = 'ready'
+    db.commit()
+    elapsed = 0
+    read = closing_audit.read_validation_page
+
+    def slow_page(*args, **kwargs):
+        nonlocal elapsed
+        read(*args, **kwargs)
+        elapsed += 3
+
+    monkeypatch.setattr(closing_audit, 'monotonic', lambda: elapsed)
+    with monkeypatch.context() as patch:
+        patch.setattr(closing_audit, 'read_validation_page', slow_page)
+        jobs.reconcile_job(db, job.id, now=NOW, audit=True)
+    assert job.scope['closing_audit']['processed_candidates'] == 2
+    jobs.reconcile_job(db, job.id, now=NOW, audit=True)
+    assert job.scope['closing_audit']['processed_candidates'] == 12
+    assert not job.scope['intent_complete'] and 'audit' not in job.scope
+    jobs.reconcile_job(db, job.id, now=NOW, audit=True)
+    assert job.state == 'ready' and job.scope['intent_complete']
+    assert job.scope['audit']['validation'] == readiness.validation_inventory(
+        db, as_of_date=DAY, settle_later_results=True)
+
+
+def test_validation_resume_prioritizes_due_windows_calendar_and_initial_plan(db):
+    for day in range(1, 10):
+        scope = {'scheduler_owner': 'validation', 'dated_registration': True,
+                 'window_planning': {'state': 'complete', 'complete': True}}
+        if day == 6:
+            scope['window_planning'] = {'state': 'planning', 'complete': False}
+        elif day in (2, 3):
+            scope['closing_audit'] = {'processed_candidates': 20}
+        else:
+            scope['window_result_audit'] = {'state': 'planning', 'complete': False}
+        job = RadarJob(job_key=f'priority-{day}', market='TW', lanes=['signal_close'],
+            run_date=date(2026, 10, day), state='pending', next_attempt_at=NOW+timedelta(minutes=day-10),
+            scope=scope)
+        db.add(job)
+        db.flush()
+        if day in (1, 4, 5, 7, 8, 9):
+            work = ensure_work(db, identity={'day': day}, run_date=job.run_date, scope={}, input_revision='a'*64,
+                lane='validation' if day == 7 else 'signal_close', stage='calendar' if day == 7 else 'window',
+                state='waiting_provider' if day in (4, 8) else 'pending',
+                retry_at=NOW+timedelta(seconds=int(day == 4)), not_before=NOW+timedelta(seconds=int(day == 5)))
+            jobs.member(db, job, work)
+    db.commit()
+    refs = jobs.resume_jobs(db, owner='validation', now=NOW, limit=6)
+    assert [ref['run_date'] for ref in refs[:2]] == ['2026-10-09', '2026-10-01']
+    assert {ref['run_date'] for ref in refs if ref['service_class'] == 'validation'} == {
+        '2026-10-01', '2026-10-06', '2026-10-07', '2026-10-08', '2026-10-09'}
+    assert [ref['run_date'] for ref in refs if ref['service_class'] == 'audit'] == ['2026-10-02']
+    all_refs = jobs.resume_jobs(db, owner='validation', now=NOW)
+    assert {ref['run_date'] for ref in all_refs if ref['service_class'] == 'audit'} == {
+        '2026-10-02', '2026-10-03', '2026-10-04', '2026-10-05'}
+
+
+def test_two_slots_rotate_newest_and_oldest_audits_around_due_planning(db):
+    for day in (1, 2, 3):
+        scope = {'scheduler_owner': 'validation', 'dated_registration': True}
+        if day == 2:
+            scope['window_planning'] = {'state': 'planning', 'complete': False}
+        else:
+            scope['closing_audit'] = {'processed_candidates': 20}
+        db.add(RadarJob(job_key=f'two-slots-{day}', market='TW', lanes=['signal_close'],
+            run_date=date(2026, 10, day), state='pending', next_attempt_at=NOW, scope=scope))
+    db.commit()
+    for expected in ('2026-10-03', '2026-10-01'):
+        refs = jobs.resume_jobs(db, owner='validation', now=NOW, limit=2)
+        assert {r['service_class']: r['run_date'] for r in refs} == {
+            'audit': expected, 'validation': '2026-10-02'}
+        served = next(r for r in refs if r['service_class'] == 'audit')
+        db.get(RadarJob, served['job_id']).last_advanced_at = NOW
+        db.commit()
+
+
 def test_resume_admits_each_due_date_before_duplicate_jobs(db):
     dates = (10, 12, 23, *(20 for _ in range(18)), 24)
     for key, day in enumerate(dates):
@@ -427,12 +510,15 @@ def test_existing_dated_job_can_advance_only_after_both_archives(replay_db):
     jobs.resume_jobs(db, owner='validation', now=now)
     assert validation.scope.get('window_planning', {}).get('complete')
     cal.state, cal.retry_at, cal.not_before = 'pending', now, jobs.stage_time(day, 'market-bars')
+    validation.next_attempt_at = now
     db.commit()
+    assert jobs.resume_jobs(db, owner='validation', now=now)[0]['service_class'] == 'validation'
     assert claim_work(db, job_id=validation.id, owner='validation', now=now).work_id == cal.id
     db.rollback()
     archive = db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'market-bars'))
     archive.state = 'waiting_provider'
     db.commit()
+    assert jobs.resume_jobs(db, owner='validation', now=now)[0]['service_class'] == 'audit'
     assert claim_work(db, job_id=validation.id, owner='validation', now=now) is None
     assert claim_work(db, job_id=validation.id, owner='validation', now=jobs.stage_time(day, 'window')).work_id == cal.id
 

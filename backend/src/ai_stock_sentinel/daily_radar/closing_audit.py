@@ -1,6 +1,7 @@
-"""Persist one validation page, then accept the complete report against current evidence."""
+"""Persist a bounded batch of validation pages, then seal against current evidence."""
 from copy import deepcopy
 from datetime import date, datetime, timedelta
+from time import monotonic
 
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -16,7 +17,7 @@ def _locked_job(db, job_id):
                      .execution_options(populate_existing=True))
 
 
-def _read_page(db, job_id, clock_override, pg):
+def _read_pages(db, job_id, clock_override, pg, max_pages, deadline):
     # Reconciliation already committed the pending checkpoint. This transaction
     # owns its connection, including at pool_size=1, and sees one input snapshot.
     if pg:
@@ -33,7 +34,12 @@ def _read_page(db, job_id, clock_override, pg):
         return False
     if 'final' not in checkpoint:
         next_work = checkpoint.get('next_work_at')
-        read_validation_page(db, job, scope, now)
+        # Never reuse a persisted revision as proof of this transaction's inputs.
+        revision = audit_revision(db, job.run_date)
+        for _ in range(max_pages):
+            read_validation_page(db, job, scope, now, snapshot_revision=revision)
+            if 'final' in scope['closing_audit'] or monotonic() >= deadline:
+                break
         scope['closing_audit']['next_work_at'] = next_work
         job.scope = scope
     complete = 'final' in scope['closing_audit']
@@ -96,11 +102,12 @@ def _seal(db, job_id, clock_override, pg):
     return job
 
 
-def advance_closing_job(db, job_id, clock_override):
+def advance_closing_job(db, job_id, clock_override, *, max_pages=1, max_seconds=5.0):
     pg = db.get_bind().dialect.name == 'postgresql'
+    deadline = monotonic() + max_seconds
     for _ in range(2):
         try:
-            complete = _read_page(db, job_id, clock_override, pg)
+            complete = _read_pages(db, job_id, clock_override, pg, max_pages, deadline)
             break
         except DBAPIError as exc:
             db.rollback()

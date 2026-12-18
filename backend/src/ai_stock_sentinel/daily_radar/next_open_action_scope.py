@@ -34,9 +34,10 @@ def _fact(kind, proof, symbol):
             frozen = {k: event[k] for k in RIGHTS_FIELDS}
         elif kind == 'corporate':
             if (not proof.get('sources') or not all(_source(s) for s in proof['sources'])
-                    or any(k not in event for k in CORPORATE_FIELDS)
-                    or event['type'] not in {'stock_distribution', 'cash_reduction'}
-                    or event['type'] == 'cash_reduction' and not event['halt_start']):
+                    or any(k not in event for k in CORPORATE_FIELDS)):
+                return None
+            if event['type'] != 'stock_distribution' and (
+                    start >= day or not actions.valid_reduction_event(event, actions.REDUCTION_REASONS.get(event['type']))):
                 return None
             frozen = {k: event[k] for k in CORPORATE_FIELDS}
         else:
@@ -176,10 +177,7 @@ def _events(symbol, start, end, provider, *, record_detail=None, record_rights=N
 
 
 def _action_event(symbol, action):
-    return {'type': 'cash_reduction' if action.halt_start else 'stock_distribution', 'symbol': symbol,
-        'effective_date': str(action.effective_date), 'share_ratio': action.share_ratio,
-        'cash_per_share': action.cash_per_share, 'previous_close': action.previous_close,
-        'halt_start': str(action.halt_start) if action.halt_start else None}
+    return action.event(symbol)
 
 
 def _inventory_agrees(item, event):

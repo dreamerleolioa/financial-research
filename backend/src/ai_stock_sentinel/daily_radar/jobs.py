@@ -9,6 +9,7 @@ from ai_stock_sentinel.daily_radar.rights_price_replay import (
     REVIEW_RULES_POLICIES, REVIEW_RULES_POLICY, REVIEW_RULES_REASONS, reopen_reviewed_action,
 )
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+from ai_stock_sentinel.daily_radar.validation_inputs import ORIGIN_SHIFTED, UNVERIFIED
 from ai_stock_sentinel.daily_radar.work_queue import CLAIMABLE, ensure_work, insert, database_now, aware, work_insert_values, unsplit_job, occupied_slot_query
 
 POLICY = 'radar-durable-v1'
@@ -284,7 +285,9 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         # Legacy conflicts/events need one collection to retain concrete evidence.
         # The evaluator parks an event that the existing rules cannot resolve.
         collect_review_evidence = item['reason'] in {'conflicting_price_records', 'official_corporate_action_in_window'}
-        invalid_input = item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'}
+        repair_origin = (item['return_basis'] == 'signal_close' and item['state'] == 'missing_diagnostic'
+                         and item['reason'] == ORIGIN_SHIFTED)
+        invalid_input = item['state'] in {'invalid_window', 'missing_diagnostic', 'input_unverified'} and not repair_origin
         manual = invalid_input or (item['next_action'] == 'needs_review' and not collect_review_evidence)
         def create_window(key):
             return ensure_work(db, identity=key, stage='window', lane=item['return_basis'], run_date=job.run_date,
@@ -295,7 +298,7 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         work = previous or create_window(identity)
         if date.fromisoformat(work.scope['as_of_date']) > job.run_date:
             work = create_window(identity | {'cutoff': str(job.run_date)})
-        if item['reason'] == 'newer_validation_result_preserved':
+        if item['reason'] == 'newer_validation_result_preserved' or repair_origin:
             locked_work = db.scalar(select(RadarWorkItem).where(RadarWorkItem.id == work.id)
                 .with_for_update(skip_locked=True).execution_options(populate_existing=True))
             if locked_work is None:
@@ -303,6 +306,11 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
         if work.state != 'running' and work.reason != CONFLICT:
             if 'settled_by' in (work.result or {}):
                 work.result = {'manual_repair_required': True} if manual else {}
+            # The old classifier may have parked this exact work identity
+            # before a first-to-repeat change could be proved. Keep other holds.
+            if repair_origin and work.state == 'needs_review' and work.reason == UNVERIFIED:
+                work.state, work.reason, work.retry_at = 'pending', ORIGIN_SHIFTED, now
+                work.scope = work.scope | {k: item[k] for k in ('state', 'reason', 'next_action')}
             if not manual and item['reason'] == 'official_corporate_action_in_window' and work.state == 'needs_review':
                 result = work.result or {}
                 policies = (result.get('review_rules_policy'), work.scope.get('review_rules_policy'),
@@ -816,6 +824,8 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
     db.commit()
     if closing and not defer_validation_audit:
         from ai_stock_sentinel.daily_radar.closing_audit import advance_closing_job
+        if scope.get('scheduler_owner') == 'validation':
+            return advance_closing_job(db, job_id, clock_override, max_pages=10, max_seconds=5.0)
         return advance_closing_job(db, job_id, clock_override)
     return job
 
@@ -991,17 +1001,20 @@ def _register_archived_validation_day(db, now):
             RadarWorkItem.not_before == stage_time(day, 'window')).limit(1))
         if deferred is not None:
             reconcile_job(db, exists, now=now)
+    return day
+
+
+def _actionable_work(now, *conditions):
+    due_work = or_(and_(RadarWorkItem.state.in_(CLAIMABLE), RadarWorkItem.retry_at <= now),
+                   and_(RadarWorkItem.state == 'running', RadarWorkItem.lease_expires_at <= now))
+    return select(RadarJobWork.work_id).join(RadarWorkItem).where(
+        RadarJobWork.job_id == RadarJob.id, RadarJobWork.active.is_(True),
+        RadarJobWork.required.is_(True), RadarWorkItem.not_before <= now, due_work, *conditions).exists()
 
 
 def _publication_dates(db, query, now, limit):
     """Classify all due jobs before limiting, with a single representative per date."""
-    due_work = or_(and_(RadarWorkItem.state.in_(('pending', 'waiting_provider')),
-                         RadarWorkItem.retry_at <= now),
-                   and_(RadarWorkItem.state == 'running', RadarWorkItem.lease_expires_at <= now))
-    actionable = select(RadarJobWork.work_id).join(RadarWorkItem).where(
-        RadarJobWork.job_id == RadarJob.id, RadarJobWork.active.is_(True),
-        RadarJobWork.required.is_(True), RadarWorkItem.lane == 'publication',
-        RadarWorkItem.not_before <= now, due_work).exists()
+    actionable = _actionable_work(now, RadarWorkItem.lane == 'publication')
     available = ~occupied_slot_query(RadarJob.id, 'normal', now).correlate(RadarJob).exists()
     priority = case((actionable, 0), else_=1)
     # The most recently served sibling represents service to the entire date.
@@ -1019,45 +1032,80 @@ def _publication_dates(db, query, now, limit):
     return urgent[:take] + background[:limit - take], {row.id for row in urgent}
 
 
+def _initial_window_planning():
+    planning = RadarJob.scope['window_planning']
+    return and_(planning['state'].as_string() == 'planning', planning['complete'].as_boolean().is_not(True))
+
+
+def has_runnable_validation_work(db, run_date, now):
+    """Check the report date independently of the bounded resume queue and background audits."""
+    validation = or_(RadarJob.scope['scheduler_owner'].as_string() == 'validation',
+                     *(RadarJob.lanes[i].as_string().in_(OWNER_LANES['validation']) for i in range(len(LANES))))
+    actionable = _actionable_work(now, RadarWorkItem.stage.in_(('window', 'calendar')))
+    return db.scalar(select(RadarJob.id).where(
+        RadarJob.run_date == run_date, unsplit_job(db), validation, RadarJob.state.not_in(('ready', 'closed')),
+        or_(actionable, _initial_window_planning(), RadarJob.scope['inherit_cursor'].as_integer().is_not(None)),
+    ).limit(1)) is not None
+
+
+def _validation_dates(db, query, now, limit, archived_day):
+    eligible = RadarWorkItem.stage.in_(('window', 'calendar'))
+    today = now.astimezone(ZoneInfo('Asia/Taipei')).date()
+    early = stage_time(today, 'market-bars')
+    if archived_day != today and early <= now < stage_time(today, 'window'):
+        # Match claim_work if a previously verified same-day archive was reopened.
+        eligible = and_(eligible, or_(RadarWorkItem.run_date.is_distinct_from(today),
+                                      RadarWorkItem.not_before != early))
+    actionable = _actionable_work(now, eligible)
+    priority = case((or_(actionable, _initial_window_planning()), 0), else_=1)
+    query = query.add_columns(priority.label('priority'), RadarJob.next_attempt_at, RadarJob.last_advanced_at)
+    newest = db.execute(query.where(RadarJob.scope['dated_registration'].as_boolean().is_(True))
+        .order_by(RadarJob.run_date.desc(), priority, RadarJob.next_attempt_at, RadarJob.id).limit(1)).first()
+    other_dates = query.where(RadarJob.run_date != newest.run_date) if newest else query
+    oldest = db.execute(other_dates.where(RadarJob.state.not_in(('ready', 'closed')))
+        .order_by(RadarJob.run_date, priority, RadarJob.next_attempt_at, RadarJob.id).limit(1)).first()
+    reserved = [row for row in (newest, oldest) if row]
+
+    # Rank before limiting, so an audit backlog cannot crowd out an actionable
+    # date. A sibling of an admitted date only fills otherwise unused capacity.
+    remaining = query.where(RadarJob.id.not_in([row.id for row in reserved])).subquery()
+    c = remaining.c
+    ranked = select(remaining, func.row_number().over(partition_by=c.run_date,
+        order_by=(c.priority, c.next_attempt_at, c.id)).label('date_rank')).subquery()
+    c = ranked.c
+    duplicate = or_(c.date_rank > 1, c.run_date.in_([row.run_date for row in reserved]))
+    choices = select(ranked).order_by(duplicate, c.priority, c.next_attempt_at, c.id)
+    rows = list(reserved)
+    if len(rows) < limit:
+        rows.extend(db.execute(choices.limit(limit - len(rows))))
+    if len(rows) == limit and all(row.priority == rows[0].priority for row in rows):
+        # Reserve one turn for the other class. With just two slots, rotate
+        # the two anchor dates by last service when both belong to one class.
+        other = db.execute(choices.where(c.priority != rows[0].priority).limit(1)).first()
+        if other:
+            if len(reserved) == limit:
+                rows.sort(key=lambda row: (row.last_advanced_at is not None, row.last_advanced_at))
+            rows[-1] = other
+    return [(row.id, row.lanes, row.run_date) for row in rows], {row.id for row in rows if row.priority == 0}
+
+
 def resume_jobs(db, *, owner, now=None, limit=20, publication_schedule=False):
     allowed = OWNER_LANES[owner]
     now = database_now(db, now)
     if owner == 'validation':
-        _register_archived_validation_day(db, now)
+        archived_day = _register_archived_validation_day(db, now)
     # Job intents have at most four lanes. Filter before the limit on both
     # PostgreSQL and SQLite so an older backlog cannot hide the other owner's dates.
     query = _due_query(db, now).where(or_(*(RadarJob.lanes[i].as_string().in_(allowed)
                                        for i in range(len(LANES)))))
     query = query.with_only_columns(RadarJob.id, RadarJob.lanes, RadarJob.run_date)
-    rows = []
     priority_ids = set()
     if publication_schedule and owner == 'radar':
         rows, priority_ids = _publication_dates(db, query, now, limit)
-    if owner == 'validation' and limit > 1:
-        newest = db.execute(query.where(RadarJob.scope['dated_registration'].as_boolean().is_(True))
-                            .order_by(RadarJob.run_date.desc(), RadarJob.next_attempt_at, RadarJob.id).limit(1)).first()
-        if newest:
-            rows.append(newest)
-            query = query.where(RadarJob.id != newest.id)
-        other_dates = query.where(RadarJob.run_date != newest.run_date) if newest else query
-        oldest = db.execute(other_dates.where(RadarJob.state.not_in(('ready', 'closed')))
-                            .order_by(RadarJob.run_date, RadarJob.next_attempt_at, RadarJob.id).limit(1)).first()
-        if oldest:
-            rows.append(oldest)
-            query = query.where(RadarJob.id != oldest.id)
-        if len(rows) < limit:
-            # Give each remaining due date a representative before filling
-            # the list with legacy jobs for dates already admitted.
-            ranked = query.where(RadarJob.run_date.not_in([row.run_date for row in rows])).add_columns(
-                RadarJob.next_attempt_at, func.row_number().over(partition_by=RadarJob.run_date,
-                    order_by=(RadarJob.next_attempt_at, RadarJob.id)).label('date_rank')).subquery()
-            representatives = db.execute(select(ranked.c.id, ranked.c.lanes, ranked.c.run_date)
-                .where(ranked.c.date_rank == 1).order_by(ranked.c.next_attempt_at, ranked.c.id)
-                .limit(limit - len(rows))).all()
-            rows.extend(representatives)
-            query = query.where(RadarJob.id.not_in([row.id for row in representatives]))
-    if not publication_schedule or owner != 'radar':
-        rows.extend(db.execute(query.order_by(RadarJob.next_attempt_at, RadarJob.id).limit(limit-len(rows))).all())
+    elif owner == 'validation' and limit > 1:
+        rows, priority_ids = _validation_dates(db, query, now, limit, archived_day)
+    else:
+        rows = db.execute(query.order_by(RadarJob.next_attempt_at, RadarJob.id).limit(limit)).all()
     result = []
     for job_id, lanes, run_date in rows:
         priority = job_id in priority_ids
@@ -1074,5 +1122,7 @@ def resume_jobs(db, *, owner, now=None, limit=20, publication_schedule=False):
         ref = {'job_id': job_id, 'run_date': str(run_date)}
         if publication_schedule and owner == 'radar':
             ref['service_class'] = 'publication' if priority else 'maintenance'
+        elif owner == 'validation' and limit > 1:
+            ref['service_class'] = 'validation' if priority else 'audit'
         result.append(ref)
     return result

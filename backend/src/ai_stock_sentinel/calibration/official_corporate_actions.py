@@ -1,4 +1,4 @@
-"""Prove stock distributions and cash-reduction halts for next-open skips."""
+"""Prove stock distributions and capital-reduction halts for next-open skips."""
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
@@ -19,7 +19,14 @@ from ai_stock_sentinel.calibration.forward_validation import number
 PROVENANCE_KEY = "official_corporate_action"
 STOCK_DISTRIBUTION = "stock_distribution_in_window"
 CASH_REDUCTION_HALT = "cash_reduction_halt_in_window"
-TERMINAL_REASONS = frozenset({STOCK_DISTRIBUTION, CASH_REDUCTION_HALT})
+LOSS_REDUCTION_HALT = "loss_reduction_halt_in_window"
+REDUCTION_TYPES = {CASH_REDUCTION_HALT: "cash_reduction", LOSS_REDUCTION_HALT: "loss_reduction"}
+REDUCTION_REASONS = {kind: reason for reason, kind in REDUCTION_TYPES.items()}
+TERMINAL_REASONS = frozenset({STOCK_DISTRIBUTION, *REDUCTION_TYPES})
+RESUMPTION_PRICE_FIELDS = (
+    "恢復買賣參考價", "恢復買賣參考價格", "恢復買賣開始交易參考價格", "恢復買賣開始交易參考價",
+    "開始交易參考價", "開始交易參考價格", "減資恢復買賣開始日參考價格",
+)
 EVIDENCE_VERSION = "next-open-official-corporate-action-v1"
 TPEX_DISTRIBUTIONS = "/www/zh-tw/bulletin/exDailyQ"
 TPEX_REDUCTIONS = "/www/zh-tw/bulletin/revivt"
@@ -76,6 +83,24 @@ class Action:
     reduction_shares_per_thousand: str | None = None
     companion_cash_issues: tuple[CompanionCashIssue, ...] = ()
     companion_cash_dividends: tuple[CompanionCashDividend, ...] = ()
+
+    def event(self, symbol):
+        kind = "stock_distribution" if self.reason == STOCK_DISTRIBUTION else REDUCTION_TYPES[self.reason]
+        return {"type": kind, "symbol": symbol, "effective_date": str(self.effective_date),
+                "share_ratio": self.share_ratio, "cash_per_share": self.cash_per_share,
+                "previous_close": self.previous_close, "halt_start": str(self.halt_start) if self.halt_start else None}
+
+
+def _valid_reduction_cash(reason, cash):
+    return cash is not None and (
+        (reason == LOSS_REDUCTION_HALT and cash == 0) or (reason == CASH_REDUCTION_HALT and cash > 0))
+
+
+def valid_reduction_event(event, reason):
+    ratio, cash, previous = (number(event.get(k)) for k in ("share_ratio", "cash_per_share", "previous_close"))
+    return (reason in REDUCTION_TYPES and event.get("type") == REDUCTION_TYPES[reason]
+            and ratio is not None and 0 < ratio < 1 and previous is not None and previous > 0
+            and _valid_reduction_cash(reason, cash))
 
 
 def _numeric(value):
@@ -224,7 +249,7 @@ def _twse_reduction_with_dividends(code, reductions, events, capture):
 
 
 def _twse_reduction(code, resume, notice, capture):
-    if notice["減資原因"] != "退還股款":
+    if notice["減資原因"] not in {"退還股款", "彌補虧損"}:
         return None, None
     identifier, filed = (field.strip() for field in str(notice["詳細資料"]).split(","))
     if identifier != code or len(filed) != 8 or not filed.isascii() or not filed.isdecimal():
@@ -241,6 +266,12 @@ def _twse_reduction(code, resume, notice, capture):
     stop_date = _roc_date(row[stop])
     if filed > stop_date.strftime("%Y%m%d") or any(rights._amount(row[f], unit) for f, unit in other.items()):
         return None, None
+    if notice["減資原因"] == "彌補虧損":
+        allocation = ("a. 公開承銷：", "b. 員工認購：", "c. 原股東認購：")
+        if (any(Decimal(_decimal_text(row[key], "元/股")) for key in (refund, dividend))
+                or any(Decimal(_decimal_text(row[key], "股")) for key in allocation if key in row)):
+            return None, None
+        return _reported_loss_reduction(resume, stop_date, row[shares], notice["停止買賣前收盤價格"], notice), source
     action = _cash_reduction(resume, stop_date, rights._amount(row[shares], "股") / 1000,
                             rights._amount(row[refund], "元/股"), notice["停止買賣前收盤價格"])
     cash = float(Decimal(str(action.cash_per_share)) + Decimal(_decimal_text(row[dividend], "元/股")))
@@ -338,7 +369,7 @@ def _tpex_action(symbol, sessions, capture):
 def _tpex_reduction(symbol, resume, row):
     """Parse the same reduction terms in range inventories and event lookups."""
     code = symbol.split('.')[0]
-    if row["減資原因"] != "現金減資":
+    if row["減資原因"] not in {"現金減資", "彌補虧損"}:
         return None
     detail = _DetailCells(str(row["詳細資料"])).terms()
     if (detail["股票代號/股票名稱:"].split("/")[0].strip() != code
@@ -346,9 +377,14 @@ def _tpex_reduction(symbol, resume, row):
         raise ValueError("official_corporate_action_identity_mismatch")
     if any(detail[key] != "NA" for key in ("現金增資總股數:", "現金增資認購價:", "現金增資配股率:")):
         return None
-    ratio = rights._amount(detail["每壹仟股換發新股票:"], "股") / 1000
-    refund = rights._amount(detail["每股退還股款:"], "元/股")
     stop = _roc_date(detail["停止買賣日期:"])
+    shares = detail["每壹仟股換發新股票:"]
+    if row["減資原因"] == "彌補虧損":
+        if Decimal(_decimal_text(detail["每股退還股款:"], "元/股")) != 0:
+            return None
+        return _reported_loss_reduction(resume, stop, shares, row["最後交易日之收盤價格"], row)
+    ratio = rights._amount(shares, "股") / 1000
+    refund = rights._amount(detail["每股退還股款:"], "元/股")
     return _cash_reduction(resume, stop, ratio, refund, row["最後交易日之收盤價格"])
 
 
@@ -358,7 +394,34 @@ def _cash_reduction(resume, stop, ratio, refund, previous_close):
     return Action(CASH_REDUCTION_HALT, resume, ratio, refund, _numeric(previous_close), stop)
 
 
-def reduction_precision(payload, symbol, day, shares, split, cash):
+def _loss_reduction(effective, halt_start, share_ratio, previous_close):
+    previous = _numeric(previous_close)
+    if halt_start >= effective or not 0 < share_ratio < 1 or previous <= 0:
+        raise ValueError("official_corporate_action_invalid_terms")
+    return Action(LOSS_REDUCTION_HALT, effective, share_ratio, 0.0, previous, halt_start=halt_start)
+
+
+def _check_reference(quoted, expected):
+    quote = _numeric(quoted)
+    if quote <= 0 or abs(quote - expected) > 0.01 + 1e-10:
+        raise ValueError("reference_price_mismatch")
+
+
+def _resumption_price(row):
+    quotes = {_numeric(row[k]) for k in RESUMPTION_PRICE_FIELDS if k in row}
+    if len(quotes) != 1:
+        raise ValueError("invalid_resumption_price")
+    return quotes.pop()
+
+
+def _reported_loss_reduction(resume, stop, shares, previous_close, notice):
+    terms = _decimal_text(shares, "股")
+    action = _loss_reduction(resume, stop, float(Decimal(terms) / 1000), previous_close)
+    _check_reference(_resumption_price(notice), action.previous_close / action.share_ratio)
+    return replace(action, reduction_shares_per_thousand=terms)
+
+
+def reduction_precision(payload, symbol, day, shares, split, cash, *, reason=CASH_REDUCTION_HALT):
     """Compare the original Yahoo unit and shortest binary32 decimal, before division."""
     zone = ZoneInfo("Asia/Taipei")
     try:
@@ -367,15 +430,19 @@ def reduction_precision(payload, symbol, day, shares, split, cash):
         if (chart["error"] is not None or record["meta"]["symbol"] != symbol
                 or record["meta"]["exchangeTimezoneName"] != zone.key):
             return None
-        if set(record["events"]) != {"splits", "dividends"}:
+        events = record["events"]
+        expected = {"splits"} if reason == LOSS_REDUCTION_HALT else {"splits", "dividends"}
+        if not _valid_reduction_cash(reason, number(cash)) or set(events) != expected:
             return None
-        (split_key, event), = record["events"]["splits"].items()
-        (refund_key, refund), = record["events"]["dividends"].items()
+        (split_key, event), = events["splits"].items()
         stamp = event["date"]
-        if (record["timestamp"] != [stamp] or split_key != str(stamp) or refund_key != split_key
-                or datetime.fromtimestamp(stamp, zone).date() != day
-                or refund["date"] != stamp or number(refund["amount"]) != cash or not cash):
+        if (record["timestamp"] != [stamp] or split_key != str(stamp)
+                or datetime.fromtimestamp(stamp, zone).date() != day):
             return None
+        if reason == CASH_REDUCTION_HALT:
+            (refund_key, refund), = events["dividends"].items()
+            if refund_key != split_key or refund["date"] != stamp or number(refund["amount"]) != cash:
+                return None
         # Compare the canonical decimal itself, not just two values in the same float bin.
         canonical = np.format_float_positional(np.float32(shares), unique=True, trim="-")
         numerator = Decimal(str(event["numerator"]))
@@ -414,16 +481,22 @@ def verified_reduction_precision(proof, event):
                 or not valid_split_receipt(raw, source, event["symbol"], day)
                 or float(Decimal(proof["official_shares_per_thousand"]) / 1000) != event["share_ratio"]):
             return False
+        reason = REDUCTION_REASONS[event.get("type", "cash_reduction")]
         verified = reduction_precision(raw, event["symbol"], day, proof["official_shares_per_thousand"],
-                                       Decimal(str(proof["numerator"])) / 1000, event["cash_per_share"])
+                                       Decimal(str(proof["numerator"])) / 1000, event["cash_per_share"], reason=reason)
         return verified is not None and proof == verified | {"chart": raw, "source": source}
     except (ArithmeticError, KeyError, TypeError, ValueError):
         return False
 
 
 def valid_precision_version(proof, event, reason):
+    if reason in REDUCTION_TYPES:
+        # Older cash precision receipts may omit the type. Loss evidence must identify itself.
+        if (event.get("type", "cash_reduction") != REDUCTION_TYPES[reason]
+                or not _valid_reduction_cash(reason, number(event.get("cash_per_share")))):
+            return False
     if proof.get("evidence_version") == REDUCTION_PRECISION_VERSION:
-        return reason == CASH_REDUCTION_HALT and verified_reduction_precision(proof.get("reduction_precision"), event)
+        return reason in REDUCTION_TYPES and verified_reduction_precision(proof.get("reduction_precision"), event)
     return proof.get("evidence_version") == EVIDENCE_VERSION and "reduction_precision" not in proof
 
 
@@ -581,11 +654,12 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
         split_matches = split is not None and isclose(split, action.share_ratio)
         cash_matches = cash is not None and isclose(cash, action.cash_per_share)
         if (has_split and not split_matches and action.reduction_shares_per_thousand is not None
-                and day in event_days and not split_seen and has_cash and cash == action.cash_per_share
+                and day in event_days and not split_seen and cash == action.cash_per_share
+                and (has_cash or action.reason == LOSS_REDUCTION_HALT)
                 and callable(getattr(provider, "capture_split_day", None))):
             raw_event, receipt = provider.capture_split_day(symbol, date.fromisoformat(day))
             reduction_proof = reduction_precision(raw_event, symbol, date.fromisoformat(day),
-                                                  action.reduction_shares_per_thousand, split, cash)
+                                                  action.reduction_shares_per_thousand, split, cash, reason=action.reason)
             if reduction_proof and valid_split_receipt(raw_event, receipt, symbol, date.fromisoformat(day)):
                 reduction_proof.update(source=receipt, chart=raw_event)
                 split_matches = True
@@ -652,11 +726,7 @@ def prove_window(symbol, signal, window_days, as_of_date, *, yahoo_rows, benchma
     }
     return action.reason, {
         "evidence_version": REDUCTION_PRECISION_VERSION if reduction_proof else EVIDENCE_VERSION,
-        "event": {"symbol": symbol, "effective_date": event_date, "share_ratio": action.share_ratio,
-                  "type": "cash_reduction" if action.halt_start else "stock_distribution",
-                  "previous_close": action.previous_close,
-                  "cash_per_share": action.cash_per_share,
-                  "halt_start": str(action.halt_start) if action.halt_start else None},
+        "event": action.event(symbol),
         "sources": [*sources, *price_sources.values()],
         **({"companion_cash_issues": companion_evidence} if companion_evidence else {}),
         **({"companion_cash_dividends": list(dividend_evidence.values()),

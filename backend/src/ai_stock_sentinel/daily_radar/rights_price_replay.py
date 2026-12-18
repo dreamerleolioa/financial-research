@@ -1,14 +1,16 @@
 """Reopen eligible corporate-action reviews while respecting recorded price dependencies."""
 from calendar import monthrange
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import and_, select
 
 from ai_stock_sentinel.calibration import official_corporate_actions as actions
 from ai_stock_sentinel.calibration import twse_rights_recovery as twse
+from ai_stock_sentinel.calibration.forward_validation import number
 from ai_stock_sentinel.calibration.research_prices import INDEX_URL, STOCK_URL, TPEX, TPEX_STOCK_PATH
 from ai_stock_sentinel.db.models import RadarSourceSnapshot, RadarWorkItem
 from ai_stock_sentinel.daily_radar import signal_action_evidence
+from ai_stock_sentinel.daily_radar.mixed_distribution_evidence import MARKET_PATHS, _official_query
 from ai_stock_sentinel.daily_radar.rights_terms import read_terms, supported_cash_issue_window
 from ai_stock_sentinel.daily_radar.source_snapshots import PARSER_VERSION, SourceSnapshotStore, fingerprint
 from ai_stock_sentinel.daily_radar.source_work import provider_gate_identity
@@ -17,8 +19,9 @@ from ai_stock_sentinel.daily_radar.work_queue import aware
 MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
 PREVIOUS_REVIEW_RULES_POLICY = "radar-review-rules-v2"
 V3_POLICY = "radar-review-rules-v3"
-REVIEW_RULES_POLICY = "radar-review-rules-v4"
-REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, V3_POLICY, REVIEW_RULES_POLICY)
+V4_POLICY = "radar-review-rules-v4"
+REVIEW_RULES_POLICY = "radar-review-rules-v5"
+REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, V3_POLICY, V4_POLICY, REVIEW_RULES_POLICY)
 REVIEW_RULES_REASONS = {
     "official_corporate_action_in_window", "adjustment_factor_unverified", "signal_price_anchor_mismatch",
     "official_validation_price_missing", "validation_price_source_unavailable",
@@ -29,7 +32,7 @@ class _UnrecordedReport(ValueError):
     pass
 
 
-def _recorded_terms_reader(db, result, symbol, signal, target):
+def _recorded_capture(db, result):
     proofs = {p['request_hash']: p for p in result.get('source_observations') or () if p.get('request_hash')}
 
     def capture(provider, url, params):
@@ -41,6 +44,12 @@ def _recorded_terms_reader(db, result, symbol, signal, target):
         if snapshot is None or snapshot.request_hash != key or snapshot.payload_hash != proof.get('snapshot_sha256'):
             raise ValueError('rights_report_not_in_review')
         return SourceSnapshotStore._read(snapshot)
+
+    return capture
+
+
+def _recorded_terms_reader(db, result, symbol, signal, target):
+    capture = _recorded_capture(db, result)
 
     def twse_report(path, params):
         return capture('twse', twse.TWSE + path, params)
@@ -170,9 +179,108 @@ def _entry_action_replay(db, scope, inside, signal, target, terms_for):
     return True
 
 
-def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed_v3):
-    if REVIEW_RULES_POLICY in (scope.get("review_rules_policy"), result.get("review_rules_policy")):
+def _v2_reduction_gap(result, event, symbol, start, end):
+    # Legacy reviews may retain only the action identity. Contradictory
+    # recorded terms cannot be repaired by collecting a missing month.
+    action = event.get("action") or {}
+    if (not isinstance(action, dict) or not isinstance(action.get("type"), str)
+            or action["type"] not in actions.REDUCTION_REASONS
+            or action.get("symbol", symbol) != symbol or action.get("effective_date") != event["effective_date"]
+            or not isinstance(action.get("halt_start"), str)
+            or not str(start) < action["halt_start"] < event["effective_date"] <= str(end)
+            or action["halt_start"] != event.get("start_date", action["halt_start"])):
         return False
+    fields = ("share_ratio", "cash_per_share", "previous_close")
+    reason = actions.REDUCTION_REASONS[action["type"]]
+    if reason == actions.LOSS_REDUCTION_HALT or any(k in action for k in fields):
+        if (not actions.valid_reduction_event(action, reason)
+                or number(action["cash_per_share"]) >= number(action["previous_close"])):
+            return False
+
+    # A snapshot may cover several clipped months, or only part of the first
+    # or last one. Require continuous coverage for each separate market report.
+    ranges = {path: [] for path in MARKET_PATHS}
+    for source in result.get("source_observations") or ():
+        try:
+            path, params = _official_query(source.get("source_url") or "")
+            if path in ranges and set(params) == {"response", "startDate", "endDate"}:
+                first, last = (date.fromisoformat(params[k]) for k in ("startDate", "endDate"))
+                ranges[path].append((first.toordinal(), last.toordinal()))
+        except (KeyError, TypeError, ValueError):
+            continue
+    for periods in ranges.values():
+        through = start.toordinal() - 1
+        for first, last in sorted(periods):
+            if first > through + 1:
+                break
+            through = max(through, last)
+        if through < end.toordinal():
+            return True
+    return False
+
+
+def _recorded_pure_distribution(db, scope, result):
+    """An anchor refusal can lack official_event_review. Reparse only its archived reports."""
+    from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
+
+    symbol = scope["symbol"]
+    code = symbol.split(".")[0]
+    signal, target = map(date.fromisoformat, (scope["signal_date"], scope["expected_target_date"]))
+    entry = signal + timedelta(days=1)
+    if scope.get("calendar_revision") and scope.get("as_of_date"):
+        calendar = load_calendar(db, start_date=signal, as_of_date=date.fromisoformat(scope["as_of_date"]))
+        if calendar is not None:
+            days = [d for d in calendar.sessions if signal <= d <= target]
+            if (len(days) < 2 or days[0] != signal or days[-1] != target
+                    or scope.get("window_days", len(days) - 1) != len(days) - 1
+                    or fingerprint(list(map(str, days))) != scope["calendar_revision"]):
+                return False
+            entry = days[1]
+    if entry > target:
+        return False
+
+    capture = _recorded_capture(db, result)
+    notices = []
+    if symbol.endswith(".TW"):
+        # A cached TWT49U snapshot can cover a wider range than this window.
+        for source in result.get("source_observations") or ():
+            url = source.get("source_url", "")
+            if not url.startswith(twse.TWSE + twse.EX_RIGHTS + "?"):
+                continue
+            path, params = _official_query(url)
+            if (set(params) != {"response", "startDate", "endDate"}
+                    or not params["startDate"] <= entry.strftime("%Y%m%d") <= params["endDate"]):
+                continue
+            raw, _ = capture("twse", twse.TWSE + path, params)
+            rows = twse._dated_rows(raw, params, "資料日期", ["權/息", "詳細資料"])
+            matching = [r for d, r in rows if d == entry and str(r["股票代號"]).strip() == code]
+            if len(matching) != 1 or str(matching[0]["詳細資料"]).strip() != f"{code},{entry:%Y%m%d}":
+                return False
+            notices.append(matching[0]["權/息"])
+    elif symbol.endswith(".TWO"):
+        period = (max(signal, entry.replace(day=1)), min(target, entry.replace(day=monthrange(entry.year, entry.month)[1])))
+        rows, _ = actions._tpex_events(lambda path, params: capture("tpex", TPEX + path, params),
+                                     actions.TPEX_DISTRIBUTIONS, period, code, "除權息日期", "代號", ["權/息"])
+        notices = [r["權/息"] for day, r in rows if day == entry]
+    if len(set(notices)) != 1 or notices[0] not in {"權", "除權"}:
+        return False
+    terms_for = _recorded_terms_reader(db, result, symbol, signal, target)
+    terms = terms_for({"notice": notices[0], "effective_date": str(entry)})
+    return bool(terms and terms["kind"] == "stock_distribution" and terms.get("cash_per_share", 0) == 0)
+
+
+def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed_v3, reviewed_v4=False):
+    history = (scope.get("review_rules_policy"), result.get("review_rules_policy"), scope.get("review_rules_policy_scheduled"))
+    if REVIEW_RULES_POLICY in history:
+        return False
+    if reviewed_v4 or V4_POLICY in history:
+        if (window.lane != "signal_close" or window.reason != "signal_price_anchor_mismatch"
+                or not result.get("source_observations")):
+            return False
+        try:
+            return _recorded_pure_distribution(db, scope, result)
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+            return False
     symbol = scope.get("symbol", "")
     if window.reason == "official_validation_price_missing":
         return symbol.endswith(".TWO") and window.lane in {"signal_close", "next_open"}
@@ -197,13 +305,16 @@ def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed
         inside = _review_window_events(outcome, signal, target, symbol)
         if not inside:
             continue
-        # A saved action review can retain the concrete source failure from
-        # its last collection even when the stored row kept the older reason.
-        if (window.lane == "signal_close" and symbol.endswith(".TW")
-                and result.get("collection_gap") == "validation_price_source_unavailable"
-                and any(e["family"] == "reduction" for e in inside)
-                and _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end)):
-            return True
+        if window.lane == "signal_close" and symbol.endswith(".TW"):
+            reduction = next((e for e in inside if e["family"] == "reduction"), None)
+            # Before empty TWT49U slices were accepted, v2 could skip the
+            # remaining reports in that month without recording collection_gap.
+            gap = result.get("collection_gap")
+            legacy_gap = (reduction and reviewed_v2 and not reviewed_v3 and gap is None
+                          and _v2_reduction_gap(result, reduction, symbol, start, end))
+            if (reduction and (gap == "validation_price_source_unavailable" or legacy_gap)
+                    and _recorded_settleable_action(db, result | {"after": [row]}, symbol, start, end)):
+                return True
         if window.lane == "next_open" and _entry_action_replay(db, scope, inside, start, end, terms_for):
             return True
         if not reviewed_v3 and _v3_action_replay(inside, symbol, window.lane, signal, target, terms_for):
@@ -309,9 +420,11 @@ def reopen_reviewed_action(db, window, now):
     waits = result.get('source_dependencies') or {}
     policies = (scope.get('review_rules_policy'), result.get('review_rules_policy'))
     history = (*policies, scope.get('review_rules_policy_scheduled'))
-    reviewed_v3 = V3_POLICY in history
+    reviewed_v4 = V4_POLICY in history
+    reviewed_v3 = reviewed_v4 or V3_POLICY in history
     reviewed_v2 = reviewed_v3 or PREVIOUS_REVIEW_RULES_POLICY in history
-    review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2, reviewed_v3=reviewed_v3)
+    review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2,
+                                            reviewed_v3=reviewed_v3, reviewed_v4=reviewed_v4)
     mixed_issue = (REVIEW_RULES_POLICY not in policies and not reviewed_v2
                    and window.reason == 'official_corporate_action_in_window'
                    and _mixed_issue_replay_due(db, scope, result))

@@ -1,5 +1,6 @@
 """Durable comparison checkpoints. Only a complete consistent inventory can be sealed."""
 from collections import Counter
+from time import monotonic
 
 from fastapi import HTTPException
 from sqlalchemy import case, select, update
@@ -8,6 +9,7 @@ from sqlalchemy.exc import DBAPIError
 from ai_stock_sentinel.db.models import RadarGapReport as Report, RadarGapReportPage as Page
 from ai_stock_sentinel.radar_gap_contract import baseline_digest, COMPARISON_VERSION
 from .gap_report_sources import source_pages
+from .jobs import has_runnable_validation_work
 from .readiness import _empty_inventory, _count_inventory, _finish_inventory, inventory_items
 from .forward_validation import FORWARD_VALIDATION_VERSION
 from .research_validation import RESEARCH_VALIDATION_VERSION
@@ -18,6 +20,8 @@ from .trading_calendar import load_calendar
 from .work_queue import database_now, insert
 
 PAGE_SIZE = 200
+MAX_BATCH_PAGES = 50
+BATCH_SECONDS = 8.0
 # Increment for changes to readiness or aggregation semantics without a domain version.
 REPORT_POLICY_VERSION = 1
 
@@ -199,7 +203,35 @@ def _merge(aggregate, part):
         flow['oldest_unresolved_target'] = min(dates, default=None)
 
 
-def _advance(db, key, expected_step, size):
+def _fill_pages(db, report, pages, size, hashes, max_pages, deadline):
+    """Return whether this snapshot is ready for the final source check."""
+    day = report.run_date
+    # Look ahead one row to detect the last batch without relying on autoflush.
+    # Single-page callers still seal on a separate request.
+    limit = max_pages + 1 if max_pages > 1 else 1
+    pending = db.scalars(pages.where(Page.summary.is_(None)).limit(limit)).all()
+    for page in pending[:max_pages]:
+        if deadline is not None and monotonic() >= deadline:
+            return False
+        subset, first = source_pages(db, day, size, ids=page.candidate_ids)
+        current = subset.get((page.signal_date, 0))
+        if current is None or current[0] != page.candidate_ids:
+            _sync(db, report, size)
+            return False
+        summary = _empty_inventory(day, None, hashes)
+        items = inventory_items(db, as_of_date=day, candidate_ids=page.candidate_ids,
+                                calendar_start=first, include_gap_revision=True)
+        _count_inventory(summary, items, day, 5, hashes, None)
+        if current[1] != page.revision:
+            _changed(report, page.signal_date, [k for k in current[1] if current[1][k] != page.revision.get(k)])
+        page.summary, page.revision = summary, current[1]
+    return len(pending) < limit and (deadline is None or monotonic() < deadline)
+
+
+def _advance(db, key, expected_step, size, max_pages=1, max_seconds=None, defer_if_runnable=False):
+    if max_pages > 1 and max_seconds is None:
+        max_seconds = BATCH_SECONDS
+    deadline = None if max_seconds is None else monotonic() + max_seconds
     report = db.scalar(select(Report).where(Report.id == key).with_for_update())
     if report is None:
         raise HTTPException(404, detail='gap_report_not_found')
@@ -207,6 +239,9 @@ def _advance(db, key, expected_step, size):
         return receipt(report)
     if report.state == 'superseded' or report.baseline['policy'] != _policy():
         raise HTTPException(409, detail='gap_report_policy_changed')
+    if (defer_if_runnable and report.state in ('new', 'pending') and report.step == expected_step
+            and has_runnable_validation_work(db, report.run_date, database_now(db))):
+        return receipt(report) | {'deferred': True}
     if report.state == 'new':
         _refresh_registration(db, report, size)
     if report.state in ('complete', 'reported'):
@@ -216,22 +251,8 @@ def _advance(db, key, expected_step, size):
         return receipt(report)
     day = report.run_date
     pages = select(Page).where(Page.report_id == key).order_by(Page.signal_date, Page.page_number)
-    page = db.scalar(pages.where(Page.summary.is_(None)).limit(1))
     hashes = set(report.baseline['hashes'])
-    if page is not None:
-        subset, first = source_pages(db, day, size, ids=page.candidate_ids)
-        current = subset.get((page.signal_date, 0))
-        if current is None or current[0] != page.candidate_ids:
-            _sync(db, report, size)
-        else:
-            summary = _empty_inventory(day, None, hashes)
-            items = inventory_items(db, as_of_date=day, candidate_ids=page.candidate_ids,
-                                    calendar_start=first, include_gap_revision=True)
-            _count_inventory(summary, items, day, 5, hashes, None)
-            if current[1] != page.revision:
-                _changed(report, page.signal_date, [k for k in current[1] if current[1][k] != page.revision.get(k)])
-            page.summary, page.revision = summary, current[1]
-    elif not _sync(db, report, size):
+    if _fill_pages(db, report, pages, size, hashes, max_pages, deadline) and not _sync(db, report, size):
         summary = _empty_inventory(day, None, hashes)
         for part in db.scalars(pages.with_only_columns(Page.summary)):
             _merge(summary, part)
@@ -243,14 +264,17 @@ def _advance(db, key, expected_step, size):
     return receipt(report)
 
 
-def advance(db, key, *, expected_step, page_size=None):
+def advance(db, key, *, expected_step, page_size=None, max_pages=1, max_seconds=None, defer_if_runnable=False):
+    if not 1 <= max_pages <= MAX_BATCH_PAGES:
+        raise ValueError('invalid_gap_report_page_limit')
     # Commit admission independently of page computation. A timed-out transaction
     # must rotate behind dates the runner never attempted.
     def mark_attempt():
         db.execute(update(Report).where(Report.id == key, Report.state.not_in(('delivered', 'reported')))
                    .values(updated_at=database_now(db)))
     report_transaction(db, mark_attempt, repeatable=False)
-    return report_transaction(db, lambda: _advance(db, key, expected_step, page_size or PAGE_SIZE))
+    return report_transaction(db, lambda: _advance(db, key, expected_step, page_size or PAGE_SIZE,
+                                                     max_pages, max_seconds, defer_if_runnable))
 
 
 def acknowledge(db, key, step):

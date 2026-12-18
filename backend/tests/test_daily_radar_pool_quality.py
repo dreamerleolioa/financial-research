@@ -80,9 +80,10 @@ def test_incomplete_rank_pool_and_mixed_benchmarks_block_comparisons():
 @pytest.mark.parametrize("valid, status", [(20, "complete"), (17, "partial"), (16, "insufficient")])
 def test_market_events_leave_the_denominator_and_data_gaps_gate_metrics(valid, status):
     events = ("stock_split_in_window", "stock_distribution_in_window", "cash_reduction_in_window",
-              "target_session_suspended", "trading_terminated_in_window")
+              "target_session_suspended", "trading_terminated_in_window", "cash_reduction_halt_in_window",
+              "loss_reduction_halt_in_window", "target_session_no_trade")
     anomalies = ("stale_candidate_price", "candidate_price_date_missing", "future_candidate_price")
-    members = [candidate(i) for i in range(25)]
+    members = [candidate(i) for i in range(20 + len(events))]
     shadow = candidate(100, selected=False)
     rows = [outcome(c, 2) for c in members[:valid]]
     for c, reason in zip(members[valid:20], anomalies):

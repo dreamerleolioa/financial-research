@@ -8,12 +8,13 @@ from math import isclose
 from statistics import median
 import re
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
 from ai_stock_sentinel.calibration.forward_validation import OHLC_PRICE_FIELDS, number
 from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
 from ai_stock_sentinel.daily_radar.signal_quote import capture_quote, archive_time
+from ai_stock_sentinel.daily_radar.trading_status import HISTORICAL_CMODE_UNAVAILABLE
 
 PRICE_EVIDENCE = "validation_price_evidence"
 VENDOR_UNAVAILABLE = "supplementary_vendor_unavailable"
@@ -22,6 +23,7 @@ RETRYABLE_PRICE_REASONS = frozenset({
     "adjustment_factor_unverified", "conflicting_price_records", "official_corporate_action_in_window",
     "official_validation_events_unverified", "official_validation_price_missing", "signal_price_anchor_mismatch",
     "official_suspension_report_unavailable", "validation_price_source_unavailable",
+    HISTORICAL_CMODE_UNAVAILABLE,
 })
 PRICE_REL_TOL = 1e-7
 PRICE_ABS_TOL = .005
@@ -55,6 +57,9 @@ class OfficialPriceEvidence:
     retryable_stock_dates: frozenset = frozenset()
     cash_issue_detail_payloads: Mapping = field(default_factory=dict)
     target_delisting: dict | None = None
+    no_trade_dates: Mapping[str, Mapping] = field(default_factory=dict)
+    no_trade_reports: Mapping[str, dict] = field(default_factory=dict)
+    cmode_historical_unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,10 @@ class AcceptedPrices:
     proof: dict = field(default_factory=dict)
     reason: str | None = None
     vendor_capture: dict | None = None
+
+    @property
+    def allowed_no_trade_dates(self):
+        return frozenset(date.fromisoformat(s["date"]) for s in self.proof.get("no_trade_sessions", ()))
 
     def with_proof(self, row):
         evidence = {PRICE_EVIDENCE: self.proof}
@@ -140,10 +149,22 @@ def _quotes_follow_calendar(official, dates):
                if dates[0] <= day <= dates[-1])
 
 
-def _window(rows, dates):
+def _has_report_identity(source):
+    return isinstance(source, Mapping) and isinstance(source.get("source_url"), str) and bool(source["source_url"].strip())
+
+
+def _window(rows, dates, *, no_trade_dates=None, partial_dates=(), required_dates=None):
     values = []
+    required = {dates[0], dates[-1], *(required_dates or ())} if dates else set()
     for day in dates:
         row = rows.get(day) or {}
+        if day in partial_dates:
+            return None
+        if no_trade_dates and day in no_trade_dates:
+            if (day in required or not _has_report_identity(no_trade_dates[day])
+                    or any(number(row.get(k)) is not None for k in OHLC_PRICE_FIELDS)):
+                return None
+            continue
         quote = _quote(row)
         if quote is None or row.get("date") != day or not row.get("price_source"):
             return None
@@ -151,6 +172,17 @@ def _window(rows, dates):
                        **({"official_price_report": _source_identity(row["official_price_report"])}
                           if row.get("official_price_report") else {})})
     return values
+
+
+def _stock_window(official, dates, *, next_open=False):
+    no_trade = getattr(official, "no_trade_dates", {})
+    skipped = set(dates).intersection(no_trade)
+    if skipped and any(e.get("start_date", e["effective_date"]) <= day <= e["effective_date"]
+                       for e in official.events or () for day in skipped):
+        return None
+    return _window(official.stock, dates, no_trade_dates=no_trade,
+                   partial_dates=getattr(official, "partial_stock_dates", ()),
+                   required_dates=dates[1:2] if next_open else ())
 
 
 def _provider_index(rows, dates):
@@ -205,7 +237,7 @@ def _event_evidence(official, dates):
 
 def _price_lock(candidate, basis, stock, benchmark, official, *, vendor=(), factors=(), rights_terms=(), vendor_benchmark=(), basis_evidence=None):
     source_versions = {row["price_source"] for row in [*stock, *benchmark]}
-    events, reports = _event_evidence(official, {row["date"] for row in stock[1:]})
+    events, reports = _event_evidence(official, {row["date"] for row in benchmark[1:]})
     local_receipt = next((r["source_capture"] for r in vendor
                           if (r.get("source_capture") or {}).get("source_operation") == "local-adjusted-history"), None)
     vendor_rows = [{"date": row["date"], **_quote(row), "price_source": row.get("price_source"),
@@ -220,6 +252,12 @@ def _price_lock(candidate, basis, stock, benchmark, official, *, vendor=(), fact
     }
     if basis_evidence:
         data["basis_evidence"] = basis_evidence
+    if len(stock) < len(benchmark):
+        active = {row["date"] for row in stock}
+        data["no_trade_sessions"] = [
+            {"date": day, "official_price_report": _source_identity(official.no_trade_dates[day])}
+            for bar in benchmark if (day := bar["date"]) not in active
+        ]
     if rights_terms:
         data["rights_terms"] = list(rights_terms)
         if basis == 'next_open':
@@ -287,10 +325,10 @@ def _rounded_dividend_evidence(event, dividend, previous_close, before, after, e
 
 def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor_evidence):
     dates = [str(day) for day in sessions]
-    adjusted = _provider_index(adjusted_rows, set(dates))
+    adjusted = _provider_index(adjusted_rows, set(dates).difference(getattr(official, "no_trade_dates", {})))
     if adjusted is None:
         return AcceptedPrices(reason="conflicting_price_records")
-    stock = _window(official.stock, dates)
+    stock = _stock_window(official, dates)
     benchmark = _window(official.benchmark, dates)
     if not stock or not benchmark:
         if _events_cover_window(official, dates[1:]) and _cash_dividends(official.events, set(dates[1:])) is None:
@@ -308,9 +346,10 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
                                      anchor_evidence=anchor_evidence)
                 or AcceptedPrices(reason="official_corporate_action_in_window",
                                   proof={"basis_evidence": anchor_evidence} if anchor_evidence else {}))
-    if 0 < len(adjusted) < len(dates) and set(adjusted) == set(dates[:len(adjusted)]):
+    active_dates = [row["date"] for row in stock]
+    if 0 < len(adjusted) < len(active_dates) and set(adjusted) == set(active_dates[:len(adjusted)]):
         return AcceptedPrices(reason="validation_price_source_unavailable")
-    source = [adjusted.get(day, {}) for day in dates]
+    source = [adjusted.get(day, {}) for day in active_dates]
     ratios = [_proportional_factor(row, raw) for row, raw in zip(source, stock, strict=True)]
     versions = {row["source_capture"].get("snapshot_sha256") for row in source if row.get("source_capture")}
     if (any(ratio is None for ratio in ratios) or len(versions) > 1
@@ -327,7 +366,7 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
     # Some adjusted-history feeds actually contain official raw quotes on every
     # session. A pure dividend with a matching official reference close can
     # then supply the adjustment independently of the observed vendor ratios.
-    prior_closes = dict(zip(dates[1:], (r["close"] for r in stock[:-1]), strict=True))
+    prior_closes = dict(zip(active_dates[1:], (r["close"] for r in stock[:-1]), strict=True))
     events = {e["effective_date"]: e for e in official.events if dates[0] < e["effective_date"] <= dates[-1]}
     covered_calendar = (bool(cash) and official.event_coverage is not None
                         and set(prior_closes).issubset(official.event_coverage)
@@ -343,7 +382,7 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
     )
     rounding = []
     for before, after, prev in zip(ratios[:-1], ratios[1:], stock[:-1], strict=True):
-        day = dates[len(factors)]
+        day = active_dates[len(factors)]
         dividend = cash.get(day, 0.0)
         if dividend >= prev["close"]:
             return AcceptedPrices(reason="adjustment_factor_unverified")
@@ -387,17 +426,16 @@ def accept_next_open_prices(candidate, sessions, vendor_rows, official):
     cash = _cash_dividends(official.events, set(dates[2:]))
     if cash is None:
         return AcceptedPrices(reason="official_corporate_action_in_window")
-    stock = _window(official.stock, dates)
+    stock = _stock_window(official, dates, next_open=True)
     benchmark = _window(official.benchmark, dates)
     if not stock or not benchmark:
         return AcceptedPrices(reason="official_validation_price_missing")
-    vendor = _provider_index(vendor_rows, set(dates))
+    vendor = _provider_index(vendor_rows, {r["date"] for r in stock})
     if vendor is None:
         return AcceptedPrices(reason="conflicting_price_records")
     # A provider's split-scaled series is supplementary. Where it supplies
     # candles, compare their shape before accepting the official original.
-    if any(day in vendor and _proportional_factor(vendor[day], row) is None
-           for day, row in zip(dates, stock, strict=True)):
+    if any(row["date"] in vendor and _proportional_factor(vendor[row["date"]], row) is None for row in stock):
         return AcceptedPrices(reason="conflicting_price_records")
     return _price_lock(candidate, "next_open", research_rows(stock, cash),
                        research_rows(benchmark, {}), official, vendor=vendor.values())
@@ -577,6 +615,8 @@ def verify_price_lock(row, *, symbol, basis):
                 raise ValueError('missing timezone')
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError('invalid_validation_price_lock') from exc
+    if "no_trade_sessions" in proof and ("reviewed_official_window_sha256" in proof or "reviewed_inputs_sha256" in proof):
+        raise ValueError("invalid_validation_price_lock")
     if "reviewed_official_window_sha256" in proof:
         if proof["reviewed_official_window_sha256"] != fingerprint(outcome.get("reviewed_official_window")):
             raise ValueError("invalid_validation_price_lock")
@@ -606,6 +646,26 @@ def verify_price_lock(row, *, symbol, basis):
                    for bar in [*stock, *benchmark])):
         raise ValueError("invalid_validation_price_lock")
     dates = [bar["date"] for bar in stock]
+    if "no_trade_sessions" in proof:
+        skipped = proof["no_trade_sessions"]
+        if (not isinstance(skipped, list) or not skipped or not dates
+                or any(not isinstance(s, Mapping) or not isinstance(s.get("date"), str)
+                       or not _has_report_identity(s.get("official_price_report")) for s in skipped)):
+            raise ValueError("invalid_validation_price_lock")
+        gaps = [s["date"] for s in skipped]
+        full = [bar["date"] for bar in benchmark]
+        try:
+            valid_dates = all(str(date.fromisoformat(day)) == day for day in full)
+        except ValueError:
+            valid_dates = False
+        if (not valid_dates or len(full) < 2 or dates != sorted(set(dates)) or gaps != sorted(set(gaps))
+                or not set(dates).isdisjoint(gaps) or sorted(dates + gaps) != full
+                or dates[0] != full[0] or dates[-1] != full[-1] or basis == "next_open" and full[1] not in dates
+                or any(_quote(bar) is None for bar in [*stock, *benchmark])
+                or not isinstance(proof.get("events", []), list)
+                or any(not isinstance(e, Mapping) or e.get("effective_date") in gaps for e in proof.get("events", ()))):
+            raise ValueError("invalid_validation_price_lock")
+        dates = full
     if (row["status"] != "validated" or len(dates) != row["window_days"] + 1
             or dates != sorted(set(dates)) or dates[0] != row["signal_date"] or dates[-1] != row["target_date"]
             or [bar["date"] for bar in benchmark] != dates):
@@ -764,7 +824,11 @@ class OfficialPriceCollector:
         partial_stock_dates = frozenset(str(day) for day in
             (start + timedelta(days=k) for k in range((end - start).days + 1))
             if partial_quote is not None and partial_quote(symbol, day))
+        read_no_trade = getattr(self.provider, "official_no_trade_evidence", None)
+        no_trade_dates, no_trade_reports = (read_no_trade(symbol, start_date=start, end_date=end)
+                                             if read_no_trade else ({}, {}))
         return OfficialPriceEvidence(stock, benchmark, events, tuple(sources), frozenset(event_coverage),
+                                     no_trade_dates=no_trade_dates, no_trade_reports=no_trade_reports,
                                      unavailable_dates=frozenset(unavailable), rights_terms=terms,
                                      unavailable_terms=frozenset(unavailable_terms), partial_stock_dates=partial_stock_dates,
                                      price_reports=getattr(self.provider, "twse_price_reports", {}),
@@ -785,7 +849,9 @@ class OfficialPriceCollector:
     def _for_target(self, symbol, signal_date, target, evidence):
         from ai_stock_sentinel.calibration.research_prices import ResearchSourceError
         from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
-        from ai_stock_sentinel.daily_radar.trading_status import collect_otc_delisting, collect_target_suspension
+        from ai_stock_sentinel.daily_radar.trading_status import (
+            HistoricalCmodeUnavailable, collect_otc_delisting, collect_target_suspension,
+        )
         from ai_stock_sentinel.daily_radar.work_queue import LostLease
 
         partial_price = getattr(self.provider, "has_partial_official_price", None)
@@ -806,6 +872,12 @@ class OfficialPriceCollector:
             return replace(evidence, target_suspension=collect_target_suspension(self.provider, symbol, target))
         except LostLease:
             raise
+        except HistoricalCmodeUnavailable:
+            # A partial candle or failed price request is not evidence of an absent trading row.
+            if (str(target) in evidence.partial_stock_dates or str(target) in evidence.unavailable_dates
+                    or evidence.suspension_error):
+                return evidence
+            return replace(evidence, cmode_historical_unavailable=True)
         except (SourceDependencyBusy, ResearchSourceError) as exc:
             return replace(evidence, suspension_error=str(exc))
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:

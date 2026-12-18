@@ -14,6 +14,7 @@ PARTIAL_COVERAGE_MIN_PERCENT = 85
 EXCLUDED_MARKET_EVENT_REASONS = frozenset({
     "stock_split_in_window", "stock_distribution_in_window", "cash_reduction_in_window",
     "target_session_suspended", "trading_terminated_in_window",
+    "cash_reduction_halt_in_window", "loss_reduction_halt_in_window", "target_session_no_trade",
 })
 POOL_GROUPS = ("selected", "top_3", "top_5", "comparable_shadow")
 STRATEGY_FIELDS = ("scoring_version", "rule_version", "config_version", "selection_version")

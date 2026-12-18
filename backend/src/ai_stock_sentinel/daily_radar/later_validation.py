@@ -31,9 +31,10 @@ def _check_archived_returns(candidate, row, proof, basis):
                 or sorted(str(day) for day in sessions) != [row['signal_date'], *days]
                 or sorted(bar['date'] for bar in stock) != days):
             raise ValueError('reviewed_calculation_window_mismatch')
+    skipped = {date.fromisoformat(s['date']) for s in proof.get('no_trade_sessions', ())}
     args = dict(price_series=stock, benchmark_prices=benchmark, window_days=row['window_days'],
         as_of_date=date.fromisoformat(row['evaluation_as_of_date']), benchmark_symbol=row['benchmark_symbol'],
-        trading_calendar=sessions)
+        trading_calendar=sessions, allowed_no_trade_dates=skipped)
     if basis == 'next_open':
         computed = evaluate_research_window(candidate, **args, validate_signal_session=True)
     else:
@@ -43,7 +44,7 @@ def _check_archived_returns(candidate, row, proof, basis):
         from ai_stock_sentinel.daily_radar.readiness import _needs_diagnostic
         if _needs_diagnostic(candidate):
             diagnostic = evaluate_observation(candidate, price_series=stock, benchmark_prices=benchmark,
-                window_days=row['window_days'], as_of_date=args['as_of_date'])
+                window_days=row['window_days'], as_of_date=args['as_of_date'], allowed_no_trade_dates=skipped)
             saved = payload.get('observation_diagnostic') or {}
             if any(saved.get(key) != diagnostic[key] for key in ('status', 'confirmation_date', 'invalidation_date',
                     'lead_trading_days', 'waiting_end_date', 'waiting_max_adverse_excursion_pct')):
@@ -89,7 +90,8 @@ def later_results(db, candidates, *, versions, windows, cutoff, lock=False):
                 verify_price_lock(row, symbol=proof['symbol'], basis=basis)
                 row['price_lock_symbol'] = proof['symbol']
                 if isinstance(proof.get('stock'), list):
-                    row['price_lock_days'] = [bar['date'] for bar in proof['stock']]
+                    bars = proof['benchmark'] if 'no_trade_sessions' in proof else proof['stock']
+                    row['price_lock_days'] = [bar['date'] for bar in bars]
             if row['status'] == 'validated' and (proof or 'reviewed_official_window' in payload):
                 _check_archived_returns(by_id[row['candidate_id']], row, proof or {}, basis)
         except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError):

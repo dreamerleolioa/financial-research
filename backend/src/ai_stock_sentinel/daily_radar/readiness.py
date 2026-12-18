@@ -29,8 +29,10 @@ from ai_stock_sentinel.daily_radar.research_validation import (
 )
 from ai_stock_sentinel.daily_radar.trading_calendar import CalendarEvidenceIndex, load_calendar, stored_calendars
 from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+from ai_stock_sentinel.daily_radar.trading_status import HISTORICAL_CMODE_UNAVAILABLE, NO_TRADE_REASON
 from ai_stock_sentinel.daily_radar.validation_inputs import (
-    validation_candidate_revision, validation_inputs_match, UNVERIFIED,
+    has_prior_observation, observation_origin_only_drift, validation_candidate_revision, validation_inputs_match,
+    ORIGIN_SHIFTED, UNVERIFIED,
 )
 from ai_stock_sentinel.db.models import DailyRadarRun, DailyRadarCandidate, RadarInputManifest
 from ai_stock_sentinel.radar_gap_contract import digest, validation_gap_key
@@ -38,14 +40,16 @@ from ai_stock_sentinel.radar_gap_contract import digest, validation_gap_key
 
 def recovery_action(reason):
     """Stable classes consumed by reports and the durable executor."""
+    if reason == NO_TRADE_REASON:
+        return None
     if reason in {"conflicting_price_records", "adjusted_history_changed", "price_basis_mismatch",
                   "research_basis_mismatch", "terminal_evidence_unverified", "calendar_evidence_conflict",
                   "signal_price_anchor_mismatch", "adjustment_factor_unverified", "official_corporate_action_in_window",
-                  'calendar_window_unverified', 'newer_validation_result_preserved', UNVERIFIED}:
+                  'calendar_window_unverified', 'newer_validation_result_preserved', HISTORICAL_CMODE_UNAVAILABLE, UNVERIFIED}:
         return "needs_review"
     if reason in {"research_recovery_budget_exhausted", "budget_exhausted", "validation_result_locked"}:
         return "resume"
-    if reason in {"missing_observation_diagnostic", "observation_diagnostic_incomplete"}:
+    if reason in {"missing_observation_diagnostic", "observation_diagnostic_incomplete", ORIGIN_SHIFTED}:
         return "repair_diagnostic"
     if reason in {"official_calendar_unavailable", "calendar_window_mismatch", "non_trading_signal_date"}:
         return "repair_calendar"
@@ -57,7 +61,7 @@ def recovery_action(reason):
 def _needs_diagnostic(candidate):
     origin = candidate.get("observation_origin") or {}
     return (candidate.get("selection_status") == "selected"
-            and origin.get("candidate_id") == candidate["candidate_id"])
+            and origin.get("candidate_id") == candidate["candidate_id"] and not has_prior_observation(candidate))
 
 
 def classify_window(candidate, row, *, basis, window, as_of_date, calendar, require_window=True):
@@ -76,7 +80,14 @@ def classify_window(candidate, row, *, basis, window, as_of_date, calendar, requ
     elif row is None:
         state, reason = "missing_outcome", "validation_outcome_missing"
     elif not validation_inputs_match(candidate, row):
-        state, reason = 'input_unverified', UNVERIFIED
+        if (basis == 'signal_close' and row.get('validation_version') == FORWARD_VALIDATION_VERSION
+                and observation_origin_only_drift(candidate, row)):
+            if row.get('target_date') != str(target):
+                state, reason = 'invalid_window', 'calendar_window_mismatch'
+            else:
+                state, reason = 'missing_diagnostic', ORIGIN_SHIFTED
+        else:
+            state, reason = 'input_unverified', UNVERIFIED
     elif row["status"] == "skipped":
         reason = row["skip_reason"] or "validation_not_available"
         terminal = (reason in RESEARCH_TERMINAL_REASONS if basis == "next_open"
@@ -104,7 +115,8 @@ def classify_window(candidate, row, *, basis, window, as_of_date, calendar, requ
         elif (diagnostic.get("status") not in EVENT_STATUSES | {"already_broken_out", "already_invalidated"}
               or diagnostic.get("missing_reason")):
             state, reason = "missing_diagnostic", "observation_diagnostic_incomplete"
-    if require_window and state == 'validated' and target is not None:
+    check_window = state == 'validated' or (state == 'missing_diagnostic' and reason == ORIGIN_SHIFTED)
+    if require_window and check_window and target is not None:
         from ai_stock_sentinel.daily_radar.window_identity import window_error
         if error := window_error(row, signal=signal, sessions=future[:window], basis=basis):
             state, reason = 'invalid_window', error
@@ -141,7 +153,7 @@ def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=Non
             or (c["selection_status"] == "shadow" and c["shadow_cohort"] == "comparable")]
         saved = {(r["candidate_id"], r["window_days"]): r for r in persisted_forward_validation_outcomes(
             session, active, windows=DAILY_RADAR_VALIDATION_WINDOWS,
-            as_of_date=as_of_date, validation_version=version, evaluated_by_cutoff=True)}
+            as_of_date=as_of_date, validation_version=version, evaluated_by_cutoff=True, preserve_origin_drift=True)}
         for candidate in active:
             signal = date.fromisoformat(candidate["record_date"])
             for window in DAILY_RADAR_VALIDATION_WINDOWS:
@@ -267,14 +279,14 @@ def _finish_inventory(reports, calendar, as_of_date):
 VALIDATION_AUDIT_CANDIDATES = 200
 
 
-def read_validation_page(db, job, scope, now):
+def read_validation_page(db, job, scope, now, *, snapshot_revision=None):
     """Accumulate one ordered page in the caller's consistent snapshot."""
     from ai_stock_sentinel.daily_radar.planning_inventory import audit_candidate_page, audit_revision
 
     day = job.run_date
     after = scope.get('window_due_after')
     progress = scope.get('closing_audit') or {}
-    revision = audit_revision(db, day)
+    revision = snapshot_revision or audit_revision(db, day)
     if progress.get('reuse') and scope.get('closing_revision') == revision:
         progress.update(revision=revision, first=scope['closing_calendar_start'], final=scope['audit'], ready=True)
         return

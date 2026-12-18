@@ -20,7 +20,7 @@ def _digest(db, query, columns, order):
         return db.scalar(select(func.md5(func.string_agg(rows.c.digest,
             aggregate_order_by(literal(''), rows.c.ordering)))))
     digest = sha256()
-    for row in db.execute(query.order_by(order).execution_options(yield_per=128)):
+    for row in db.execute(query.with_only_columns(*columns).order_by(order).execution_options(yield_per=128)):
         values = [v.isoformat() if isinstance(v, (date, datetime)) else v for v in row]
         digest.update(canonical_json(values).encode())
         digest.update(b'\n')
@@ -84,7 +84,7 @@ def candidate_page(db, *, start_date, as_of_date, after, limit, include_dates=No
 
 def _audit_candidates(day):
     runs = _planning_runs(day, start_date=day - timedelta(days=364))
-    return select(DailyRadarCandidate.id, DailyRadarRun.run_date).join(DailyRadarRun,
+    return select(DailyRadarCandidate.id, DailyRadarRun.run_date).select_from(DailyRadarCandidate).join(DailyRadarRun,
         DailyRadarCandidate.run_id == DailyRadarRun.id).where(DailyRadarCandidate.run_id.in_(runs),
         taiwan_stock_symbol_predicate(DailyRadarCandidate.symbol))
 
@@ -105,15 +105,20 @@ def _audit_results(day):
     from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
     from ai_stock_sentinel.daily_radar.research_validation import RESEARCH_VALIDATION_VERSION
     result = DailyRadarForwardValidationResult
-    return select(result.id).where(
-        result.candidate_id.in_(_audit_candidates(day).with_only_columns(DailyRadarCandidate.id)),
+    query = _audit_candidates(day).join(result, result.candidate_id == DailyRadarCandidate.id)
+    return query.with_only_columns(result.id).where(
         result.window_days.in_(DAILY_RADAR_VALIDATION_WINDOWS),
         result.validation_version.in_((FORWARD_VALIDATION_VERSION, RESEARCH_VALIDATION_VERSION)))
 
 
+def _mature_windows(sessions):
+    from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_VALIDATION_WINDOWS
+    return [and_(DailyRadarForwardValidationResult.window_days == w, DailyRadarRun.run_date <= sessions[-w-1])
+            for w in DAILY_RADAR_VALIDATION_WINDOWS if len(sessions) > w]
+
+
 def later_evidence_available(db, day, first):
     """A locked later row matters only if the inventory can use it at this cutoff."""
-    from ai_stock_sentinel.daily_radar.constants import DAILY_RADAR_VALIDATION_WINDOWS
     from ai_stock_sentinel.daily_radar.forward_validation import FORWARD_VALIDATION_VERSION
     from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
 
@@ -124,12 +129,10 @@ def later_evidence_available(db, day, first):
         return True
     sessions = [d for d in calendar.sessions if d <= day]
     result, candidate = DailyRadarForwardValidationResult, DailyRadarCandidate
-    mature = [and_(result.window_days == w, DailyRadarRun.run_date <= sessions[-w-1])
-              for w in DAILY_RADAR_VALIDATION_WINDOWS if len(sessions) > w]
+    mature = _mature_windows(sessions)
     if not mature:
         return True
-    later = _audit_results(day).join(candidate, candidate.id == result.candidate_id).join(
-        DailyRadarRun, DailyRadarRun.id == candidate.run_id).where(result.evaluation_as_of_date > day,
+    later = _audit_results(day).where(result.evaluation_as_of_date > day,
         DailyRadarRun.run_date.in_(sessions), or_(*mature),
         or_(result.validation_version == FORWARD_VALIDATION_VERSION, candidate.selection_status == 'selected',
             and_(candidate.selection_status == 'shadow', candidate.shadow_cohort == 'comparable')))
@@ -140,16 +143,24 @@ def later_evidence_available(db, day, first):
 
 
 def audit_revision(db, day):
-    from ai_stock_sentinel.daily_radar.trading_calendar import stored_calendar_evidence
+    from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar, stored_calendar_evidence
 
     result, relevant = DailyRadarForwardValidationResult, _audit_results(day)
+    first = db.scalar(_audit_candidates(day).with_only_columns(func.min(DailyRadarRun.run_date)))
+    calendar = load_calendar(db, start_date=first or day, as_of_date=day)
+    if calendar is not None and calendar.through >= day:
+        # Only a proven trading session can exclude an immature later result.
+        # Apply the same cutoff to the row digest and the latest calendar source.
+        sessions = [d for d in calendar.sessions if d <= day]
+        relevant = relevant.where(or_(result.evaluation_as_of_date <= day,
+            DailyRadarRun.run_date.not_in(sessions), *_mature_windows(sessions)))
     # xmin detects direct SQL result repairs without reading archived price payloads.
     if db.get_bind().dialect.name == 'postgresql':
-        columns = [result.id, cast(literal_column('xmin'), Text)]
+        columns = [result.id, cast(literal_column(f'{result.__tablename__}.xmin'), Text)]
     else:
         columns = list(result.__table__.columns)
     latest = db.scalar(relevant.with_only_columns(func.max(result.evaluation_as_of_date)))
     calendars = stored_calendar_evidence(db, as_of_date=max(day, latest or day))
-    return fingerprint({'version': 1, 'inputs': inventory_input_revision(db, as_of_date=day),
+    return fingerprint({'version': 2, 'inputs': inventory_input_revision(db, as_of_date=day),
                         'results': _digest(db, relevant, columns, result.id),
                         'calendars': sorted((str(source), fingerprint(c.payload())) for source, c in calendars)})

@@ -1,7 +1,10 @@
 """Replay public 2026-11-04 OHLC, action reports and Yahoo chart data."""
 import json
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 from sqlalchemy import select
@@ -30,6 +33,295 @@ CASES = [
 def _iso_roc(value):
     y, m, d = value.split("/")
     return str(date(int(y) + 1911, int(m), int(d)))
+
+
+def loss_reduction_case(symbol):
+    """Synthetic prices and exchange reports for the November and December halts."""
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_radar_price_acceptance import CANDIDATE, bar
+
+    code, market = symbol.split(".")
+    listed = market == "TW"
+    if listed:
+        days = [date(2026, 12, d) for d in (9, 10, 11, 14, 15, 16, 17, 18, 21)]
+        resume, halt = "115/12/21", "115/12/11"
+    else:
+        days = [date(2026, 11, d) for d in (3, 4, 5, 6, 9, 10, 11, 12, 13, 16)]
+        resume, halt = "115/11/16", "115/11/05"
+
+    def report(fields, *rows):
+        return {"stat": "OK", "fields": fields.split(), "data": list(rows)}
+
+    if listed:
+        reports = {
+            "TWT49U": report("資料日期 股票代號 除權息前收盤價 權/息 詳細資料 權值+息值"),
+            "TWTB8U": report("恢復買賣日期 股票代號"),
+            "TWTAUU": report("恢復買賣日期 股票代號 停止買賣前收盤價格 減資原因 詳細資料 恢復買賣參考價",
+                             [resume, code, "100", "彌補虧損", f"{code},20261209", "125"]),
+            "TWTAVUDetail": report(
+                "股票代號： 停止買賣日期： 每壹仟股換發新股票： 每股退還股款： 原股每股配發現金股利： "
+                "減資並(有償)現金增資： 每股認購金額： 按股東持股比例每千股認購：",
+                [code, halt, "800 股", "0.000000 元/股", "0 元/股", "0 股", "0 元/股", "0 股"]),
+        }
+    else:
+        cells = {"股票代號/股票名稱:": code + "/測試", "恢復買賣日期:": resume, "停止買賣日期:": halt,
+                 "每壹仟股換發新股票:": "800 股", "每股退還股款:": "0.00000000 元/股",
+                 "現金增資總股數:": "NA", "現金增資認購價:": "NA", "現金增資配股率:": "NA"}
+        html = "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in cells.items())
+        reports = {
+            "exDailyQ": report("除權息日期 代號 除權息前收盤價 權/息 現金股利 每仟股無償配股 "
+                               "現金增資股數 現金增資認購價 按持股比例仟股認購"),
+            "revivt": report("恢復買賣日期 股票代號 最後交易日之收盤價格 減資原因 詳細資料 減資恢復買賣開始日參考價格",
+                             [resume, code, "100", "彌補虧損", html, "125"]),
+        }
+
+    def receipt(path, params, raw):
+        host = "www.tpex.org.tw" if path.startswith("/www/") else "www.twse.com.tw"
+        return {"source_url": f"https://{host}{path}?{urlencode(params)}", "snapshot_sha256": fingerprint(raw),
+                "captured_at": "2026-12-21T10:00:00Z"}
+
+    def capture(path, params):
+        name = path.rsplit("/", 1)[-1]
+        raw = reports[name]
+        if "startDate" in params:
+            start, end = (params[k].replace("/", "") for k in ("startDate", "endDate"))
+            if not start <= days[-1].strftime("%Y%m%d") <= end:
+                raw = raw | {"data": []}
+            raw = (raw | {"strDate": start, "endDate": end} if listed else
+                   {"stat": "ok", "date": f"{start}~{end}", "tables": [raw | {"totalCount": len(raw["data"])}]})
+        return raw, receipt(path, params, raw)
+
+    month = days[0].strftime("%Y%m01")
+    index_source = receipt("/indicesReport/MI_5MINS_HIST", {"date": month}, month)
+    stock_source = (receipt("/exchangeReport/STOCK_DAY", {"date": month, "stockNo": code}, code) if listed else
+                    receipt("/www/zh-tw/afterTrading/tradingStock", {"date": days[0].strftime("%Y/%m/01"), "code": code}, code))
+    index = [bar(d, 20000, "twse_index_history") | {"official_price_report": index_source} for d in days]
+    stock = [bar(d, 125 if d == days[-1] else 100, "twse_stock_day" if listed else "tpex_trading_stock")
+             | {"official_price_report": stock_source} for d in (*days[:2], days[-1])]
+
+    def history(ticker, *, start_date, end_date, max_rows=None):
+        rows = index if ticker == "TAIEX" else stock
+        return [r for r in rows if str(start_date) <= r["date"] <= str(end_date)][:max_rows]
+
+    vendor = {"volume": 1000, "dividends": 0, "stock_splits": 0, "price_source": "yfinance"}
+    yahoo = [bar(d, 125) | vendor for d in (*days[:2], days[-1])]
+    yahoo[-1]["stock_splits"] = 0.8
+    benchmark = [r | vendor for r in index]
+    def fetch(symbols, *, start_date, end_date):
+        return {s: [r for r in (benchmark if s == "TAIEX" else yahoo)
+                    if str(start_date) <= r["date"] <= str(end_date)] for s in symbols}
+
+    provider = SimpleNamespace(official_research_history=history, capture_twse_report=capture,
+                               capture_tpex_report=capture, fetch=fetch, diagnostics=[])
+    candidate = dict(CANDIDATE, symbol=symbol, record_date=str(days[0]), data_dates={"ohlcv": str(days[0])})
+    return SimpleNamespace(candidate=candidate, days=days, yahoo=yahoo, benchmark=benchmark, reports=reports,
+                           provider=provider, calendar=SimpleNamespace(sessions=days, through=days[-1]))
+
+
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+def test_loss_reduction_next_open_settles_and_replays(symbol):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+
+    case = loss_reduction_case(symbol)
+    days = case.days
+    official = OfficialPriceCollector(case.provider, return_basis="next_open").collect(symbol, days[0], days[-1])
+    assert not official.unavailable_dates
+    row = research_validation._evaluate_locked_next_open(
+        case.candidate, days, yahoo=case.yahoo, benchmark=case.benchmark, official=official,
+        provider=case.provider, as_of_date=days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    assert (row["status"], row["skip_reason"]) == ("skipped", "loss_reduction_halt_in_window")
+    assert row["skip_reason"] in research_validation.RESEARCH_TERMINAL_REASONS
+    proof = row["outcome"][actions.PROVENANCE_KEY]
+    assert proof["event"] == official.events[0]["action"]
+    assert proof["event"]["type"] == "loss_reduction" and proof["event"]["cash_per_share"] == 0
+    assert proof["halt_dates"] == list(map(str, days[2:-1]))
+    assert proof["yahoo_adjusted_dates"] == [str(days[1])]
+
+    def matches(result):
+        return terminal_evidence_matches(case.candidate, result, basis="next_open", sessions=days[1:], as_of_date=days[-1])
+
+    assert matches(row)
+    for key, value in (("type", "cash_reduction"), ("cash_per_share", 0.01), ("share_ratio", 1),
+                       ("previous_close", 90), ("halt_start", str(days[0]))):
+        changed = deepcopy(row)
+        changed["outcome"][actions.PROVENANCE_KEY]["event"][key] = value
+        assert not matches(changed)
+    assert not matches(row | {"skip_reason": actions.CASH_REDUCTION_HALT})
+    changed = [official.events[0] | {"action": proof["event"] | {"cash_per_share": 1}}]
+    assert not research_validation._recovery_matches_official_events(row, changed, days)
+    without_terms = [{k: v for k, v in official.events[0].items() if k != "action"}]
+    assert not research_validation._recovery_matches_official_events(row, without_terms, days)
+    case.yahoo[-1]["dividends"] = 0.01
+    with pytest.raises(ValueError, match="provider_event_mismatch"):
+        actions.prove_window(symbol, days[0], len(days) - 1, days[-1], yahoo_rows=case.yahoo,
+                             benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+
+
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+def test_loss_reduction_requires_a_resumption_quote_on_every_path(symbol):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar import signal_action_evidence, trading_status
+    from ai_stock_sentinel.daily_radar.official_adjusted_bars import collect_official_corporate_actions_archive
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from test_official_adjusted_bars import _getter
+
+    case = loss_reduction_case(symbol)
+    days, market = case.days, symbol.split(".")[1]
+    report = case.reports["TWTAUU" if market == "TW" else "revivt"]
+    report["fields"].pop()
+    report["data"][0].pop()
+    assert set(report["fields"]).isdisjoint(actions.RESUMPTION_PRICE_FIELDS)
+    with pytest.raises(ValueError, match="invalid_resumption_price"):
+        actions.prove_window(symbol, days[0], len(days) - 1, days[-1], yahoo_rows=case.yahoo,
+                             benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+    with pytest.raises(ValueError, match="invalid_resumption_price"):
+        trading_status._parse_suspension(case.provider, symbol, days[2])
+    official = OfficialPriceCollector(case.provider).collect(symbol, days[0], days[-1])
+    assert not official.events and str(days[-1]) in official.unavailable_dates
+    assert signal_action_evidence.classify_action(case.candidate, days, official) is None
+    row = research_validation._evaluate_locked_next_open(
+        case.candidate, days, yahoo=case.yahoo, benchmark=case.benchmark, official=official,
+        provider=case.provider, as_of_date=days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    assert row["status"] == "skipped" and row["skip_reason"] not in research_validation.RESEARCH_TERMINAL_REASONS
+    batch = collect_official_corporate_actions_archive(days[-1], markets=[market], request_get=_getter(case.reports))
+    event, = batch.archives[market].events_by_symbol[symbol]
+    assert event["status"] == "unsupported" and "price_factor" not in event
+
+
+def otc_halt_case(defect=None):
+    """Use the actual monthly report parser for both the stock and the index."""
+    case = loss_reduction_case("4534.TWO")
+    index, stock = [], []
+    for day in case.days:
+        label = f"115/{day:%m/%d}"
+        index.append([label, *([20000] * 4)])
+        if day in case.days[2:-1]:
+            stock.append([label, "0", "--", "--", "--", "--"])
+        else:
+            stock.append([label, "1000", *([125 if day == case.days[-1] else 100] * 4)])
+    if defect == "partial":
+        stock[2][2] = "100"
+    elif defect == "volume":
+        stock[2][1] = "1"
+    elif defect == "duplicate":
+        stock.append([stock[0][0], "0", "--", "--", "--", "--"])
+    elif defect == "wrong_month":
+        stock[2][0] = "115/10/05"
+    case.reports["MI_5MINS_HIST"] = {
+        "stat": "OK", "date": "20261101", "fields": ["日期", "開盤指數", "最高指數", "最低指數", "收盤指數"],
+        "data": index,
+    }
+    case.reports["tradingStock"] = {
+        "stat": "ok", "date": "20261101", "code": "4534",
+        "tables": [{"fields": ["日 期", "成交張數", "開盤", "最高", "最低", "收盤"],
+                    "data": stock, "totalCount": len(stock)}],
+    }
+    provider = RecoveringResearchPriceProvider()
+    provider.capture_twse_report = case.provider.capture_twse_report
+    provider.capture_tpex_report = case.provider.capture_tpex_report
+    provider.fetch = case.provider.fetch
+    case.provider = provider
+    return case
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "wrong_month"])
+def test_otc_placeholder_dates_are_checked_before_filtering(defect):
+    case = otc_halt_case(defect)
+    with pytest.raises(ValueError, match="official_research_row_dates_invalid"):
+        case.provider.official_research_history("4534.TWO", start_date=case.days[0], end_date=case.days[-1])
+    assert case.provider.official_no_trade_evidence(
+        "4534.TWO", start_date=case.days[0], end_date=case.days[-1]) == ({}, {})
+
+
+@pytest.mark.parametrize("defect", [None, "partial", "volume"])
+@pytest.mark.parametrize("basis", ["signal_close", "next_open"])
+def test_otc_loss_halt_accepts_only_confirmed_no_trade_placeholders(basis, defect):
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar import signal_action_evidence as signal
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
+
+    case = otc_halt_case(defect)
+    symbol, days = case.candidate["symbol"], case.days
+    official = OfficialPriceCollector(case.provider, return_basis=basis).collect(symbol, days[0], days[-1])
+    halted = set(map(str, days[2:-1]))
+    damaged = {str(days[2])} if defect else set()
+    assert not official.unavailable_dates
+    assert set(official.no_trade_dates) == halted - damaged
+    assert set(official.stock) & halted == damaged
+    assert official.partial_stock_dates == damaged
+    if basis == "signal_close":
+        classified = signal.classify_action(case.candidate, days, official)
+        if defect:
+            assert classified is None
+        else:
+            reason, proof = classified
+            assert reason == "loss_reduction_halt_in_window"
+            assert signal.matches(proof, reason, symbol, list(map(str, days)))
+        return
+
+    def prove():
+        return actions.prove_window(symbol, days[0], len(days) - 1, days[-1], yahoo_rows=case.yahoo,
+                                    benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+
+    if defect:
+        with pytest.raises(ValueError, match="invalid_price_row"):
+            prove()
+    else:
+        assert prove()[0] == "loss_reduction_halt_in_window"
+    row = research_validation._evaluate_locked_next_open(
+        case.candidate, days, yahoo=case.yahoo, benchmark=case.benchmark, official=official,
+        provider=case.provider, as_of_date=days[-1], benchmark_symbol="TAIEX", calendar=case.calendar)
+    assert row["status"] == "skipped"
+    if defect:
+        assert row["skip_reason"] not in research_validation.RESEARCH_TERMINAL_REASONS
+    else:
+        assert row["skip_reason"] == "loss_reduction_halt_in_window"
+        assert terminal_evidence_matches(case.candidate, row, basis=basis, sessions=days[1:], as_of_date=days[-1])
+
+
+def test_loss_reduction_precision_requires_a_split_only_chart_and_zero_vendor_cash():
+    from ai_stock_sentinel.calibration import official_corporate_actions as actions
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_radar_reduction_precision import chart
+
+    symbol = "4534.TWO"
+    case = loss_reduction_case(symbol)
+    notice = case.reports["revivt"]["data"][0]
+    notice[4] = notice[4].replace("800 股", "542.04915120 股")
+    ratio = .5420491512
+    notice[5] = str(round(100 / ratio, 2))
+    for bar in case.yahoo[:-1]:
+        bar.update(dict.fromkeys(("open", "high", "low", "close"), 100 / ratio))
+    case.yahoo[-1]["stock_splits"] = 0
+    case.yahoo.insert(2, {"date": "2026-11-05", "volume": 0, "stock_splits": .54204913, "dividends": 0})
+    raw = chart()
+    record = raw["chart"]["result"][0]
+    record["meta"]["symbol"] = symbol
+    refund = record["events"].pop("dividends")
+    # A caller without an explicit loss reduction must still prove a positive refund.
+    assert actions.reduction_precision(raw, symbol, case.days[2], "542.04915120", .54204913, 0) is None
+
+    def capture(ticker, day):
+        assert ticker == symbol and day == case.days[2]
+        return raw, {"source_url": f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+                     "?period1=1793808000&period2=1793894400&interval=1d&events=div%2Csplits",
+                     "captured_at": "2026-11-19T01:00:00Z", "snapshot_sha256": fingerprint(raw)}
+
+    def prove():
+        return actions.prove_window(symbol, case.days[0], len(case.days) - 1, case.days[-1], yahoo_rows=case.yahoo,
+                                    benchmark_rows=case.benchmark, marked_rows=[], provider=case.provider)
+
+    case.provider.capture_split_day = capture
+    reason, proof = prove()
+    assert proof["evidence_version"] == actions.REDUCTION_PRECISION_VERSION
+    assert actions.valid_precision_version(proof, proof["event"], reason)
+    assert not actions.valid_precision_version(proof, proof["event"], actions.CASH_REDUCTION_HALT)
+    record["events"]["dividends"] = refund
+    with pytest.raises(ValueError, match="provider_event_mismatch"):
+        prove()
 
 
 @pytest.fixture

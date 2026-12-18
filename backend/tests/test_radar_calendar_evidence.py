@@ -1,7 +1,7 @@
 from datetime import date
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, text
 
 from ai_stock_sentinel.calibration.research_prices import RecoveringResearchPriceProvider
 from ai_stock_sentinel.daily_radar.trading_calendar import (
@@ -122,11 +122,99 @@ def test_old_calendar_work_is_replaced_without_blocking_new_evidence(db):
     assert active[0].scope['calendar_version'] == 'twse-session-calendar-v2'
 
 
+def prepared_run(day, statuses):
+    return DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=[], universe=[],
+        symbol_count=0, step_statuses=statuses)
+
+
+@pytest.fixture
+def calendar_locks(db, monkeypatch):
+    locks = []
+    # SQLite drops FOR UPDATE when compiling SQL. Observe the statement before
+    # compilation and stand in for PostgreSQL's advisory lock with a local function.
+    def observe(state):
+        if 'FOR UPDATE' in str(state.statement):
+            locks.append('FOR UPDATE')
+    db.connection().connection.driver_connection.create_function(
+        'pg_advisory_xact_lock', 1, lambda key: locks.append(key))
+    monkeypatch.setattr(db.get_bind().dialect, 'name', 'postgresql')
+    event.listen(db, 'do_orm_execute', observe)
+    try:
+        yield locks
+    finally:
+        event.remove(db, 'do_orm_execute', observe)
+
+
+@pytest.mark.parametrize('start', [date(2026, 9, 1), date(2026, 9, 16)])
+def test_covered_calendar_skips_both_locks_and_preserves_checkpoint(db, calendar_locks, start):
+    requested = calendar()
+    statuses = {CALENDAR_STEP: calendar(start, requested.through).payload()}
+    db.add(prepared_run(requested.through, statuses))
+    db.commit()
+    assert save_calendar(db, requested) is True
+    assert calendar_locks == []
+    assert not db.dirty
+    db.commit()
+    assert db.scalar(select(DailyRadarPreparedRun.step_statuses)) == statuses
+
+
+@pytest.mark.parametrize('previous', [
+    None, calendar(start=date(2026, 9, 18)).payload(), calendar().payload() | {'reports': [True]},
+], ids=['first', 'extend', 'malformed'])
+def test_calendar_writes_still_take_both_locks(db, calendar_locks, previous):
+    requested = calendar()
+    statuses = {'refresh-ohlcv': {'status': 'completed'}}
+    if previous is not None:
+        statuses[CALENDAR_STEP] = previous
+    db.add(prepared_run(requested.through, statuses))
+    db.commit()
+    assert save_calendar(db, requested) is True
+    assert calendar_locks == [904240106, 'FOR UPDATE']
+    db.commit()
+    assert db.scalar(select(DailyRadarPreparedRun.step_statuses)) == statuses | {CALENDAR_STEP: requested.payload()}
+
+
+def test_other_run_cannot_substitute_for_missing_checkpoint(db, calendar_locks):
+    requested = calendar()
+    db.add(prepared_run(date(2026, 9, 25), {CALENDAR_STEP: requested.payload()}))
+    db.commit()
+    assert save_calendar(db, requested) is False
+    assert calendar_locks == [904240106, 'FOR UPDATE']
+
+
+@pytest.mark.parametrize('other_run', [False, True])
+def test_calendar_conflict_on_target_or_other_run_precedes_locks(db, calendar_locks, other_run):
+    requested = calendar()
+    later = date(2026, 9, 25)
+    conflict = calendar(end=later, closed=(date(2026, 9, 22),))
+    if other_run:
+        db.add(prepared_run(requested.through, {CALENDAR_STEP: requested.payload()}))
+    # On the target row this proof extends past run_date, so stored_calendars
+    # filters it out. The direct checkpoint check must still catch the conflict.
+    db.add(prepared_run(later if other_run else requested.through, {CALENDAR_STEP: conflict.payload()}))
+    db.commit()
+    with pytest.raises(ValueError, match='^calendar_evidence_conflict$'):
+        save_calendar(db, requested)
+    assert calendar_locks == []
+
+
+def test_calendar_write_rechecks_evidence_after_advisory_lock(db, calendar_locks, monkeypatch):
+    requested = calendar()
+    db.add(prepared_run(requested.through, {}))
+    db.commit()
+    conflict = calendar(closed=(date(2026, 9, 22),))
+    monkeypatch.setattr('ai_stock_sentinel.daily_radar.trading_calendar.stored_calendars',
+        lambda session: [conflict] if 904240106 in calendar_locks else [])
+    with pytest.raises(ValueError, match='^calendar_evidence_conflict$'):
+        save_calendar(db, requested)
+    assert calendar_locks == [904240106]
+    assert db.scalar(select(DailyRadarPreparedRun.step_statuses)) == {}
+
+
 def test_cross_date_conflicting_calendar_is_rejected_before_save(db):
     first, second = date(2026, 6, 8), date(2026, 6, 9)
     for day in (first, second):
-        db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=[], universe=[],
-            symbol_count=0, step_statuses={}))
+        db.add(prepared_run(day, {}))
     db.commit()
     save_calendar(db, calendar(date(2026, 6, 1), first, closed=(first,)))
     db.commit()
@@ -138,6 +226,21 @@ def test_cross_date_conflicting_calendar_is_rejected_before_save(db):
     assert CALENDAR_STEP not in row.step_statuses
 
 
+def test_postgres_covered_calendar_succeeds_while_another_transaction_holds_both_locks(pg_engine):
+    from sqlalchemy.orm import Session
+    from ai_stock_sentinel.db.models import Base
+    Base.metadata.create_all(pg_engine)
+    requested = calendar()
+    with Session(pg_engine) as holder, Session(pg_engine) as writer:
+        holder.add(prepared_run(requested.through, {CALENDAR_STEP: requested.payload()}))
+        holder.commit()
+        holder.execute(text('SELECT pg_advisory_xact_lock(904240106)'))
+        assert holder.scalar(select(DailyRadarPreparedRun.id).with_for_update()) is not None
+        writer.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        assert save_calendar(writer, requested) is True
+        writer.commit()
+
+
 def test_postgres_concurrent_calendar_acceptance_rejects_one_conflict(pg_engine):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -147,8 +250,7 @@ def test_postgres_concurrent_calendar_acceptance_rejects_one_conflict(pg_engine)
     first, second = date(2026, 6, 8), date(2026, 6, 9)
     with Session(pg_engine) as db:
         for day in (first, second):
-            db.add(DailyRadarPreparedRun(run_date=day, market='TW', selected_symbols=[], universe=[],
-                symbol_count=0, step_statuses={}))
+            db.add(prepared_run(day, {}))
         db.commit()
     barrier = Barrier(2)
     def accept(day):

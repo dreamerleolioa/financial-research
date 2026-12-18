@@ -38,6 +38,170 @@ def official(prices, corporate_events=()):
     )
 
 
+def no_trade_case(symbol, *, defect=None):
+    """Synthetic 60-session calendar, retaining the actual placeholder dates and volumes."""
+    from datetime import timedelta
+    from unittest.mock import patch
+    from urllib.parse import urlencode
+    from ai_stock_sentinel.calibration.research_prices import (
+        INDEX_URL, STOCK_URL, TPEX, TPEX_STOCK_PATH, RecoveringResearchPriceProvider,
+    )
+    from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceCollector
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    from test_daily_radar_observation_validation import candidate
+
+    otc = symbol.endswith(".TWO")
+    signal, target = date(2026, 9, 10 if otc else 9), date(2026, 12, 10 if otc else 9)
+    days = [signal, *sorted(d for n in range(89) if (d := target - timedelta(days=n)).weekday() < 5)[-60:]]
+    gaps = {date(2026, 11, 13), date(2026, 11, 30)} if otc else {date(2026, 12, 8)}
+    if defect in ("signal", "entry", "target"):
+        gaps = {days[{"signal": 0, "entry": 1, "target": -1}[defect]]}
+    c = candidate() | {"symbol": symbol, "record_date": str(signal), "data_dates": {"ohlcv": str(signal)}}
+    c["observation_origin"]["first_seen_date"] = str(signal)
+    code = symbol.split(".")[0]
+
+    def capture(path, params):
+        index = path.endswith("MI_5MINS_HIST")
+        month = params["date"].replace("/", "")
+        rows = []
+        for day in days:
+            if day.strftime("%Y%m01") != month:
+                continue
+            label = f"115/{day:%m/%d}"
+            if index:
+                rows.append([label, *([10000] * 4)])
+            elif day in gaps:
+                if defect == "absent":
+                    continue
+                prices = ["100" if defect == "partial" else "--", "--", "--", "--"]
+                volume = ("1" if defect == "positive_volume" else "0") if otc else "218"
+                rows.append([label, volume, "0" if otc else "6,038", *prices, "0.00", "0" if otc else "142"])
+                if defect == "duplicate":
+                    rows.append(rows[-1].copy())
+            else:
+                rows.append([label, "1000", "100000", 100, 104, 98, 102 if day == target else 100, "0", "5"])
+        if index:
+            url = INDEX_URL
+            raw = {"stat": "OK", "date": month, "fields": ["日期", "開盤指數", "最高指數", "最低指數", "收盤指數"],
+                   "data": rows}
+        elif otc:
+            url = TPEX + TPEX_STOCK_PATH
+            fields = ["日 期", "成交張數", "成交仟元", "開盤", "最高", "最低", "收盤", "漲跌", "筆數"]
+            raw = {"stat": "ok", "date": month, "code": code,
+                   "tables": [{"fields": fields, "totalCount": len(rows), "data": rows}]}
+        else:
+            url = STOCK_URL
+            raw = {"stat": "OK", "title": f"115年 {code} 各日成交資訊", "date": month,
+                   "fields": ["日期", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌價差", "成交筆數"],
+                   "data": rows, "total": len(rows)}
+        return raw, {"source_url": url + "?" + urlencode(params), "snapshot_sha256": fingerprint(raw),
+                     "captured_at": "2026-12-10T09:00:00+00:00"}
+
+    provider = RecoveringResearchPriceProvider()
+    provider.capture_twse_report = provider.capture_tpex_report = capture
+    with patch("ai_stock_sentinel.daily_radar.next_open_action_scope._events", return_value=[]):
+        evidence = OfficialPriceCollector(provider)._collect_range(symbol, signal, target)
+    vendor = [row for day, row in evidence.stock.items() if date.fromisoformat(day) not in gaps]
+    return c, days, evidence, vendor, gaps
+
+
+def evaluate_no_trade_case(case, basis, *, vendor=None):
+    from ai_stock_sentinel.daily_radar.research_validation import _evaluate_locked_next_open
+    from ai_stock_sentinel.daily_radar.validation_execution import _collect_locked_signal_prices
+    c, days, evidence, prices, _ = case
+    calendar = SimpleNamespace(sessions=days, through=days[-1])
+    if vendor is None:
+        vendor = prices
+    if basis == "next_open":
+        return _evaluate_locked_next_open(c, days, yahoo=vendor, benchmark=list(evidence.benchmark.values()),
+            official=evidence, provider=SimpleNamespace(), as_of_date=days[-1], benchmark_symbol="TAIEX", calendar=calendar)
+    row, = _collect_locked_signal_prices([c], None, calendar=calendar,
+        request=SimpleNamespace(windows=[60], benchmark_symbol="TAIEX"), collect_official=lambda *args: evidence,
+        fetch_prices=lambda *args, **kwargs: {c["symbol"]: vendor})
+    return row
+
+
+@pytest.mark.parametrize("symbol", ["1725.TW", "4174.TWO"])
+@pytest.mark.parametrize("basis", ["signal_close", "next_open"])
+def test_no_trade_sessions_lock_only_traded_prices(symbol, basis):
+    from ai_stock_sentinel.daily_radar.later_validation import _check_archived_returns
+    from ai_stock_sentinel.daily_radar.readiness import classify_window
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+
+    case = no_trade_case(symbol)
+    c, days, evidence, vendor, gaps = case
+    assert set(evidence.no_trade_dates) == set(map(str, gaps))
+    assert not evidence.partial_stock_dates
+    row = evaluate_no_trade_case(case, basis)
+    assert row["status"] == "validated" and row["target_date"] == str(days[-1])
+    payload = row["outcome"]
+    assert [payload[k] for k in ("forward_return_pct", "max_adverse_excursion_pct", "max_favorable_excursion_pct")] == [2, -2, 4]
+    proof = payload[PRICE_EVIDENCE]
+    assert [s["date"] for s in proof["no_trade_sessions"]] == sorted(map(str, gaps))
+    assert [r["date"] for r in proof["stock"]] == [str(d) for d in days if d not in gaps]
+    assert len(proof["benchmark"]) == 61
+    if basis == "signal_close":
+        assert len(proof["factors"]) == len(proof["stock"])
+        assert payload["observation_diagnostic"]["status"] == "unconfirmed"
+    verify_price_lock(row, symbol=symbol, basis=basis)
+    _check_archived_returns(c, row, proof, basis)
+    assert classify_window(c, row, basis=basis, window=60, as_of_date=days[-1],
+                           calendar=SimpleNamespace(sessions=days, through=days[-1]))[0] == "validated"
+    fake = [bar(day, 9999) | {"ohlc_conflict_fields": ["close"]} for day in gaps]
+    assert evaluate_no_trade_case(case, basis, vendor=vendor + fake)["outcome"][PRICE_EVIDENCE] == proof
+    first = proof["no_trade_sessions"][0]
+    for bad in ([], None, {}, [first, first], [first | {"official_price_report": {}}],
+                [first | {"official_price_report": {"source_url": 1}}],
+                [first | {"date": str(days[0])}], [first | {"date": str(days[-1])}]):
+        changed = proof | {"no_trade_sessions": bad}
+        changed["sha256"] = fingerprint({k: v for k, v in changed.items() if k != "sha256"})
+        with pytest.raises(ValueError, match="invalid_validation_price_lock"):
+            verify_price_lock(row | {"outcome": {PRICE_EVIDENCE: changed}}, symbol=symbol, basis=basis)
+
+
+@pytest.mark.parametrize("symbol", ["1725.TW", "4174.TWO"])
+@pytest.mark.parametrize("defect", ["signal", "entry", "partial", "absent", "duplicate", "event"])
+def test_no_trade_evidence_rejects_price_gaps_and_mandatory_sessions(symbol, defect):
+    from dataclasses import replace
+    c, days, evidence, vendor, gaps = no_trade_case(symbol, defect=defect)
+    if defect == "partial":
+        assert set(evidence.partial_stock_dates) == set(map(str, gaps))
+    if defect == "event":
+        evidence = replace(evidence, events=[{"family": "rights", "effective_date": str(min(gaps)), "cash_dividend": 1}])
+    if defect != "entry":
+        assert accept_signal_close_prices(c, days, vendor, evidence).reason
+    assert accept_next_open_prices(c, days, vendor, evidence).reason
+
+
+def test_tpex_no_trade_requires_zero_lots():
+    c, days, evidence, vendor, _ = no_trade_case("4174.TWO", defect="positive_volume")
+    assert not evidence.no_trade_dates
+    assert accept_signal_close_prices(c, days, vendor, evidence).reason == "official_validation_price_missing"
+
+
+def test_dividend_after_no_trade_uses_last_traded_close_and_keeps_entry_required():
+    from dataclasses import replace
+    from ai_stock_sentinel.daily_radar.source_snapshots import fingerprint
+    c, days, evidence, vendor, gaps = no_trade_case("1725.TW")
+    event = {"family": "rights", "notice": "息", "effective_date": str(days[-1]),
+             "cash_dividend": 2, "previous_close": 100}
+    with_cash = replace(evidence, events=[event])
+    adjusted = [row | {"open_observed": True} for row in vendor]
+    accepted = accept_signal_close_prices(c, days, adjusted, with_cash)
+    assert accepted.stock[-1]["close"] == pytest.approx(102 * 100 / 98)
+    assert len(accepted.proof["factors"]) == len(days) - len(gaps)
+    assert accept_signal_close_prices(c, days, adjusted, replace(with_cash, events=[event | {"previous_close": 98}])).reason
+    assert accept_next_open_prices(c, days, vendor, replace(evidence, partial_stock_dates=set(map(str, gaps)))).reason
+
+    row = evaluate_no_trade_case((c, days, evidence, vendor, gaps), "next_open")
+    proof = deepcopy(row["outcome"][PRICE_EVIDENCE])
+    entry = proof["stock"].pop(1)
+    proof["no_trade_sessions"].insert(0, {"date": entry["date"], "official_price_report": entry["official_price_report"]})
+    proof["sha256"] = fingerprint({k: v for k, v in proof.items() if k != "sha256"})
+    with pytest.raises(ValueError, match="invalid_validation_price_lock"):
+        verify_price_lock(row | {"outcome": {PRICE_EVIDENCE: proof}}, symbol=c["symbol"], basis="next_open")
+
+
 def test_signal_return_rejects_same_date_conflict_before_marking_return_validated():
     prices = [bar(SIGNAL, 100.0), bar(TARGET, 95.0) | {"ohlc_conflict_fields": ["close"]}]
     outcome = build_forward_validation_report(
@@ -58,6 +222,7 @@ def test_signal_rebases_cash_dividend_with_verified_events_and_locks_calculation
     assert accepted.stock[-1]["close"] == 100.0
     assert accepted.proof == accept_signal_close_prices(CANDIDATE, DAYS, adjusted, official(stock, [event])).proof
     assert accepted.proof["stock"][-1]["close"] == 100.0
+    assert "no_trade_sessions" not in accepted.proof
 
 
 def test_signal_rejects_reported_factor_change_without_official_event():

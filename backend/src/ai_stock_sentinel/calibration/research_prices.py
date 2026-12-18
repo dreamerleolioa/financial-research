@@ -1,5 +1,6 @@
 """Bounded repair of price-only research; never mix adjusted technical data."""
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
@@ -60,6 +61,47 @@ def _complete(row):
     return all((_number(row.get(f)) or 0) > 0 for f in OHLC_FIELDS)
 
 
+def stock_session_exceptions(symbol, month, payload):
+    """Read raw exchange fields before placeholders are discarded or converted to None."""
+    code = symbol.split(".")[0]
+    otc = symbol.endswith(".TWO")
+    if otc:
+        if str(payload.get("code")) != code or payload.get("date") != month.strftime("%Y%m%d"):
+            raise ValueError("official_research_symbol_or_month_mismatch")
+        day_field, *fields = ("日 期", "開盤", "最高", "最低", "收盤")
+        rows = tpex_report_rows(payload, [day_field, *fields])
+    else:
+        if (not symbol.endswith(".TW") or code not in str(payload.get("title", "")).split()
+                or payload.get("stat") != "OK" or str(payload.get("date", ""))[:6] != month.strftime("%Y%m")):
+            raise ValueError("official_research_symbol_or_month_mismatch")
+        day_field, *fields = ("日期", "開盤價", "最高價", "最低價", "收盤價")
+        # STOCK_DAY can append unlabelled cells. Use the same named columns as
+        # normalize_twse_stock_day_payload, rejecting ambiguous or missing prices.
+        names, data = payload.get("fields"), payload.get("data")
+        if (not isinstance(names, list) or not isinstance(data, list)
+                or not all(names.count(k) == 1 for k in (day_field, *fields))):
+            raise ValueError("official_research_invalid_stock_report")
+        columns = {k: names.index(k) for k in (day_field, *fields)}
+        if any(not isinstance(row, list) or len(row) <= max(columns.values()) for row in data):
+            raise ValueError("official_research_invalid_stock_report")
+        rows = [{k: row[i] for k, i in columns.items()} for row in data]
+        if "total" in payload and (type(payload["total"]) is not int or payload["total"] != len(rows)):
+            raise ValueError("official_research_incomplete_month_report")
+    seen, partial, no_trade = set(), set(), set()
+    for row in rows:
+        day = _twse_trade_date(str(row[day_field]))
+        if day in seen or day.replace(day=1) != month:
+            raise ValueError("official_research_row_dates_invalid")
+        seen.add(day)
+        positive = sum((_number(row[k]) or 0) > 0 for k in fields)
+        if all(row[k] == "--" for k in fields) and (not otc or _number(row.get("成交張數")) == 0):
+            no_trade.add(day)
+        elif positive < len(fields) and (otc or positive > 0):
+            # TPEx placeholders with missing or nonzero volume cannot prove a halt.
+            partial.add(day)
+    return partial, no_trade
+
+
 def _mark_conflicts(original, official):
     """Keep both sources' prices and mark each conflicting day for evaluation."""
     date_count = 0
@@ -102,7 +144,8 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
         self.request_count = 0
         self.cache = {}
         self.twse_price_reports = {}
-        self._partial_twse_prices = set()
+        self._partial_stock_prices = set()
+        self._no_trade_reports = {}
         self.diagnostics = []
         self.budget_limit = None
         self.source_store = source_store if source_store is not None else store_for_session(session)
@@ -290,7 +333,9 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
         self.cache[key] = []
         with self._cache_report_failure(key):
             if symbol.endswith(".TWO"):
-                rows = self._tpex_stock_month(symbol, month)
+                rows, payload, source = self._tpex_stock_month(symbol, month)
+                # TPEx retains placeholder prices as None.
+                inspect_raw = any(row[k] is None or row[k] <= 0 for row in rows for k in OHLC_FIELDS)
             else:
                 path = (INDEX_URL if symbol == "TAIEX" else STOCK_URL).removeprefix(TWSE)
                 payload, source = self.capture_twse_report(path, {
@@ -306,34 +351,32 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
                 rows = [row | {"official_price_report": source} for row in self._twse_month_rows(symbol, payload)]
                 if source and (source_url := source.get("source_url")):
                     self.twse_price_reports[source_url] = payload
-                if symbol != "TAIEX":
-                    self._remember_partial_twse_prices(symbol, month, payload, rows)
-        days = [date.fromisoformat(row["date"]) for row in rows]
-        if len(set(days)) != len(days) or any((day.year, day.month) != (month.year, month.month) for day in days):
-            raise ValueError("official_research_row_dates_invalid")
+                # STOCK_DAY normalization drops rows with placeholder prices.
+                inspect_raw = symbol != "TAIEX" and len(rows) != len(payload.get("data") or [])
+            days = [date.fromisoformat(row["date"]) for row in rows]
+            if len(set(days)) != len(days) or any(day.replace(day=1) != month for day in days):
+                raise ValueError("official_research_row_dates_invalid")
+            if inspect_raw:
+                partial, no_trade = stock_session_exceptions(symbol, month, payload)
+                self._partial_stock_prices.update((symbol, day) for day in partial)
+                if source and source.get("source_url"):
+                    self._no_trade_reports.update({(symbol, day): (source, payload) for day in no_trade})
+                if symbol.endswith(".TWO") and no_trade:
+                    rows = [row for row, day in zip(rows, days, strict=True) if day not in no_trade]
         self.cache[key] = sorted(rows, key=lambda row: row["date"])
         return self.cache[key]
 
-    def _remember_partial_twse_prices(self, symbol, month, payload, rows):
-        fields = payload.get("fields", [])
-        required = ("日期", "開盤價", "最高價", "最低價", "收盤價")
-        if not all(name in fields for name in required):
-            return
-        day_index, *prices = [fields.index(name) for name in required]
-        complete = {row["date"] for row in rows}
-        for raw in payload.get("data", []):
-            if not isinstance(raw, list) or len(raw) <= max(day_index, *prices):
-                continue
-            try:
-                day = _twse_trade_date(str(raw[day_index]))
-            except ValueError:
-                continue
-            if ((day.year, day.month) == (month.year, month.month) and str(day) not in complete
-                    and any((value := _number(raw[index])) is not None and value > 0 for index in prices)):
-                self._partial_twse_prices.add((symbol, day))
+    def official_no_trade_evidence(self, symbol, *, start_date, end_date):
+        """Return only already captured reports, detached from the provider cache."""
+        dates, reports = {}, {}
+        for (ticker, day), (source, payload) in self._no_trade_reports.items():
+            if ticker == symbol and start_date <= day <= end_date:
+                dates[str(day)] = source
+                reports[source["source_url"]] = payload
+        return deepcopy((dates, reports))
 
     def has_partial_official_price(self, symbol, day):
-        return (symbol, day) in self._partial_twse_prices
+        return (symbol, day) in self._partial_stock_prices
 
     @staticmethod
     def _twse_month_rows(symbol, payload):
@@ -370,7 +413,7 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
             result.append({"date": str(date(year + 1911, month_, day)), "price_source": "tpex_trading_stock",
                            "official_price_report": source,
                            **{key: _number(row[field]) for key, field in zip(OHLC_FIELDS, fields)}})
-        return result
+        return result, payload, source
 
     def official_research_history(self, symbol, *, start_date, end_date, max_rows=None):
         """Read a caller-selected stock or index window using the shared budget."""
@@ -387,25 +430,40 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
     def capture_twse_report(self, path, params):
         return self._capture_report(TWSE, path, params)
 
-    def capture_tpex_report(self, path, params):
-        return self._capture_report(TPEX, path, params)
+    def capture_tpex_report(self, path, params, *, reuse=True):
+        if reuse:
+            return self._capture_report(TPEX, path, params)
+        return self._capture_report(TPEX, path, params, reuse=False)
 
-    def _capture_report(self, origin, path, params):
+    def lookup_archived_tpex_cmode(self, target_date):
+        if self.source_store is None:
+            return None
+        return self.source_store.lookup_archived_tpex_cmode(target_date)
+
+    def _capture_report(self, origin, path, params, *, reuse=True):
         """Share official report snapshots and the existing request budget within a run."""
         url = origin + path
         report_type = list if origin == TPEX and path == TPEX_CMODE_PATH else dict
         key = ("official_report", url, tuple(sorted(params.items())))
-        if key not in self.cache:
+
+        def fetch():
+            payload = self._request(self.official_getter, url, params=params)
+            if report_type is list and (
+                    not isinstance(payload, list) or not payload or any(not isinstance(r, dict) for r in payload)):
+                raise ValueError("twse_rights_invalid_report")
+            return payload
+
+        if not reuse or key not in self.cache:
             self.cache[key] = None
             with self._cache_report_failure(key):
                 if self.source_store is not None:
                     captured = self.source_store.capture(provider="twse" if origin == TWSE else "tpex",
-                        url=url, params=params, fetch=lambda: self._request(self.official_getter, url, params=params))
+                        url=url, params=params, fetch=fetch, reuse=reuse)
                     if not isinstance(captured[0], report_type):
                         raise ValueError("twse_rights_invalid_report")
                     self.cache[key] = captured
                     return captured
-                payload = self._request(self.official_getter, url, params=params)
+                payload = fetch()
                 if not isinstance(payload, report_type):
                     raise ValueError("twse_rights_invalid_report")
                 encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()

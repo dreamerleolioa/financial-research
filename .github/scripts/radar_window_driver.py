@@ -48,10 +48,23 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
     sent = 0
     served = Counter()
     served_by_date = Counter()
+    mixed = {job.get('service_class') for job in jobs} == {'validation', 'audit'}
+    normal_turns = Counter()
 
-    def pick(candidates):
-        # Choose among runnable dates. Legacy jobs sharing a date split its turns.
+    def pick(candidates, *, normal=False):
         turn = (prior_requests + sent) % 4
+        if mixed and normal:
+            # Only normal requests advance audits. Reserve every fourth such
+            # turn before selecting unvisited dates so history cannot monopolize
+            # the first pass. Rotate dates independently within each class.
+            preferred = 'audit' if (prior_requests + normal_turns.total()) % 4 == 3 else 'validation'
+            candidates = [job for job in candidates if job['service_class'] == preferred] or candidates
+            turn = normal_turns[candidates[0]['service_class']] % 4
+        if normal:
+            first_visits = [job for job in candidates if job['job_id'] in unvisited]
+            new_dates = [job for job in first_visits if job['run_date'] in unvisited_dates]
+            candidates = new_dates or first_visits or candidates
+        # Choose among runnable dates. Legacy jobs sharing a date split its turns.
         dates = {job['run_date'] for job in candidates}
         if turn in (0, 2):
             day = max(dates)
@@ -84,6 +97,8 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
         future = pool.submit(_advance, write, endpoint + path, token, remaining, worker_deadline)
         running[future] = (job, slot, retries_used, call_deadline)
         if slot == 'normal':
+            if mixed:
+                normal_turns[job['service_class']] += 1
             probe_at = clock() + .25
 
     def enqueue(job):
@@ -111,11 +126,10 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
             reserved = {slot for _, slot in retrying}
             can_start = deadline - clock() >= seconds and sent < limit
             if can_start and due and 'normal' not in slots and 'normal' not in reserved:
-                unvisited_due = [job for job in due if job['job_id'] in unvisited]
-                if window_batch:
-                    new_dates = [job for job in unvisited_due if job['run_date'] in unvisited_dates]
-                    job = pick(new_dates or unvisited_due or due)
+                if window_batch or mixed:
+                    job = pick(due, normal=True)
                 else:
+                    unvisited_due = [job for job in due if job['job_id'] in unvisited]
                     job = unvisited_due[0] if unvisited_due else due[0]
                 due.remove(job)
                 dispatch(job, 'normal')
@@ -130,6 +144,8 @@ def advance_windows(jobs, *, endpoint, token, write, limit, deadline, seconds, c
                 if normal is not None and normal['job_id'] not in paused | transferring:
                     eligible.append(normal)
                 eligible.extend(job for key, job in busy_normal.items() if key not in paused | transferring)
+                if mixed:
+                    eligible = [job for job in eligible if job['service_class'] == 'validation']
                 if eligible and limit - sent > len(unvisited):
                     delay = max(0, probe_at - clock()) if normal is not None else 0
                     if not delay:

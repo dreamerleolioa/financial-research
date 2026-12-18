@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from json import JSONDecodeError
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -85,9 +86,9 @@ def _reports():
         "3706": detail("3706", 1, 100),
         "1234": detail("1234", 1, 0, 1000, 55, 100),
         "1235": detail("1235", 0, 50, bonus=1),
-        "TWTAUU": report("恢復買賣日期 股票代號 停止買賣前收盤價格 減資原因 詳細資料",
-                         [day, "6176", "100", "退還股款", "6176,20261101"],
-                         [day, "6177", "100", "彌補虧損", "6177,20261101"]),
+        "TWTAUU": report("恢復買賣日期 股票代號 停止買賣前收盤價格 減資原因 詳細資料 恢復買賣參考價",
+                         [day, "6176", "100", "退還股款", "6176,20261101", "122.50"],
+                         [day, "6177", "100", "彌補虧損", "6177,20261101", "125"]),
         "TWTAVUDetail": report(
             "股票代號： 停止買賣日期： 每壹仟股換發新股票： 每股退還股款： 原股每股配發現金股利： "
             "減資並(有償)現金增資： 每股認購金額： 按股東持股比例每千股認購：",
@@ -100,7 +101,8 @@ def _reports():
             [day, "6490", "100", "除權", "0", "0", "1,000", "45", "100", "95"],
             [day, "6491", "100", "除權", "0", "10", "1,000", "45", "100", "95"],
             [day, "00679B", "100", "除息", "3", "0", "0", "0", "0", "97"]),
-        "revivt": report("恢復買賣日期 股票代號", [day, "6173"]),
+        "revivt": report("恢復買賣日期 股票代號 最後交易日之收盤價格 減資原因 詳細資料 恢復買賣參考價",
+                         [day, "6173", "100", "彌補虧損", "", "125"]),
     }
 
 
@@ -202,7 +204,8 @@ def test_market_reports_replay_identifiers_and_idempotent_upsert(db):
     batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(_reports(), calls))
     assert not batch.errors
     assert [params["STK_NO"] for key, params in calls if key == "TWT49UDetail"] == ["2885", "3706", "1234", "1235"]
-    assert dict(calls)["TWTAVUDetail"] == {"response": "json", "STK_NO": "6176", "FILE_DATE": "20261101"}
+    assert [p for key, p in calls if key == "TWTAVUDetail"] == [
+        {"response": "json", "STK_NO": code, "FILE_DATE": "20261101"} for code in ("6176", "6177")]
     assert dict(calls)["TWT49U"] == {"response": "json", "startDate": "20251106", "endDate": "20261211"}
     assert dict(calls)["TWTAUU"] == dict(calls)["TWT49U"]
     assert dict(calls)["exDailyQ"]["startDate"] == "2025/11/06"
@@ -244,6 +247,364 @@ def test_adjusted_ohlcv_is_anchored_on_the_last_official_day(symbol, price, rati
         assert getattr(adjusted[-1], key) == getattr(bars[-1], key)
     assert adjusted[0].volume == round(1001 * ratio) and adjusted[-1].volume == 1001
     assert bars[0].close == 100
+
+
+def _action_reports():
+    reports = _reports()
+    reports["TWTAUU"]["data"][0] = ["115/12/11", "2323", "100", "退還股款", "2323,20261101", "121.25"]
+    detail = reports["TWTAVUDetail"]["data"][0]
+    detail[0], detail[4] = "2323", "1 元/股"
+    cells = {
+        "股票代號/股票名稱:": "6173/甲", "恢復買賣日期:": "115/12/11", "停止買賣日期:": "115/12/01",
+        "每壹仟股換發新股票:": "800 股", "每股退還股款:": "2 元/股",
+        "現金增資總股數:": "NA", "現金增資認購價:": "NA", "現金增資配股率:": "NA",
+    }
+    html = "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in cells.items())
+    reports["revivt"]["data"][0][3:] = ["現金減資", html, "122.50"]
+    reports["TWTB8U"].update(
+        fields=["恢復買賣日期", "股票代號", "停止買賣前收盤價格", "恢復買賣參考價", "詳細資料"],
+        data=[["115/12/11", "6949", "100", "5.00", "6949,20261201,20261211"]])
+    reports["TWTB7U"] = {
+        "stat": "OK", "params": {"date": "20261211"},
+        "fields": ["恢復買賣日期", "股票代號", "變更股票面額換股率", "變更前面額", "變更後面額", "恢復買賣參考價"],
+        "data": [["115/12/11", "6949", "20", "10", "0.50", "6949  ,20261201,20261211"]],
+    }
+    return reports
+
+
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+def test_loss_reduction_adjusts_once_and_refreshes_without_a_second_detail(symbol):
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case(symbol)
+    market, resume = symbol.split(".")[1], case.days[-1]
+    calls, prior = [], {}
+    for _ in range(2):
+        batch = collect_official_corporate_actions_archive(
+            resume, markets=[market], request_get=_getter(case.reports, calls), existing_archives=prior)
+        assert not batch.errors
+        archive = batch.archives[market]
+        event, = archive.events_by_symbol[symbol]
+        assert (event["status"], event["kind"], event["halt_start"]) == ("supported", "reduction", str(case.days[2]))
+        assert event["share_ratio"] == .8 and event["price_factor"] == 1 / event["share_ratio"]
+        bars = [_bar(symbol, case.days[1]), _bar(symbol, resume, 125)]
+        adjusted, info = compute_official_adjusted_bars(symbol, bars, archive)
+        assert info["events_applied"] == 1 and [b.close for b in adjusted] == [125, 125]
+        assert [b.volume for b in adjusted] == [801, 1001]
+        prior = batch.archives
+    details = [params for path, params in calls if path == "TWTAVUDetail"]
+    if market == "TW":
+        assert details == [{"response": "json", "STK_NO": "6141", "FILE_DATE": "20261209"}]
+        case.reports["TWTAUU"]["data"][0][3] = "退還股款"
+        batch = collect_official_corporate_actions_archive(
+            resume, markets=[market], request_get=_getter(case.reports), existing_archives=prior)
+        assert batch.archives[market].events_by_symbol[symbol][0]["status"] == "unsupported"
+    else:
+        assert not details and [path for path, _ in calls].count("revivt") == 2
+
+
+@pytest.mark.parametrize("symbol", ["6141.TW", "4534.TWO"])
+@pytest.mark.parametrize("defect", ["refund", "reference", "issue", "zero_cash_reduction"])
+def test_loss_reduction_declines_contradictory_terms(symbol, defect):
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case(symbol)
+    market = symbol.split(".")[1]
+    notice = case.reports["TWTAUU" if market == "TW" else "revivt"]["data"][0]
+    if defect == "reference":
+        notice[-1] = "125.02"
+    elif defect == "zero_cash_reduction":
+        notice[3] = "退還股款" if market == "TW" else "現金減資"
+    elif market == "TW":
+        detail = case.reports["TWTAVUDetail"]["data"][0]
+        if defect == "refund":
+            detail[3] = "1 元/股"
+        else:
+            detail[5] = "1 股"
+    else:
+        notice[4] = (notice[4].replace("0.00000000 元/股", "1 元/股") if defect == "refund"
+                     else notice[4].replace("NA", "1 股", 1))
+    batch = collect_official_corporate_actions_archive(case.days[-1], markets=[market], request_get=_getter(case.reports))
+    event, = batch.archives[market].events_by_symbol[symbol]
+    assert event["status"] == "unsupported" and "price_factor" not in event
+
+
+@pytest.mark.parametrize("field,value", [
+    ("原股每股配發現金股利：", "0.001 元/股"), ("每股退還股款：", ""),
+    ("每壹仟股換發新股票：", "1000 股"), ("停止買賣日期：", "115/12/21"),
+    ("b. 員工認購：", "1 股"),
+])
+def test_loss_reduction_rejects_invalid_or_incomplete_twse_detail(field, value):
+    from test_next_open_corporate_actions import loss_reduction_case
+
+    case = loss_reduction_case("6141.TW")
+    detail = case.reports["TWTAVUDetail"]
+    if field in detail["fields"]:
+        detail["data"][0][detail["fields"].index(field)] = value
+    else:
+        detail["fields"].append(field)
+        detail["data"][0].append(value)
+    batch = collect_official_corporate_actions_archive(case.days[-1], markets=["TW"], request_get=_getter(case.reports))
+    event, = batch.archives["TW"].events_by_symbol["6141.TW"]
+    assert event["status"] == "unsupported"
+
+
+@pytest.mark.parametrize("symbol,kind,price,ratio", [
+    ("2323.TW", "reduction", 121.25, .8), ("6173.TWO", "reduction", 122.5, .8),
+    ("6949.TW", "face_value", 5, 20),
+])
+def test_verified_action_adjusts_only_pre_event_prices_and_volume(symbol, kind, price, ratio):
+    batch = collect_official_corporate_actions_archive(DAY, request_get=_getter(_action_reports()))
+    archive = batch.archives[symbol.split(".")[1]]
+    event, = archive.events_by_symbol[symbol]
+    assert event["kind"] == kind and event["status"] == "supported"
+    bars = [_bar(symbol, date(2026, 11, 30)), _bar(symbol, DAY, price)]
+    adjusted, info = compute_official_adjusted_bars(symbol, bars, archive)
+    assert info["events_applied"] == 1
+    assert [float(b.close) for b in adjusted] == [price, price]
+    assert [b.volume for b in adjusted] == [round(1001 * ratio), 1001]
+
+
+@pytest.mark.parametrize("day,notice,conflict", [
+    ("115/11/30", "息", False), ("115/12/01", "息", True),
+    ("115/12/05", "權息", True), ("115/12/11", "息", True),
+])
+def test_reduction_checks_current_halt_interval_even_on_reuse(day, notice, conflict):
+    reports = _action_reports()
+    existing = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives
+    reports["TWT49U"]["data"].append([day, "2323", "100", "1", "99", notice, "2323,20261211"])
+    for prior in (None, existing):
+        if prior:
+            reports["TWTAVUDetail"] = TimeoutError()
+        archive = collect_official_corporate_actions_archive(
+            DAY, request_get=_getter(reports), existing_archives=prior).archives["TW"]
+        reduction = next(e for e in archive.events_by_symbol["2323.TW"] if e["kind"] == "reduction")
+        assert reduction["status"] == ("unsupported" if conflict else "supported")
+
+
+@pytest.mark.parametrize("day,conflict", [
+    ("115/11/30", False), ("115/12/01", True), ("115/12/05", True), ("115/12/11", True),
+])
+def test_tpex_reduction_checks_distributions_through_resumption(day, conflict):
+    reports = _action_reports()
+    reports["exDailyQ"]["data"].append([day, "6173", "100", "除息", "1", "0", "0", "0", "0", "99"])
+    archive = collect_official_corporate_actions_archive(
+        DAY, markets=["TWO"], request_get=_getter(reports)).archives["TWO"]
+    dividend, reduction = archive.events_by_symbol["6173.TWO"]
+    assert dividend["status"] == "supported"
+    assert reduction["kind"] == "reduction"
+    if conflict:
+        assert reduction["status"] == "unsupported" and reduction["reason"] == "unsupported_reduction"
+        bars = [_bar("6173.TWO", date(2026, 11, 30)), _bar("6173.TWO", DAY, 122.5)]
+        assert compute_official_adjusted_bars("6173.TWO", bars, archive) == (None, "unsupported_corporate_action")
+    else:
+        assert reduction["status"] == "supported" and reduction["halt_start"] == "2026-12-01"
+
+
+@pytest.mark.parametrize("endpoint,index,value,symbol", [
+    ("TWTAUU", 5, "122.50", "2323.TW"), ("TWTAVUDetail", 4, "98 元/股", "2323.TW"),
+    ("TWTAVUDetail", 4, "", "2323.TW"), ("TWTAVUDetail", 5, "1 股", "2323.TW"),
+    ("revivt", 5, "123", "6173.TWO"), ("revivt", 4, "", "6173.TWO"),
+    ("revivt", 3, "彌補虧損", "6173.TWO"), ("revivt", 2, "2", "6173.TWO"),
+    ("TWTB8U", 3, "4.95", "6949.TW"), ("TWTB7U", 0, "115/12/10", "6949.TW"),
+    ("TWTB7U", 1, "2330", "6949.TW"), ("TWTB7U", 2, "10", "6949.TW"),
+    ("TWTB7U", 3, "0", "6949.TW"), ("TWTB7U", 4, "10", "6949.TW"),
+    ("TWTB7U", 5, "6949,20261202,20261211", "6949.TW"), ("TWTB7U", 5, "4", "6949.TW"),
+])
+def test_unverified_action_terms_fail_closed(endpoint, index, value, symbol):
+    reports = _action_reports()
+    reports[endpoint]["data"][0][index] = value
+    archive = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives[symbol.split(".")[1]]
+    event, = archive.events_by_symbol[symbol]
+    assert event["status"] == "unsupported"
+    assert event["reason"] in {"unsupported_reduction", "unsupported_face_value", "invalid_terms"}
+
+
+def test_face_value_requires_agreement_with_numeric_detail_quote():
+    reports = _action_reports()
+    reports["TWTB7U"]["fields"][3:5] = ["舊面額", "新面額"]
+    reports["TWTB7U"]["data"][0][5] = "5.00"
+    event, = collect_official_corporate_actions_archive(
+        DAY, request_get=_getter(reports)).archives["TW"].events_by_symbol["6949.TW"]
+    assert event["status"] == "supported" and event["price_factor"] == .05 and event["share_ratio"] == 20
+
+
+@pytest.mark.parametrize("path,symbol", [("TWTAUU", "2323.TW"), ("TWTB8U", "6949.TW"), ("revivt", "6173.TWO")])
+def test_missing_numeric_reference_is_not_proof(path, symbol):
+    reports = _action_reports()
+    report = reports[path]
+    index = report["fields"].index("恢復買賣參考價")
+    report["fields"].pop(index)
+    for row in report["data"]:
+        row.pop(index)
+    archive = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives[symbol.split(".")[1]]
+    assert archive.events_by_symbol[symbol][0]["status"] == "unsupported"
+
+
+def test_legacy_archive_can_reuse_verified_terms_but_must_resolve_possible_halt_overlap():
+    reports = _reports()
+    legacy = CorporateActionsArchive("TW", date(2026, 1, 1), DAY, {
+        "2885.TW": [{"effective_date": str(DAY), "kind": "stock_distribution", "status": "supported",
+                     "previous_close": 100, "price_factor": .8, "share_ratio": 1.25}],
+        "6176.TW": [{"effective_date": str(DAY), "kind": "reduction", "status": "supported",
+                     "previous_close": 100, "price_factor": 1.225, "share_ratio": .8}],
+    })
+    calls = []
+    for overlap in (False, True):
+        if overlap:
+            reports["TWT49U"]["data"].append(["115/12/02", "6176", "100", "1", "99", "息", "6176,20261202"])
+        events = collect_official_corporate_actions_archive(
+            DAY, request_get=_getter(reports, calls), existing_archives={"TW": legacy}).archives["TW"].events_by_symbol
+        assert "2885" not in [p.get("STK_NO") for _, p in calls]
+        assert any(k == "TWTAVUDetail" and p["STK_NO"] == "6176" for k, p in calls) == overlap
+        reduction, = (e for e in events["6176.TW"] if e["kind"] == "reduction")
+        assert reduction["status"] == ("unsupported" if overlap else "supported")
+
+
+def test_legacy_stock_distribution_does_not_mask_changed_cash_notice():
+    reports = _reports()
+    legacy = CorporateActionsArchive("TW", date(2026, 1, 1), DAY, {
+        "2885.TW": [{"effective_date": str(DAY), "kind": "stock_distribution", "status": "supported",
+                     "previous_close": 100, "price_factor": .8, "share_ratio": 1.25}],
+    })
+    reports["TWT49U"]["data"][2][5] = "權息"
+    events = collect_official_corporate_actions_archive(
+        DAY, request_get=_getter(reports), existing_archives={"TW": legacy}).archives["TW"].events_by_symbol
+    assert events["2885.TW"][0]["reason"] == "invalid_terms"
+
+
+@pytest.mark.parametrize("fault", ["http", "json", "empty", "empty_rows", "stat", "timeout"])
+def test_detail_unavailable_preserves_supported_events_on_revalidation(fault):
+    reports = _action_reports()
+    existing = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives
+    # A change to a non-price column requires a new check of the notice.
+    for endpoint in ("TWT49U", "TWTAUU", "TWTB8U"):
+        reports[endpoint]["fields"].append("備註")
+        for row in reports[endpoint]["data"]:
+            row.append("更新")
+    calls = []
+
+    def failed_detail(url, **kwargs):
+        if not url.endswith(("TWT49UDetail", "TWTAVUDetail", "TWTB7U")):
+            return _getter(reports)(url, **kwargs)
+        calls.append(url.rsplit("/", 1)[1])
+        if fault == "timeout":
+            raise TimeoutError()
+        if fault == "json":
+            return SimpleNamespace(status_code=200, json=Mock(side_effect=JSONDecodeError("invalid", "", 0)))
+        body = {"empty": {}, "empty_rows": {"stat": "OK", "fields": [], "data": []},
+                "stat": {"stat": "查詢過於頻繁"}}.get(fault)
+        return SimpleNamespace(status_code=429 if fault == "http" else 200, json=lambda: body)
+
+    for prior in (None, existing):
+        calls.clear()
+        events = collect_official_corporate_actions_archive(
+            DAY, request_get=failed_detail, existing_archives=prior).archives["TW"].events_by_symbol
+        assert set(calls) == {"TWT49UDetail", "TWTAVUDetail", "TWTB7U"}
+        for symbol in ("2885.TW", "2323.TW", "6949.TW"):
+            if prior is None:
+                assert events[symbol][0]["reason"] == "detail_unavailable"
+            else:
+                assert events[symbol] == existing["TW"].events_by_symbol[symbol]
+
+
+def test_changed_price_or_terms_require_fresh_verified_detail():
+    reports = _action_reports()
+    existing = collect_official_corporate_actions_archive(DAY, request_get=_getter(reports)).archives
+    reports["TWT49U"]["data"][2][2] = "101"
+    reports["TWTAUU"]["data"][0][4] = "2323,20261102"
+    reports["TWTAVUDetail"]["params"] = {"FILE_DATE": "20261101"}
+    reports["TWTB8U"]["data"][0][3] = "4.50"
+    events = collect_official_corporate_actions_archive(
+        DAY, request_get=_getter(reports), existing_archives=existing).archives["TW"].events_by_symbol
+    for symbol in ("2885.TW", "2323.TW", "6949.TW"):
+        assert events[symbol][0]["reason"] == "invalid_terms"
+
+
+def test_refresh_reuses_only_matching_supported_details_outside_transaction(db):
+    reports = _action_reports()
+    _refresh(db, reports=reports)
+    old = load_official_corporate_actions_archives(db)
+    db.rollback()
+    calls = []
+    result = refresh_official_corporate_actions_archive(
+        db, as_of_date=DAY + timedelta(days=1), request_get=_getter(reports, calls, db))
+    db.commit()
+    assert result["status"] == "completed"
+    assert [(path, p.get("STK_NO")) for path, p in calls if "startDate" not in p] == [
+        ("TWT49UDetail", "1235"), ("TWTAVUDetail", "6177")]
+    assert load_official_corporate_actions_archives(db)["TW"].events_by_symbol == old["TW"].events_by_symbol
+
+
+def test_durable_refresh_reuses_previous_market_details(db, monkeypatch):
+    reports = _action_reports()
+    _refresh(db, reports=reports)
+    calls = []
+    tomorrow = DAY + timedelta(days=1)
+    monkeypatch.setattr(dependencies, "_backend_today", lambda: tomorrow)
+    monkeypatch.setattr(OfficialTaiwanMarketBarProvider, "fetch_market",
+                        lambda self, market, trade_date: [_bar(SYMBOL, trade_date)])
+    monkeypatch.setattr(market_events, "build_corporate_actions_request_get",
+                        lambda **kwargs: _getter(reports, calls, db))
+    claim = SimpleNamespace(scope={"market": "TW"}, run_date=tomorrow)
+    collected = WorkHandlers(db).collect_market_bars(claim)
+    assert not db.in_transaction()
+    assert collected.apply(db)["result"]["corporate_actions_archive"] == "refreshed"
+    db.commit()
+    assert [(path, p.get("STK_NO")) for path, p in calls if "startDate" not in p] == [
+        ("TWT49UDetail", "1235"), ("TWTAVUDetail", "6177")]
+    archives = load_official_corporate_actions_archives(db)
+    assert archives["TW"].end_date == tomorrow and archives["TWO"].end_date == DAY
+
+
+@pytest.mark.parametrize("column,changed", [(2, "99"), (4, "2323,20261102")])
+def test_contradictory_notice_and_unavailable_detail_cannot_replace_verified_market(db, column, changed):
+    reports = _action_reports()
+    _refresh(db, reports=reports)
+    previous = load_official_corporate_actions_archives(db)["TW"]
+    db.rollback()
+    reports["TWTAUU"]["data"][0][column] = changed
+    reports["TWTAVUDetail"] = TimeoutError()
+    result = _refresh(db, DAY + timedelta(days=1), reports)
+    assert result["status"] == "partial" and result["markets_written"] == ["TWO"]
+    assert load_official_corporate_actions_archives(db)["TW"] == previous
+
+
+@pytest.mark.parametrize("path,symbol,empty", [
+    ("TWTAUU", "2323.TW", True), ("TWTAUU", "2323.TW", False),
+    ("TWT49U", "2330.TW", False), ("TWTB8U", "6949.TW", True),
+    ("exDailyQ", "6488.TWO", False), ("revivt", "6173.TWO", True),
+])
+def test_missing_supported_event_preserves_only_affected_market(db, path, symbol, empty):
+    reports = _action_reports()
+    assert _refresh(db, reports=reports)["status"] == "completed"
+    market = symbol.split(".")[1]
+    previous = load_official_corporate_actions_archives(db)[market]
+    assert previous.events_by_symbol[symbol][0]["status"] == "supported"
+    reports[path]["data"] = [] if empty else reports[path]["data"][1:]
+    if path == "TWTAUU" and not empty:
+        # Same stock and date, but a dividend cannot stand in for a reduction.
+        reports["TWT49U"]["data"].append(["115/12/11", "2323", "100", "1", "99", "息", "2323,20261211"])
+    tomorrow = DAY + timedelta(days=1)
+    result = _refresh(db, tomorrow, reports)
+    assert result["status"] == "partial" and result["markets_written"] == (["TWO"] if market == "TW" else ["TW"])
+    assert result["errors"] == [{"market": market, "dataset": path, "error": "ValueError"}]
+    latest = load_official_corporate_actions_archives(db)[market]
+    assert latest == previous
+    bars = [_bar(symbol, date(2026, 11, 30)), _bar(symbol, tomorrow)]
+    assert compute_official_adjusted_bars(symbol, bars, latest) == (None, "corporate_actions_archive_not_covered")
+
+
+def test_supported_event_can_drop_only_after_leaving_lookback(db):
+    reports = _reports()
+    reports["TWT49U"]["data"].append(["114/11/06", "2317", "100", "3", "97", "息", "2317,20251106"])
+    assert _refresh(db, reports=reports)["status"] == "completed"
+    previous = load_official_corporate_actions_archives(db)["TW"]
+    event, = previous.events_by_symbol["2317.TW"]
+    assert event["status"] == "supported" and event["effective_date"] == str(DAY - timedelta(days=400))
+    assert _refresh(db)["status"] == "partial"
+    assert _refresh(db, DAY + timedelta(days=1))["status"] == "completed"
+    assert "2317.TW" not in load_official_corporate_actions_archives(db)["TW"].events_by_symbol
 
 
 def test_compounds_only_later_events_even_when_archive_is_unsorted():
@@ -805,7 +1166,8 @@ def test_events_route_preserves_primary_counts_and_also_commits_archive(db, monk
 
 
 def test_archive_deadline_stops_before_overwriting_partial_market(db, monkeypatch):
-    _refresh(db)
+    # Keep a second detail outstanding when the first uncached request runs out of time.
+    _refresh(db, reports=_reports() | {"2885": TimeoutError()})
     now = [0]
     get = _getter(_reports())
     def slow(url, **kwargs):
