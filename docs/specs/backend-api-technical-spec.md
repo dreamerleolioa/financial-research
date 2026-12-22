@@ -508,7 +508,7 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 #### Wave 3 初版快報與事件
 
 - `POST /internal/daily-radar/refresh-market-events` 讀取上市、上櫃的處置與注意公告及除權息預告，分別保存於 `market_surveillance`、`upcoming_ex_rights` 共用背景。預告不寫入已實現股利資料。
-- `POST /internal/daily-radar/run-early-flash` 依指定交易日檢查雙市場法人與最終行情歸檔，回傳 `completed`、`waiting_official_archive` 或 `market_closed`。初版快照只存於 `shared_background_contexts` 的 `daily_radar_early_flash`，不建立正式或預備批次。`POST /internal/daily-radar/notify-early-discord` 使用獨立收據，正式版發布後不再補送初版。
+- `POST /internal/daily-radar/run-early-flash` 依指定交易日檢查雙市場法人與最終行情歸檔，回傳 `completed`、`waiting_official_archive` 或 `market_closed`。初版快照只存於 `shared_background_contexts` 的 `daily_radar_early_flash`，不建立正式或預備批次。16:45 初版與 17:45 補位排程保留快照產生流程，不再自動呼叫 `POST /internal/daily-radar/notify-early-discord`。此端點仍使用獨立收據，正式版發布後不再補送初版。
 - `GET /daily-radar/early-flash` 接受 `market`（預設 TW）與選填的 `run_date`。查無適用快照時回傳 `status=none`。省略日期且已有較新正式版時也回傳空狀態。`completed` 包含 `run_date`、`generated_at`、`market_overview`（TW、TWO、all 的 `above_ma20`、`total`、0 至 1 的 `pct_above_ma20` 或 null）、最多 10 檔 `candidates` 及 `formal_published`、`formal_run_id`。同日正式版發布後提供 `evening_review.retained`、`dropped`、`newly_promoted`，以前五檔為初版對照範圍。
 
 #### 正式盤後結算
@@ -522,6 +522,8 @@ Daily Radar 候選探索（2026-10-05）：18:00 prepare 必須具同日 TW/TWO 
 發布檢查沿用同一 `run_date`。一般排程保留 22:30 原始資料、23:30 市場背景、次日 00:30 評分與 07:00 補修。啟用 `DAILY_RADAR_RELIABILITY_ENABLED=true` 時，持久化佇列改由各階段門檻推進，21:30 已可評分。
 
 #### `POST /internal/daily-radar/notify-discord`
+
+一般排程與持久化佇列在 21:30 和次日 00:30 都照常評分及發布，不呼叫此端點。排程僅在次日表定 07:00 最終補修結案後嘗試呼叫一次，同輪處理正式摘要與釘選哨兵警報。手動觸發 `run-scoring` 或 `repair-avwap-and-rescore` 時仍可呼叫此端點。
 
 使用 `Authorization: Bearer <DAILY_RADAR_INTERNAL_TOKEN>`。只查指定市場及日期的最新公開雷達版本，不執行評分。僅推播 `completed` 版本。最新版本為 `stale_data` 或查無公開版本時，回傳 `skipped` 和 `no_published_run`，不回退至舊版本。最小請求範例為 `{"run_date":"2026-12-14"}`。
 

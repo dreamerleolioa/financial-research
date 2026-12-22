@@ -56,7 +56,7 @@ on:
     - cron: "*/30 * * * *"
     # GitHub cron uses UTC. Taiwan time = UTC+8.
     # Scheduled jobs use the UTC cron date as the intended Taiwan trading date, so delayed starts after Taiwan midnight still target the original trading date.
-    # 台灣時間週一至週五 16:45，雙市場官方歸檔齊備才推播初版，17:45 補位。
+    # 台灣時間週一至週五 16:45，雙市場官方歸檔齊備才建立初版快照，17:45 補位，兩次都不通知 Discord。
     - cron: "45 8 * * 1-5"
     # 台灣時間週一至週五 17:30，先歸檔上市櫃全市場法人買賣超。
     - cron: "30 9 * * 1-5"
@@ -68,15 +68,16 @@ on:
     - cron: "0 11 * * 1-5"
     # 台灣時間週一至週五 20:00，刷新 lending。
     - cron: "0 12 * * 1-5"
-    # 台灣時間週一至週五 21:30，刷新 full margin 並接續完成當日結算與推播。
+    # 台灣時間週一至週五 21:30，刷新 full margin 並接續完成當日結算與發布，不通知 Discord。
     - cron: "30 13 * * 1-5"
     # 台灣時間週一至週五 22:30，依序更新 OHLCV 與近期分析標的的 managed raw data。
     - cron: "30 14 * * 1-5"
     # 台灣時間週一至週五 23:30，刷新 market context。
     - cron: "30 15 * * 1-5"
-    # 台灣時間週二至週六 00:30，對前一個台北交易日 run_date 做 scoring。
+    # 台灣時間週二至週六 00:30，對前一個台北交易日 run_date 做 scoring，不通知 Discord。
     - cron: "30 16 * * 1-5"
     # 台灣時間週二至週六 07:00，補修前一個交易日 full margin、OHLCV、AVWAP 與 managed raw data，並重跑 scoring。
+    # 僅此輪排程在結案後嘗試發送 Discord 正式摘要與釘選哨兵警報。
     - cron: "0 23 * * 1-5"
 
 permissions:
@@ -141,17 +142,8 @@ jobs:
         env: *flash-env
         run: python .github/scripts/daily_radar_close.py refresh-market-bars
       - name: Check both archives and generate the local snapshot
-        id: flash
         env: *flash-env
         run: python .github/scripts/daily_radar_close.py run-early-flash ${{ github.event.schedule == '45 9 * * 1-5' && '--wait-for-archives' || '' }}
-      - name: Send the early Discord digest once
-        if: steps.flash.outputs.status == 'completed'
-        env:
-          ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
-          DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
-          RADAR_CLOSE_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python .github/scripts/daily_radar_close.py notify-early-discord
 
   refresh-institutional-flows:
     name: Refresh Taiwan institutional flows
@@ -743,8 +735,8 @@ jobs:
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
         run: python .github/scripts/check_daily_radar_readiness.py --run-date "$DAILY_RADAR_RUN_DATE" --scope publication --output-dir "$RUNNER_TEMP/radar-readiness"
-      - &notify-discord
-        name: Notify Discord from the published Radar run
+      - name: Notify Discord from the published Radar run
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.step == 'run-scoring'
         continue-on-error: true
         env: &discord-env
           ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
@@ -1017,8 +1009,7 @@ jobs:
           python .github/scripts/run_daily_radar_jobs.py "${args[@]}"
       - name: Notify Discord after durable publication
         if: >-
-          success() && (github.event.schedule == '30 13 * * 1-5' ||
-          github.event.schedule == '30 16 * * 1-5' || github.event.schedule == '0 23 * * 1-5' ||
+          success() && (github.event.schedule == '0 23 * * 1-5' ||
           inputs.step == 'run-scoring' || inputs.step == 'repair-avwap-and-rescore')
         continue-on-error: true
         env: *discord-env
@@ -1063,7 +1054,6 @@ jobs:
         if: always()
         env: *evening-env
         run: python .github/scripts/check_daily_radar_readiness.py --run-date "$RADAR_CLOSE_DATE" --scope publication --output-dir "$RUNNER_TEMP/radar-evening"
-      - *notify-discord
       - name: Preserve evening readiness
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

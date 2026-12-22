@@ -10,35 +10,61 @@ import yaml
 DAY = "2026-12-11"
 
 
-def test_evening_chain_and_publication_notifications():
+def _assert_no_discord(job):
+    for value in ("DISCORD_WEBHOOK_URL", "DISCORD_SENTINEL_WEBHOOK_URL", "notify-discord", "notify-early-discord"):
+        assert value not in str(job)
+
+
+def test_evening_chain_publishes_without_discord():
     workflow = Path(__file__).parents[2] / ".github/workflows/daily-radar.yml"
     jobs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]
     evening = jobs["evening-close-and-publish"]
     assert evening["needs"] == ["resolve-run-context", "refresh-full-margin"]
     assert evening["if"] == "github.event.schedule == '30 13 * * 1-5'"
-    assert "DISCORD_WEBHOOK_URL" not in evening.get("env", {})
+    _assert_no_discord(evening)
     stages = [s for s in evening["steps"] if "daily_radar_close.py" in s.get("run", "")]
     assert [s["run"].split()[-1] for s in stages] == [
-        "refresh-ohlcv", "refresh-managed-raw-data", "refresh-market-context", "run-scoring", "notify-discord",
+        "refresh-ohlcv", "refresh-managed-raw-data", "refresh-market-context", "run-scoring",
     ]
-    assert [s.get("continue-on-error", "false") for s in stages] == ["false", "true", "false", "false", "true"]
-    for name in ("evening-close-and-publish", "run-scoring", "repair-avwap-and-rescore", "durable-radar"):
-        steps = jobs[name]["steps"]
-        notification, = [s for s in steps if "DISCORD_WEBHOOK_URL" in s.get("env", {})]
-        assert notification["continue-on-error"] == "true"
-        assert notification["run"].endswith("daily_radar_close.py notify-discord")
-        assert "secrets.DISCORD_WEBHOOK_URL" in notification["env"]["DISCORD_WEBHOOK_URL"]
-        assert "needs.resolve-run-context.outputs.run_date" in str(notification["env"])
-        if name == "repair-avwap-and-rescore":
-            assert notification["if"] == "always() && steps.repair.outputs.scoring_repair_notifiable == 'true'"
+    assert [s.get("continue-on-error", "false") for s in stages] == ["false", "true", "false", "false"]
+    after_scoring = evening["steps"][evening["steps"].index(stages[-1]) + 1:]
+    assert any("--scope publication" in s.get("run", "") and s["if"] == "always()" for s in after_scoring)
+
+
+@pytest.mark.parametrize("name", ["run-scoring", "repair-avwap-and-rescore", "durable-radar"])
+def test_publication_notifications_only_on_final_repair_or_manual_dispatch(name):
+    workflow = Path(__file__).parents[2] / ".github/workflows/daily-radar.yml"
+    job = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"][name]
+    steps = job["steps"]
+    notification, = [s for s in steps if "DISCORD_WEBHOOK_URL" in s.get("env", {})]
+    assert [s for s in steps if "notify-discord" in s.get("run", "")] == [notification]
+    assert notification["continue-on-error"] == "true"
+    assert notification["run"].endswith("daily_radar_close.py notify-discord")
+    for key in ("DISCORD_WEBHOOK_URL", "DISCORD_SENTINEL_WEBHOOK_URL"):
+        assert f"secrets.{key}" in notification["env"][key]
+    assert "needs.resolve-run-context.outputs.run_date" in notification["env"]["RADAR_CLOSE_DATE"]
+    before = steps[:steps.index(notification)]
+    condition = notification["if"]
+    if name == "durable-radar":
+        runner, = [s["run"] for s in before if "run_daily_radar_jobs.py" in s.get("run", "")]
+        assert "--require-lanes publication" in runner
+        for schedule in ("30 13 * * 1-5", "30 16 * * 1-5", "0 23 * * 1-5"):
+            assert schedule in runner
+        assert "30 13 * * 1-5" not in condition
+        assert "30 16 * * 1-5" not in condition
+        assert condition == (
+            "success() && (github.event.schedule == '0 23 * * 1-5' || "
+            "inputs.step == 'run-scoring' || inputs.step == 'repair-avwap-and-rescore')"
+        )
+    else:
+        assert any("--scope publication" in s.get("run", "") for s in before)
+        assert f"github.event_name == 'workflow_dispatch' && inputs.step == '{name}'" in job["if"]
+        if name == "run-scoring":
+            assert "github.event.schedule == '30 16 * * 1-5'" in job["if"]
+            assert condition == "success() && github.event_name == 'workflow_dispatch' && inputs.step == 'run-scoring'"
         else:
-            assert "always()" not in notification.get("if", "")
-        before = str(steps[:steps.index(notification)])
-        assert ("run_daily_radar_jobs.py" if name == "durable-radar" else "--scope publication") in before
-        if name == "durable-radar":
-            assert "success()" in notification["if"]
-            for schedule in ("30 13 * * 1-5", "30 16 * * 1-5", "0 23 * * 1-5"):
-                assert f"github.event.schedule == '{schedule}'" in notification["if"]
+            assert "github.event.schedule == '0 23 * * 1-5'" in job["if"]
+            assert condition == "always() && steps.repair.outputs.scoring_repair_notifiable == 'true'"
 
 
 @pytest.mark.parametrize("reason", ["no_published_run", "delivery_in_progress", "webhook_not_configured"])
@@ -100,8 +126,6 @@ def test_evening_workflow_cli_preserves_date_after_optional_managed_failure(monk
         assert payload == {"market": "TW", "run_date": DAY}
         if stage == "refresh-managed-raw-data":
             raise TimeoutError("PRIVATE.TW")
-        if stage == "notify-discord":
-            return {"status": "skipped", "reason": "webhook_not_configured"}
         return payload | {"step": stage, "status": "completed", "run_id": 123, "errors": [], "missing_symbols": []}
 
     monkeypatch.setattr(daily_radar_http, "post", post)
@@ -118,7 +142,7 @@ def test_evening_workflow_cli_preserves_date_after_optional_managed_failure(monk
             runpy.run_path(str(root / argv[0]), run_name="__main__")
         if exit_info.value.code:
             assert step["continue-on-error"] == "true" and calls[-1] == "refresh-managed-raw-data"
-    assert calls == ["refresh-ohlcv", "refresh-managed-raw-data", "refresh-market-context", "run-scoring", "notify-discord"]
+    assert calls == ["refresh-ohlcv", "refresh-managed-raw-data", "refresh-market-context", "run-scoring"]
     assert "PRIVATE.TW" not in capsys.readouterr().out
 
 
@@ -142,14 +166,13 @@ def test_early_flash_waits_for_archive_jobs_and_refreshes_announcements_once():
     steps = [s for s in early["steps"] if "daily_radar_close.py" in s.get("run", "")]
     assert [s["run"].split("daily_radar_close.py ")[1].split()[0] for s in steps] == [
         "refresh-market-events", "refresh-institutional-flows", "refresh-market-bars",
-        "run-early-flash", "notify-early-discord",
+        "run-early-flash",
     ]
     for step in steps[:3]:
         assert "45 8 * * 1-5" in step["if"] and "run-early-flash" in step["if"]
         assert step["continue-on-error"] == "true"
-    assert "DISCORD_WEBHOOK_URL" not in early.get("env", {})
-    assert [s for s in early["steps"] if "DISCORD_WEBHOOK_URL" in s.get("env", {})] == [steps[-1]]
-    assert steps[-1]["if"] == "steps.flash.outputs.status == 'completed'"
+    assert "github.event.schedule == '45 9 * * 1-5' && '--wait-for-archives'" in steps[-1]["run"]
+    _assert_no_discord(early)
     events = jobs["refresh-market-events"]
     assert "45 8 * * 1-5" not in events["if"]
     for trigger in ("30 13 * * 1-5", "refresh-market-events"):
