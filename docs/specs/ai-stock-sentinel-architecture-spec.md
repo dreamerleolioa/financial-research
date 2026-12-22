@@ -104,7 +104,7 @@
 1. **官方資料入庫**。正式範本以 `official_first` 取得籌碼背景，基本面採 `official_cache_first`，還原技術日線維持 `yfinance_only`。`refresh_official_fundamentals` 將上市、上櫃月營收整表依版本存入 `shared_background_contexts` 的 `monthly_revenue`。中文產業別供同業分組，季報 `company_fundamental_periods.raw_payload` 則供營業利益與營業利益率計算。兩者分別依可見日期讀取。
 2. **共用證據、分開使用**。`build_local_selection_signals` 彙整月營收、本業品質、主動式 ETF、籌碼、AVWAP 與同業強弱。雷達將 `selection_signals` 保存於候選快照。`POST /analyze` 由 `analysis/application/local_signals.py` 在回應組裝時唯讀附加 `local_signals`，有證據才顯示並納入客觀資料包，缺資料時可為 `null`。
 3. **市場與個股風險**。`market_context.py` 在 `TAIEX` 之外讀取櫃買官方 `TPEX` 指數，從 `taiwan_daily_bars` 計算全市場、上市與上櫃廣度。`scoring.py` 依 `index_breadth_divergence` 與 `small_cap_resilient` 調整市場風險，另以 `institutional_single_day_upper_wick_risk` 處理法人單日買超伴隨長上影線。前瞻驗證維持 `benchmark_symbol="TAIEX"`。
-4. **發布與通知**。一般排程在 21:30 更新融資融券後串接還原日線、近期分析資料、市場背景、評分及發布檢查。持久化佇列由 `jobs.py` 控制各步最早執行時間。兩者都要求同日必要資料完整，近期分析資料與 AVWAP 為選填。發布流程成功後由工作流呼叫 `POST /internal/daily-radar/notify-discord`。`run_router.py` 負責驗證內部身分，`schemas.py` 定義 `DiscordDigestRequest`，`discord_digest.py` 讀取公開版本並按 `run_id` 記錄傳送結果。通知失敗不改變已發布的候選。
+4. **發布與通知**。一般排程在 21:30 更新融資融券後串接還原日線、近期分析資料、市場背景、評分及發布檢查。持久化佇列由 `jobs.py` 控制各步最早執行時間。兩者都要求同日必要資料完整，近期分析資料與 AVWAP 為選填。初版快照、21:30 發布及次日 00:30 補跑均不推播 Discord。兩種模式的排程只在次日表定 07:00 最終補修結案後嘗試呼叫一次 `POST /internal/daily-radar/notify-discord`，同輪處理正式摘要與釘選哨兵警報。手動評分或補修仍可觸發通知。`run_router.py` 負責驗證內部身分，`schemas.py` 定義 `DiscordDigestRequest`，`discord_digest.py` 讀取公開版本並按 `run_id` 記錄傳送結果。通知失敗不改變已發布的候選。
 5. **月度規則治理**。逐規則與消融比較（移除一組規則後以相同輸入重算）同時呈現超額報酬中位數與最大不利變動（MAE）中位數。降級建議交由人工審查，詳細條件見 [Daily Radar 評分規格](daily-stock-radar-spec.md#7-評分模型)。
 
 

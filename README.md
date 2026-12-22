@@ -190,7 +190,7 @@ Daily Radar 另有 GitHub Actions workflow，可手動執行或於台灣市場�
 
 | 時間 | 一般排程 |
 | --- | --- |
-| 16:45 | Wave 3 先刷新市場事件並嘗試歸檔法人與行情。上市、上櫃當日資料都齊備時，發布法人＋量價初版快報，17:45 再檢查是否需要補送。 |
+| 16:45 | Wave 3 先刷新市場事件並嘗試歸檔法人與行情。上市、上櫃當日資料都齊備時，建立法人＋量價初版快照供網頁顯示，17:45 再檢查是否需要補建。初版不推播 Discord。 |
 | 17:30、17:45 | 依序歸檔上市與上櫃法人日報、官方全市場行情。 |
 | 18:00、19:00、20:00 | 建立最多 250 檔的候選池、刷新 AVWAP、更新借券。 |
 | 21:30 | `refresh-full-margin` 成功後，同輪執行 `refresh-ohlcv` → `refresh-managed-raw-data` → `refresh-market-context` → `run-scoring` → 檢查發布就緒狀態。 |
@@ -198,7 +198,9 @@ Daily Radar 另有 GitHub Actions workflow，可手動執行或於台灣市場�
 
 設為 `true` 時由佇列按階段門檻推進，21:30 起可評分，實際發布時間取決於資料是否齊備。兩條路徑都要核對相同 `run_date` 的法人、借券、融資融券、還原日線與市場背景。近期單股分析的 `refresh-managed-raw-data` 和 AVWAP 缺口不阻擋發布。詳見[雷達排程與運維](docs/specs/daily-stock-radar-spec.md#12-排程與運維)。
 
-發布後，工作流呼叫 `POST /internal/daily-radar/notify-discord`。只有最新公開版本為 `completed` 時，才推送大盤與廣度、當日 Top 5 焦點及前 5 個公開交易日 Top 10 的突破或失效異動。同一市場、同一交易日重跑後，摘要與上次送達的內容相同就不重發，除非指定 `force=true`。未設定 webhook 會略過，傳送失敗不回滾發布。
+兩種模式在 21:30 與次日 00:30 都照常更新並發布網頁資料，不發送 Discord 通知。排程只在次日表定 07:00 的最後一輪補修結案後嘗試呼叫一次 `POST /internal/daily-radar/notify-discord`，同輪處理正式摘要與釘選哨兵警報。手動執行 `run-scoring` 或 `repair-avwap-and-rescore` 仍可觸發通知。
+
+只有最新公開版本為 `completed` 時，才推送大盤與廣度、當日 Top 5 焦點及前 5 個公開交易日 Top 10 的突破或失效異動。同一市場、同一交易日重跑後，摘要與上次送達的內容相同就不重發，除非指定 `force=true`。未設定 webhook 會略過，傳送失敗不回滾發布。
 
 基本面另由 `.github/workflows/fundamental-data.yml` 於台灣時間週一至週五 07:15 刷新官方快照，再以 bounded backfill 補查目前雷達與最近 30 天 general 分析標的。官方月營收整表含中文產業別、月增率、年增率及累計年增率。雷達另從季報原始欄位計算本業營業利益率，辨識 EPS 為正但營業利益不為正的情況。TWSE/TPEX 財報與股利以 payload hash 版本化保存；歷史 EPS 缺漏時每批最多 10 檔，先查 MOPS 官方歷史季 EPS，失敗或歷史仍不足才降級 FinMind 財報，股利歷史仍由 FinMind 回補。每輪最多六次請求，跨 workflow 只依 server-owned `backfill_after_symbol` 與 `backfill_job_id` 有界續跑。舊 maintenance 工作可完成凍結的股票快照；不再由舊 AI 資料池建立新工作。
 
