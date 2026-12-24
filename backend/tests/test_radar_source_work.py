@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from threading import Event
 from urllib.error import HTTPError
 
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from test_radar_jobs import db as sqlite_db
 from test_radar_job_postgres import pg_engine
 from test_radar_work_postgres import setup_queue
+from ai_stock_sentinel.daily_radar import source_work
 from ai_stock_sentinel.daily_radar.source_snapshots import SourceSnapshotStore
 from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
 from ai_stock_sentinel.daily_radar.work_queue import LostLease, aware, database_now
@@ -33,6 +34,8 @@ def test_different_requests_on_same_provider_run_concurrently_without_gate_conte
     enable(monkeypatch)
     entered, release = Event(), Event()
     common = dict(provider='twse', url='https://www.twse.com.tw/report')
+    delays = []
+    monkeypatch.setattr(source_work, 'sleep', delays.append)
 
     def fetch_first():
         assert source_engine.pool.checkedout() == 0
@@ -48,13 +51,18 @@ def test_different_requests_on_same_provider_run_concurrently_without_gate_conte
             second = SourceSnapshotStore(source_engine).capture(**common, params={'symbol': '6505.TW'},
                                                                fetch=lambda: {'price': 50})
             assert second[0] == {'price': 50}
-            with pytest.raises(SourceDependencyBusy) as busy:
-                SourceSnapshotStore(source_engine).capture(**common, params={'symbol': '2330.TW'},
-                                                          fetch=lambda: pytest.fail('duplicate fetch'))
+            contender = SourceSnapshotStore(source_engine)
+            for reuse in (False, True):
+                with pytest.raises(SourceDependencyBusy) as busy:
+                    contender.capture(**common, params={'symbol': '2330.TW'}, reuse=reuse,
+                                      fetch=lambda: pytest.fail('duplicate fetch'))
+                assert delays == ([0.5] * 4 if reuse else [])
             with Session(source_engine) as db:
                 source = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'source-capture',
                                                                RadarWorkItem.state == 'running')).one()
                 assert busy.value.keys == [source.work_key]
+                assert busy.value.retry_at == aware(source.lease_expires_at)
+                assert contender.dependencies == {source.work_key: busy.value.retry_at.isoformat()}
         finally:
             release.set()
         assert first.result(timeout=10)[0] == {'price': 100}
@@ -66,6 +74,75 @@ def test_different_requests_on_same_provider_run_concurrently_without_gate_conte
             '2330.TW': {'price': 100}, '6505.TW': {'price': 50}}
         gate = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'provider-gate')).one()
         assert gate.state == 'ready' and gate.attempt_count == 0
+
+
+def test_historical_source_work_expires_with_snapshot(source_engine, monkeypatch):
+    enable(monkeypatch)
+    with Session(source_engine) as db:
+        now = database_now(db)
+    store = SourceSnapshotStore(source_engine, clock=lambda: now)
+    _, proof = store.capture(provider='twse', url='https://www.twse.com.tw/exchangeReport/STOCK_DAY',
+                             params={'date': '20200101'}, fetch=lambda: {'price': 100})
+    with Session(source_engine) as db:
+        source = db.scalars(select(RadarWorkItem).where(RadarWorkItem.stage == 'source-capture')).one()
+        snapshot = db.get(RadarSourceSnapshot, proof['snapshot_id'])
+        assert snapshot.expires_at - snapshot.captured_at == timedelta(hours=6)
+        assert aware(source.retry_at) == aware(snapshot.expires_at) == datetime.fromisoformat(proof['expires_at'])
+
+
+@pytest.mark.parametrize('outcome', ['success', 'timeout', 'rate_limit'])
+def test_running_source_rechecks_without_connection_and_observes_backoff(source_engine, monkeypatch, outcome):
+    enable(monkeypatch)
+    entered, release = Event(), Event()
+    request = dict(provider='twse', url='https://www.twse.com.tw/report', params={})
+    delays = []
+
+    def fetch():
+        entered.set()
+        assert release.wait(10)
+        if outcome == 'timeout':
+            raise TimeoutError('one request')
+        if outcome == 'rate_limit':
+            raise HTTPError(request['url'], 429, 'limited', {'Retry-After': '900'}, None)
+        return {'price': 100}
+
+    def wait_for_owner(seconds):
+        assert source_engine.pool.checkedout() == 0
+        delays.append(seconds)
+        if len(delays) == 2:
+            release.set()
+            error = future.exception(timeout=10)
+            if outcome == 'success':
+                assert error is None
+            else:
+                assert isinstance(error, TimeoutError if outcome == 'timeout' else HTTPError)
+
+    monkeypatch.setattr(source_work, 'sleep', wait_for_owner)
+    contender = SourceSnapshotStore(source_engine)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(SourceSnapshotStore(source_engine).capture, **request, fetch=fetch)
+        try:
+            assert entered.wait(10)
+            if outcome == 'success':
+                result = contender.capture(**request, fetch=lambda: pytest.fail('duplicate fetch'))
+                assert result == future.result(timeout=10)
+                assert contender.seen == {result[1]['request_hash']: result[1]}
+                assert not contender.dependencies and contender.captured_count == 0
+            else:
+                # The first attempt observes the transition. The next must not sleep at all.
+                for _ in range(2):
+                    with pytest.raises(SourceDependencyBusy) as busy:
+                        contender.capture(**request, fetch=lambda: pytest.fail('retry during backoff'))
+                    with Session(source_engine) as db:
+                        rows = db.scalars(select(RadarWorkItem).where(RadarWorkItem.state == 'waiting_provider')
+                                          .order_by(RadarWorkItem.stage)).all()
+                        assert len(rows) == (2 if outcome == 'rate_limit' else 1)
+                        assert busy.value.keys == [row.work_key for row in rows]
+                        assert busy.value.retry_at == aware(rows[0].retry_at)
+                        assert contender.dependencies == {r.work_key: aware(r.retry_at).isoformat() for r in rows}
+            assert delays == [0.5, 0.5]
+        finally:
+            release.set()
 
 
 def test_source_capture_backoff_resets_after_success_despite_high_attempt_count(source_engine, monkeypatch):
@@ -219,6 +296,51 @@ def test_shared_source_has_one_fetch_and_no_checked_out_connection(pg_engine, mo
         first = future.result(timeout=10)
     again = SourceSnapshotStore(pg_engine).capture(**kwargs, fetch=lambda: pytest.fail('cached fetch'))
     assert first == again
+
+
+@pytest.mark.parametrize('stage', ['source-capture', 'provider-gate'])
+def test_skipped_source_lock_reuses_snapshot_after_commit(source_engine, monkeypatch, stage):
+    enable(monkeypatch)
+    request = dict(provider='twse', url='https://www.twse.com.tw/report', params={})
+    owner = SourceSnapshotStore(source_engine)
+    owner.capture(**request, fetch=lambda: {'price': 100})
+    entered, release = Event(), Event()
+
+    if source_engine.dialect.name == 'sqlite':
+        # SQLite ignores FOR UPDATE. Simulate only the skipped re-read of the locked row.
+        scalar = Session.scalar
+
+        def skip_locked(db, statement, *args, **kwargs):
+            row = scalar(db, statement, *args, **kwargs)
+            if (isinstance(row, RadarWorkItem) and row.stage == stage
+                    and statement.get_execution_options().get('populate_existing')):
+                return None
+            return row
+
+        monkeypatch.setattr(Session, 'scalar', skip_locked)
+
+    def wait_for_commit(seconds):
+        assert seconds == 0.5
+        assert source_engine.pool.checkedout() == 1  # Only the lock owner.
+        entered.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(source_work, 'sleep', wait_for_commit)
+    with ThreadPoolExecutor(1) as pool, Session(source_engine) as db:
+        db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == stage).with_for_update())
+        original = db.scalars(select(RadarSourceSnapshot)).one()
+        now = aware(original.expires_at)
+        contender = SourceSnapshotStore(source_engine, clock=lambda: now)
+        future = pool.submit(contender.capture, **request, fetch=lambda: pytest.fail('duplicate fetch'))
+        try:
+            assert entered.wait(10)
+            owner.clock = lambda: now
+            result = owner.record(original.request, {'price': 101}, db=db)
+            db.commit()
+        finally:
+            release.set()
+        assert future.result(timeout=10) == result
+        assert not contender.dependencies
 
 
 def test_429_honors_retry_after_and_does_not_become_empty_data(pg_engine, monkeypatch):

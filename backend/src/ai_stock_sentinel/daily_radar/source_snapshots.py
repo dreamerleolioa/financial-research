@@ -3,11 +3,13 @@
 A captured response is not coverage proof. Every consumer still runs its exact
 schema/date/symbol/completeness checks before using prices or declaring no event.
 """
+import calendar
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
+import re
 from importlib.metadata import version
 from urllib.parse import urlencode, urlsplit
 
@@ -20,6 +22,7 @@ from ai_stock_sentinel.daily_radar.twse_margin_roster import roster_confirmation
 
 PARSER_VERSION = "radar-source-capture-v1"
 MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
+HISTORICAL_OFFICIAL_REPORT_TTL = timedelta(hours=6)
 
 
 def canonical_json(value):
@@ -245,9 +248,28 @@ class SourceSnapshotStore:
             raise ValueError("research_source_snapshot_too_large")
         return encoded
 
+    def effective_ttl(self, request, captured_at):
+        from ai_stock_sentinel.calibration.research_prices import INDEX_URL, STOCK_URL, TAIPEI, TPEX, TPEX_STOCK_PATH
+
+        if (self.ttl != SOURCE_SNAPSHOT_TTL or request.get("provider") not in {"twse", "tpex"}
+                or request.get("url") not in {STOCK_URL, INDEX_URL, TPEX + TPEX_STOCK_PATH}):
+            return self.ttl
+        value = request.get("params", {}).get("date")
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{8}|[0-9]{4}/[0-9]{2}/[0-9]{2}", value):
+            return self.ttl
+        try:
+            end = date.fromisoformat(value.replace("/", ""))
+        except ValueError:
+            return self.ttl
+        end = end.replace(day=calendar.monthrange(end.year, end.month)[1])
+        cutoff = captured_at.astimezone(TAIPEI).date() - timedelta(days=5)
+        return HISTORICAL_OFFICIAL_REPORT_TTL if end <= cutoff else self.ttl
+
     def record(self, request, payload, *, db=None):
         encoded = self.encode_payload(payload)
         captured_at = _utc(self.clock())
+        # Use the receipt's precision so the stored expiry and source lease agree.
+        captured_at = captured_at.replace(microsecond=captured_at.microsecond // 1000 * 1000)
         def write(db):
             projection = {}
             if request.get("operation") in {"research-unadjusted-history", "forward-adjusted-history"}:
@@ -257,7 +279,7 @@ class SourceSnapshotStore:
                     "sdk_end_date": date.fromisoformat(params["end_date"])}
             row = RadarSourceSnapshot(request_hash=fingerprint(request), request=request,
                 payload=deepcopy(payload), payload_hash=sha256(encoded).hexdigest(),
-                captured_at=captured_at, expires_at=captured_at + self.ttl, **projection)
+                captured_at=captured_at, expires_at=captured_at + self.effective_ttl(request, captured_at), **projection)
             db.add(row)
             db.flush()
             return self._read(row)

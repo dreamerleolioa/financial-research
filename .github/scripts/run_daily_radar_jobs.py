@@ -147,7 +147,7 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
     overall_deadline = deadline
     if report_refs:
-        deadline -= min(240, max_seconds / 3)
+        deadline -= min(300, max_seconds / 3)
     advanced, settled_windows, summaries, errors = 0, 0, {}, []
     # An interrupted checkpoint's old 'ready' status cannot clear a newly queued job.
     live_summaries = {}

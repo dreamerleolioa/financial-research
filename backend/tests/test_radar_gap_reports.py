@@ -621,7 +621,7 @@ def test_policy_upgrade_restarts_only_incompatible_report(db, monkeypatch):
     baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
     old = gap_reports.register(db, DAY, baseline)
     gap_reports.advance(db, old['id'], expected_step=0)
-    monkeypatch.setattr(gap_reports, 'REPORT_POLICY_VERSION', 2)
+    monkeypatch.setattr(gap_reports, 'REPORT_POLICY_VERSION', gap_reports.REPORT_POLICY_VERSION + 1)
     refs = gap_reports.resume_reports(db)
     assert len(refs) == 1 and refs[0]['id'] != old['id']
     new = refs[0]
@@ -685,7 +685,7 @@ def test_unacknowledged_snapshot_survives_a_policy_change(db, monkeypatch):
     while ref['state'] != 'complete':
         ref = gap_reports.advance(db, ref['id'], expected_step=ref['step'])
     assert ref['report']['validation']['signal_close']['comparison']['new'] > 0
-    monkeypatch.setattr(gap_reports,'REPORT_POLICY_VERSION',2)
+    monkeypatch.setattr(gap_reports,'REPORT_POLICY_VERSION',gap_reports.REPORT_POLICY_VERSION + 1)
     refs = gap_reports.resume_reports(db)
     archived = next(r for r in refs if r['state']=='complete')
     assert archived['report'] == ref['report'] and any(r['state']=='pending' for r in refs)
@@ -802,7 +802,7 @@ def test_old_instance_cannot_revive_a_superseded_generation(db, monkeypatch):
     baseline=ValidationGapBaseline(version=COMPARISON_VERSION,as_of_date=DAY,hashes=[])
     old = gap_reports.register(db, DAY, baseline)
     with monkeypatch.context() as changed:
-        changed.setattr(gap_reports,'REPORT_POLICY_VERSION',2)
+        changed.setattr(gap_reports,'REPORT_POLICY_VERSION',gap_reports.REPORT_POLICY_VERSION + 1)
         new,=gap_reports.resume_reports(db)
     with pytest.raises(HTTPException) as stale:
         gap_reports.register(db, DAY, baseline)

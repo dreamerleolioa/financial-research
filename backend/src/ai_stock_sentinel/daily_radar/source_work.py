@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from math import ceil
+from time import sleep
 from urllib.parse import urlsplit
 
 from sqlalchemy import or_, select
@@ -14,6 +15,7 @@ from ai_stock_sentinel.daily_radar.work_queue import (
 )
 
 SOURCE_LEASE_SECONDS = 120
+SOURCE_WAIT_POLLS, SOURCE_WAIT_SECONDS = 4, 0.5
 
 
 class SourceDependencyBusy(ValueError):
@@ -68,20 +70,21 @@ def _reserve(store, request, *, reuse=True):
         source = ensure_work(db, identity={"kind": "source_capture", "request_hash": request_hash},
             stage="source-capture", lane="source", run_date=None, scope={"request": request},
             input_revision=request_hash, retry_at=now, dependencies=[gate.work_key])
+        watch = [gate.work_key, source.work_key]
         # Reserve and finish both acquire the gate before the individual source.
         locked_gate = db.scalar(select(RadarWorkItem).where(RadarWorkItem.id == gate.id)
             .with_for_update(read=True, skip_locked=True).execution_options(populate_existing=True))
         if locked_gate is None:
-            return None, [gate.work_key, source.work_key], now + timedelta(seconds=10)
+            return None, watch, now + timedelta(seconds=10), watch
         if gate.state in {"waiting_provider", "running"}:
             deadline = gate.lease_expires_at if gate.state == "running" else gate.retry_at
             if deadline is not None and aware(deadline) > now:
-                return None, [gate.work_key, source.work_key], aware(deadline)
+                return None, watch, aware(deadline), None
 
         locked_source = db.scalar(select(RadarWorkItem).where(RadarWorkItem.id == source.id)
             .with_for_update(skip_locked=True).execution_options(populate_existing=True))
         if locked_source is None:
-            return None, [source.work_key], now + timedelta(seconds=10)
+            return None, [source.work_key], now + timedelta(seconds=10), watch
         if source.state == "ready" and (not reuse or (source.retry_at is not None and aware(source.retry_at) <= now)):
             # Only a ready source uses retry_at as its cache expiry. A forced fetch is due now.
             source.state, source.retry_at = "pending", now
@@ -89,8 +92,19 @@ def _reserve(store, request, *, reuse=True):
         claim = claim_work(db, work_id=source.id, lease_seconds=SOURCE_LEASE_SECONDS)
         if claim is None:
             deadline = source.lease_expires_at if source.state == "running" else source.retry_at
-            return None, [source.work_key], aware(deadline) if deadline else now + timedelta(minutes=1)
-        return (gate.id, claim), [], None
+            retry_at = aware(deadline) if deadline else now + timedelta(minutes=1)
+            return None, [source.work_key], retry_at, watch if source.state == "running" else None
+        return (gate.id, claim), [], None, None
+
+
+def _active_backoff(store, watch):
+    with Session(store.bind) as db:
+        waits = dict(db.execute(select(RadarWorkItem.work_key, RadarWorkItem.retry_at).where(
+            RadarWorkItem.work_key.in_(watch), RadarWorkItem.state == "waiting_provider",
+            RadarWorkItem.retry_at > database_now(db))).all())
+    for key in watch:  # A provider gate takes precedence over the individual source.
+        if key in waits:
+            return (watch if key == watch[0] else [key]), aware(waits[key])
 
 
 def _lock_expired_gate(db, gate_id, now):
@@ -108,12 +122,18 @@ def _reopen_gate(gate, now):
 
 
 def capture_source(store, *, request, fetch, reuse=True):
-    reservation, keys, retry_at = _reserve(store, request, reuse=reuse)
+    reservation, keys, retry_at, watch = _reserve(store, request, reuse=reuse)
     if reservation is None:
-        # The winning request may have committed between our cache lookup and
-        # reservation. Consume that evidence rather than wait for its TTL.
-        if reuse and (cached := store._lookup(request)) is not None:
-            return cached
+        # Recheck immediately, then wait only on contention, outside any DB session.
+        polls = SOURCE_WAIT_POLLS if reuse and watch else 0
+        for attempt in range(polls + 1):
+            if attempt:
+                sleep(SOURCE_WAIT_SECONDS)
+            if reuse and (cached := store._lookup(request)) is not None:
+                return cached
+            if polls and (backoff := _active_backoff(store, watch)):
+                keys, retry_at = backoff
+                break
         store.dependencies.update({key: retry_at.isoformat() for key in keys})
         raise SourceDependencyBusy(keys, retry_at)
     gate_id, source_claim = reservation
@@ -155,6 +175,6 @@ def capture_source(store, *, request, fetch, reuse=True):
         _reopen_gate(gate, now)
         result = store.record(request, payload, db=db)
         finish_work(db, source_claim, state="ready", result={"source": result[1], "consecutive_failures": 0},
-                    retry_at=database_now(db) + store.ttl)
+                    retry_at=aware(datetime.fromisoformat(result[1]["expires_at"])))
     store.remember(result)
     return result

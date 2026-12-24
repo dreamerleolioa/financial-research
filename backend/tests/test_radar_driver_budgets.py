@@ -4,9 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import textwrap
 
 import pytest
+import yaml
 
 from run_daily_radar_jobs import run
 
@@ -109,20 +109,26 @@ def test_registration_is_checkpointed_when_no_work_request_fits(tmp_path):
     assert saved['job_refs'] == [{'job_id': 7, 'run_date': DAY}]
 
 
-@pytest.mark.parametrize('schedule,step,lanes,limit', [
-    ('*/30 * * * *', '', None, 150),
-    ('30 9 * * 1-5', '', None, 150),
-    ('30 13 * * 1-5', '', 'publication', 2000),
-    ('15 18 * * 1-5', '', 'signal_close,next_open', 2000),
-    ('30 16 * * 1-5', '', 'publication', 2000),
-    ('0 23 * * 1-5', '', 'publication', 2000),
-    ('', 'run-forward-validation', 'signal_close,next_open', 2000),
+@pytest.mark.parametrize('owner,schedule,step,lanes,limit,seconds,resume', [
+    ('radar', '*/30 * * * *', '', None, 150, 1200, True),
+    ('radar', '30 9 * * 1-5', '', None, 150, 1200, False),
+    ('radar', '30 13 * * 1-5', '', 'publication', 2000, 1200, False),
+    ('radar', '30 16 * * 1-5', '', 'publication', 2000, 1200, False),
+    ('radar', '0 23 * * 1-5', '', 'publication', 2000, 1200, False),
+    ('validation', '15 0-17,19-23 * * *', '', None, 300, 1200, True),
+    ('validation', '45 8,9,22 * * 0,6', '', None, 300, 1200, True),
+    ('validation', '15 18 * * 1-5', '', 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '45 22 * * 1-5', '', 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '', 'run-forward-validation', 'signal_close,next_open', 2000, 1500, False),
 ])
-def test_actual_workflow_assigns_capacity_without_extending_time(tmp_path, schedule, step, lanes, limit):
-    filename = 'daily-radar-validation.yml' if lanes == 'signal_close,next_open' else 'daily-radar.yml'
-    workflow = (Path(__file__).parents[2]/'.github/workflows'/filename).read_text()
-    section = workflow.split('      - name: Register intent or resume stored dates', 1)[1]
-    script = textwrap.dedent(section.split('        run: |\n', 1)[1].split('\n      - name:', 1)[0])
+def test_actual_workflow_assigns_capacity(tmp_path, owner, schedule, step, lanes, limit, seconds, resume):
+    filename = 'daily-radar-validation.yml' if owner == 'validation' else 'daily-radar.yml'
+    workflow = yaml.load((Path(__file__).parents[2]/'.github/workflows'/filename).read_text(), Loader=yaml.BaseLoader)
+    if schedule:
+        assert {'cron': schedule} in workflow['on']['schedule']
+    job = workflow['jobs']['durable-' + owner]
+    assert job['timeout-minutes'] == ('30' if owner == 'validation' else '25')
+    script = next(item['run'] for item in job['steps'] if item.get('name') == 'Register intent or resume stored dates')
     stub = tmp_path/'python'
     stub.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
     stub.chmod(0o755)
@@ -132,15 +138,61 @@ def test_actual_workflow_assigns_capacity_without_extending_time(tmp_path, sched
     arguments = json.loads(result.stdout)
     assert arguments[0] == '.github/scripts/run_daily_radar_jobs.py'
     parser = argparse.ArgumentParser()
+    parser.add_argument('--owner')
+    parser.add_argument('--run-date')
+    parser.add_argument('--known-validation-gaps')
     parser.add_argument('--max-work', type=int)
     parser.add_argument('--max-seconds', type=int)
     parser.add_argument('--require-lanes')
     parser.add_argument('--resume', action='store_true')
     args, _ = parser.parse_known_args(arguments[1:])
     assert args.max_work == limit
-    assert args.max_seconds == 1200
+    assert args.max_seconds == seconds
+    assert args.owner == owner
     assert args.require_lanes == lanes
-    assert args.resume == (schedule == '*/30 * * * *')
+    assert args.resume == resume
+    assert args.run_date == (None if resume else DAY)
+    assert args.known_validation_gaps == (
+        '.github/data/daily-radar-known-validation-gaps.json' if owner == 'validation' and not resume else None)
+
+
+def test_dated_validation_reserves_last_300_seconds_for_gap_pages(tmp_path, monkeypatch):
+    from ai_stock_sentinel.radar_gap_contract import COMPARISON_VERSION, baseline_digest
+
+    monkeypatch.setenv('RADAR_GAP_REPORT_PAGES', 'true')
+    baseline = tmp_path / 'baseline.json'
+    baseline.write_text(json.dumps({'version': 'radar-known-validation-gaps-v1', 'as_of_date': DAY, 'gaps': []}))
+    identity = dict(job_id=7, requested_run_date=DAY, effective_run_date=DAY)
+    ref = dict(id='a' * 64, run_date=DAY, baseline_digest=baseline_digest(DAY, []),
+               baseline_applicable=True, state='pending', step=0)
+    now, pages = 0, []
+
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True)
+
+    def write(url, *args, **kwargs):
+        nonlocal now
+        if url.endswith('/jobs?owner=validation'):
+            return identity | {'gap_report': ref}
+        if '/jobs/7/advance' in url:
+            # A full 180-second request fits at 1,020 seconds but no longer at 1,021.
+            now += 170 if now < 1020 else 1
+            return identity | {'advanced_count': 1, 'runnable_now': True}
+        pages.append(now)
+        now += 90
+        if len(pages) < 5:
+            return ref | {'step': len(pages)}
+        lane = dict(ready=True, calendar_ready=True, unresolved_count=0, comparison={'known': 0, 'new': 0})
+        report = dict(identity, version=COMPARISON_VERSION, market='TW', scope='validation',
+                      baseline_digest=ref['baseline_digest'], validation={'signal_close': lane, 'next_open': lane})
+        return ref | {'step': 5, 'state': 'complete', 'report': report}
+
+    result = run(endpoint='https://example.test', token='secret', output_dir=tmp_path, owner='validation',
+                 run_date=DAY, max_work=2000, max_seconds=1500, require_lanes=('signal_close', 'next_open'),
+                 known_validation_gaps=baseline, read=read, write=write, clock=lambda: now)
+    assert result['advanced_requests'] == 7
+    assert pages == [1021, 1111, 1201, 1291, 1381]
+    assert result['readiness_deadline_passed'] is True
 
 
 def test_radar_can_finish_copying_memberships_with_occupied_general_lease(tmp_path):

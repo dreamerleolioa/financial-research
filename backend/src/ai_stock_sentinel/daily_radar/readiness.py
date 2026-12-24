@@ -29,7 +29,7 @@ from ai_stock_sentinel.daily_radar.research_validation import (
 )
 from ai_stock_sentinel.daily_radar.trading_calendar import CalendarEvidenceIndex, load_calendar, stored_calendars
 from ai_stock_sentinel.daily_radar.terminal_integrity import terminal_evidence_matches
-from ai_stock_sentinel.daily_radar.trading_status import HISTORICAL_CMODE_UNAVAILABLE, NO_TRADE_REASON
+from ai_stock_sentinel.daily_radar.trading_status import ENTRY_REASONS, HISTORICAL_CMODE_UNAVAILABLE, NO_TRADE_REASON
 from ai_stock_sentinel.daily_radar.validation_inputs import (
     has_prior_observation, observation_origin_only_drift, validation_candidate_revision, validation_inputs_match,
     ORIGIN_SHIFTED, UNVERIFIED,
@@ -40,7 +40,7 @@ from ai_stock_sentinel.radar_gap_contract import digest, validation_gap_key
 
 def recovery_action(reason):
     """Stable classes consumed by reports and the durable executor."""
-    if reason == NO_TRADE_REASON:
+    if reason == NO_TRADE_REASON or reason in ENTRY_REASONS:
         return None
     if reason in {"conflicting_price_records", "adjusted_history_changed", "price_basis_mismatch",
                   "research_basis_mismatch", "terminal_evidence_unverified", "calendar_evidence_conflict",
@@ -92,7 +92,7 @@ def classify_window(candidate, row, *, basis, window, as_of_date, calendar, requ
         reason = row["skip_reason"] or "validation_not_available"
         terminal = (reason in RESEARCH_TERMINAL_REASONS if basis == "next_open"
                     else reason in SIGNAL_TERMINAL_REASONS)
-        if terminal and not terminal_evidence_matches(candidate, row, basis=basis,
+        if (terminal or reason in ENTRY_REASONS) and not terminal_evidence_matches(candidate, row, basis=basis,
                 sessions=future[:window], as_of_date=as_of_date):
             terminal, reason = False, "terminal_evidence_unverified"
         state = "terminal" if terminal else "retryable"

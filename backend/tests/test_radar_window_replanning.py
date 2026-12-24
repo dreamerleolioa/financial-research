@@ -381,7 +381,7 @@ def test_inventory_collects_unrecorded_reduction_only_before_policy_review(db, p
     ("3706.TW", "signal_close", "official_corporate_action_in_window", ["權息", "權"], False),
     ("1808.TW", "signal_close", "official_corporate_action_in_window", ["息", "減資"], True),
     ("1808.TW", "next_open", "official_corporate_action_in_window", ["息", "減資"], True),
-    ("3680.TWO", "signal_close", "adjustment_factor_unverified", [], False),
+    ("3680.TWO", "signal_close", "adjustment_factor_unverified", [], True),
     ("9933.TW", "signal_close", "signal_price_anchor_mismatch", [], False),
     ("1815.TWO", "signal_close", "signal_price_anchor_mismatch", [], False),
     ("3714.TW", "next_open", "official_corporate_action_in_window", ["減資"], False),
@@ -558,7 +558,8 @@ def test_parked_twse_mixed_issue_is_reopened_once(replay_db, lane, ordinary_divi
          "official_event_review": {"events": [{"family": "reduction", "effective_date": day}]},
      }}]}, True),
     ("signal_close", "2345.TW", "adjustment_factor_unverified", lambda _day: {}, True),
-    ("signal_close", "3680.TWO", "adjustment_factor_unverified", lambda _day: {}, False),
+    ("signal_close", "3680.TWO", "adjustment_factor_unverified", lambda _day: {}, True),
+    ("next_open", "3680.TWO", "adjustment_factor_unverified", lambda _day: {}, False),
     ("signal_close", "2890.TW", "signal_price_anchor_mismatch", lambda _day: {}, True),
     ("signal_close", "1808.TW", "official_corporate_action_in_window",
      lambda day: {"after": [{"outcome": {"official_event_review": {"events": [
@@ -725,13 +726,16 @@ def test_reduction_with_face_value_change_stays_parked_during_stock_day_cooldown
     ("signal_close", "2323.TW", "official_validation_price_missing", None, False),
     ("next_open", "3680.TWO", "adjustment_factor_unverified", None, False),
 ])
-def test_v4_reconciles_affected_v3_windows_once(db, lane, symbol, reason, event_day, expected):
+@pytest.mark.parametrize("policy", ["radar-review-rules-v3", "radar-review-rules-v5"])
+def test_reconciles_affected_prior_windows_once(db, lane, symbol, reason, event_day, expected, policy):
+    if policy == "radar-review-rules-v5":
+        expected = lane == "signal_close" and reason == "adjustment_factor_unverified"
     _, job = setup(db, lane=lane)
     window, = active(db, job)
     events = [{"family": "rights", "notice": "除權息", "effective_date": event_day}] if event_day else []
     window.scope = window.scope | {"symbol": symbol}
     window.state, window.reason, window.retry_at = "needs_review", reason, None
-    window.result = {"review_rules_policy": "radar-review-rules-v3", "after": [
+    window.result = {"review_rules_policy": policy, "after": [
         {"skip_reason": reason, "outcome": {"official_event_review": {"events": events}}}]}
     db.commit()
     reconcile_job(db, job.id, now=NOW)

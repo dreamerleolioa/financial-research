@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from ai_stock_sentinel.calibration.forward_validation import number, parse_date
 from ai_stock_sentinel.calibration import official_corporate_actions as actions, twse_rights_recovery as twse
 from ai_stock_sentinel.daily_radar.forward_validation import _proven_termination
+from ai_stock_sentinel.daily_radar import trading_status
 from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_KEY, NO_TRADE_REASON, matches_no_trade
 
 
@@ -132,6 +133,15 @@ def _locked_dividends_match(row, symbol, proof):
     return True
 
 
+def entry_matches_calendar(row, calendar, *, symbol, signal):
+    cutoff, window = parse_date(row.get("evaluation_as_of_date")), int(row["window_days"])
+    if calendar is None or signal not in calendar.sessions or cutoff is None or window < 1:
+        return False
+    sessions = [d for d in calendar.sessions if signal < d <= cutoff][:window]
+    return len(sessions) == window and terminal_evidence_matches(
+        {"record_date": signal, "symbol": symbol}, row, basis="next_open", sessions=sessions, as_of_date=cutoff)
+
+
 def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
     """Missing proof is unresolved; signal-level reasons need no future prices."""
     signal, target = parse_date(candidate.get('record_date')), sessions[-1]
@@ -160,6 +170,17 @@ def terminal_evidence_matches(candidate, row, *, basis, sessions, as_of_date):
         return row.get('status') == 'skipped' and parse_date(row.get('target_date')) == target and _proven_termination(
             symbol=candidate['symbol'], signal_date=signal, target_date=target,
             evaluation_date=evaluation, payload=payload)
+    if reason in trading_status.ENTRY_REASONS:
+        if (basis != "next_open" or row.get("status") != "skipped" or evaluation < target
+                or row.get("window_days") != len(sessions) or parse_date(row.get("target_date")) != target
+                or payload.get("return_basis") != "next_open" or payload.get("price_basis") != "unadjusted_price"
+                or payload.get("entry_date") != str(sessions[0]) or payload.get("expected_target_date") != str(target)):
+            return False
+        if reason == trading_status.ENTRY_SUSPENDED_REASON:
+            return trading_status.ENTRY_NO_TRADE_KEY not in payload and trading_status.matches(
+                payload.get(trading_status.ENTRY_SUSPENDED_KEY), symbol=candidate["symbol"], target=sessions[0])
+        return trading_status.ENTRY_SUSPENDED_KEY not in payload and matches_no_trade(
+            payload.get(trading_status.ENTRY_NO_TRADE_KEY), symbol=candidate["symbol"], target=sessions[0])
     if reason == NO_TRADE_REASON:
         return (row.get("status") == "skipped" and evaluation >= target and parse_date(row.get("target_date")) == target
                 and payload.get("expected_target_date") == str(target)
