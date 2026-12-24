@@ -81,7 +81,7 @@ jobs:
     needs: resolve-run-context
     if: always() && vars.DAILY_RADAR_RELIABILITY_ENABLED == 'true' && (needs.resolve-run-context.result == 'skipped' || needs.resolve-run-context.result == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     concurrency:
       group: daily-radar-validation-durable
       cancel-in-progress: false
@@ -97,11 +97,11 @@ jobs:
           DAILY_RADAR_SCHEDULE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
-          args=(--owner validation --output-dir "$RUNNER_TEMP/radar-validation" --max-seconds 1200)
+          args=(--owner validation --output-dir "$RUNNER_TEMP/radar-validation")
           if [[ -n "$DAILY_RADAR_SCHEDULE" && "$DAILY_RADAR_SCHEDULE" != *' 1-5' ]]; then
-            args+=(--resume --max-work 150)
+            args+=(--max-seconds 1200 --resume --max-work 300)
           else
-            args+=(--run-date "$DAILY_RADAR_RUN_DATE" --max-work 2000 --require-lanes signal_close,next_open
+            args+=(--max-seconds 1500 --run-date "$DAILY_RADAR_RUN_DATE" --max-work 2000 --require-lanes signal_close,next_open
                    --known-validation-gaps .github/data/daily-radar-known-validation-gaps.json)
           fi
           python .github/scripts/run_daily_radar_jobs.py "${args[@]}"

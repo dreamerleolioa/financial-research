@@ -20,8 +20,9 @@ MIXED_ISSUE_POLICY = "twse-mixed-paid-issue-v1"
 PREVIOUS_REVIEW_RULES_POLICY = "radar-review-rules-v2"
 V3_POLICY = "radar-review-rules-v3"
 V4_POLICY = "radar-review-rules-v4"
-REVIEW_RULES_POLICY = "radar-review-rules-v5"
-REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, V3_POLICY, V4_POLICY, REVIEW_RULES_POLICY)
+V5_POLICY = "radar-review-rules-v5"
+REVIEW_RULES_POLICY = "radar-review-rules-v6"
+REVIEW_RULES_POLICIES = (PREVIOUS_REVIEW_RULES_POLICY, V3_POLICY, V4_POLICY, V5_POLICY, REVIEW_RULES_POLICY)
 REVIEW_RULES_REASONS = {
     "official_corporate_action_in_window", "adjustment_factor_unverified", "signal_price_anchor_mismatch",
     "official_validation_price_missing", "validation_price_source_unavailable",
@@ -273,6 +274,10 @@ def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed
     history = (scope.get("review_rules_policy"), result.get("review_rules_policy"), scope.get("review_rules_policy_scheduled"))
     if REVIEW_RULES_POLICY in history:
         return False
+    if window.reason == "adjustment_factor_unverified":
+        return window.lane == "signal_close" and scope.get("symbol", "").endswith((".TW", ".TWO"))
+    if V5_POLICY in history:
+        return False
     if reviewed_v4 or V4_POLICY in history:
         if (window.lane != "signal_close" or window.reason != "signal_price_anchor_mismatch"
                 or not result.get("source_observations")):
@@ -286,7 +291,7 @@ def _review_rules_replay_due(db, window, scope, result, *, reviewed_v2, reviewed
         return symbol.endswith(".TWO") and window.lane in {"signal_close", "next_open"}
     if window.reason == "validation_price_source_unavailable":
         return window.lane == "signal_close" and symbol.endswith(".TW")
-    if window.reason in {"adjustment_factor_unverified", "signal_price_anchor_mismatch"}:
+    if window.reason == "signal_price_anchor_mismatch":
         if window.lane != "signal_close":
             return False
         if not reviewed_v2 and symbol.endswith(".TW"):
@@ -420,7 +425,7 @@ def reopen_reviewed_action(db, window, now):
     waits = result.get('source_dependencies') or {}
     policies = (scope.get('review_rules_policy'), result.get('review_rules_policy'))
     history = (*policies, scope.get('review_rules_policy_scheduled'))
-    reviewed_v4 = V4_POLICY in history
+    reviewed_v4 = V5_POLICY in history or V4_POLICY in history
     reviewed_v3 = reviewed_v4 or V3_POLICY in history
     reviewed_v2 = reviewed_v3 or PREVIOUS_REVIEW_RULES_POLICY in history
     review_rules = _review_rules_replay_due(db, window, scope, result, reviewed_v2=reviewed_v2,

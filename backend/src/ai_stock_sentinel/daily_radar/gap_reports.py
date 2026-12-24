@@ -23,7 +23,7 @@ PAGE_SIZE = 200
 MAX_BATCH_PAGES = 50
 BATCH_SECONDS = 8.0
 # Increment for changes to readiness or aggregation semantics without a domain version.
-REPORT_POLICY_VERSION = 1
+REPORT_POLICY_VERSION = 2
 
 
 def _policy():

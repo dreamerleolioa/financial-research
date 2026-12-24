@@ -23,6 +23,9 @@ VERSION = 'official-target-suspension-v1'
 NO_TRADE_REASON = "target_session_no_trade"
 NO_TRADE_KEY = "official_target_no_trade"
 NO_TRADE_VERSION = "official-target-no-trade-v1"
+ENTRY_SUSPENDED_REASON, ENTRY_SUSPENDED_KEY = "entry_session_suspended", "official_entry_suspension"
+ENTRY_NO_TRADE_REASON, ENTRY_NO_TRADE_KEY = "entry_session_no_trade", "official_entry_no_trade"
+ENTRY_REASONS = frozenset({ENTRY_SUSPENDED_REASON, ENTRY_NO_TRADE_REASON})
 HISTORICAL_CMODE_UNAVAILABLE = "tpex_cmode_historical_snapshot_unavailable"
 
 
@@ -355,12 +358,31 @@ def _no_trade_proof(official, symbol, target):
     return proof if matches_no_trade(proof, symbol=symbol, target=target) else None
 
 
-def no_trade_outcome(row, candidate, days, official):
+def entry_event(official, symbol, entry):
+    from ai_stock_sentinel.daily_radar.price_acceptance import has_trade
+    if has_trade(official.stock, entry) or str(entry) in official.partial_stock_dates:
+        return None
+    proof = official.entry_suspensions.get(str(entry))
+    if matches(proof, symbol=symbol, target=entry):
+        return ENTRY_SUSPENDED_REASON, ENTRY_SUSPENDED_KEY, proof
+    if str(entry) not in official.entry_suspension_errors and (proof := _no_trade_proof(official, symbol, entry)):
+        return ENTRY_NO_TRADE_REASON, ENTRY_NO_TRADE_KEY, proof
+    return None
+
+
+def no_trade_outcome(row, candidate, days, official, *, check_entry=False):
     from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_input
 
     if row.get("skip_reason") not in {"missing_future_price", "missing_benchmark"}:
         return None
     target = days[-1]
+    if (check_entry and len(days) == row["window_days"] + 1 and target <= parse_date(row["evaluation_as_of_date"])
+            and (event := entry_event(official, candidate["symbol"], days[1]))):
+        reason, key, proof = event
+        return bind_validation_input(candidate, row | {
+            "status": "skipped", "skip_reason": reason, "target_date": str(target),
+            "outcome": {"return_basis": "next_open", "price_basis": "unadjusted_price",
+                        "expected_target_date": str(target), "entry_date": str(days[1]), key: proof}})
     proof = _no_trade_proof(official, candidate["symbol"], target)
     if proof is None:
         return None

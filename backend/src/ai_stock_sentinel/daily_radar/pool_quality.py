@@ -9,9 +9,11 @@ from typing import Any
 
 from ai_stock_sentinel.calibration.forward_validation import candidate_key, number, parse_date
 from ai_stock_sentinel.daily_radar.trading_calendar import MaturityCalendar, pending_window_is_immature
+from ai_stock_sentinel.daily_radar.trading_status import ENTRY_REASONS
 
 PARTIAL_COVERAGE_MIN_PERCENT = 85
 EXCLUDED_MARKET_EVENT_REASONS = frozenset({
+    *ENTRY_REASONS,
     "stock_split_in_window", "stock_distribution_in_window", "cash_reduction_in_window",
     "target_session_suspended", "trading_terminated_in_window",
     "cash_reduction_halt_in_window", "loss_reduction_halt_in_window", "target_session_no_trade",

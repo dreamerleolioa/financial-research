@@ -32,6 +32,7 @@ from ai_stock_sentinel.daily_radar.observation_validation import (
     canonical_radar_run_ids, evaluate_observation, load_observation_origins, observation_report, strategy_cohort,
 )
 from ai_stock_sentinel.daily_radar.scoring import RULE_VERSION, SCORING_VERSION
+from ai_stock_sentinel.daily_radar.trading_status import ENTRY_NO_TRADE_KEY, ENTRY_REASONS, ENTRY_SUSPENDED_KEY
 from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_KEY, NO_TRADE_REASON, matches_no_trade
 from ai_stock_sentinel.daily_radar.validation_inputs import bind_validation_inputs, checked_validation_inputs
 from ai_stock_sentinel.db.models import (
@@ -684,6 +685,26 @@ def upsert_forward_validation_results(
         incoming_cutoff = _parse_date(outcome.get('evaluation_as_of_date'))
         incoming_payload = _mapping(outcome.get("outcome"))
         saved_payload = _mapping(existing.outcome) if existing is not None else {}
+        has_entry = (outcome.get("skip_reason") in ENTRY_REASONS or ENTRY_SUSPENDED_KEY in incoming_payload
+                     or ENTRY_NO_TRADE_KEY in incoming_payload)
+        saved_entry = research_window and existing is not None and existing.skip_reason in ENTRY_REASONS
+        if has_entry or saved_entry:
+            from ai_stock_sentinel.daily_radar.terminal_integrity import entry_matches_calendar
+
+            saved_cutoff = existing.evaluation_as_of_date if saved_entry else None
+            cutoff = max(filter(None, (incoming_cutoff, saved_cutoff)), default=None)
+            entry_cal = calendar or (cutoff and load_calendar(session, start_date=signal_date, as_of_date=cutoff))
+            if has_entry:
+                if (not research_window or outcome.get("skip_reason") not in ENTRY_REASONS
+                        or not entry_matches_calendar(outcome, entry_cal, symbol=candidate_symbol, signal=signal_date)):
+                    raise ValueError("invalid_entry_session_evidence")
+                if existing is not None and existing.status == "validated":
+                    continue
+            if saved_entry:
+                fields = ("status", "skip_reason", "outcome", "target_date", "window_days", "evaluation_as_of_date")
+                saved = {key: getattr(existing, key) for key in fields}
+                if entry_matches_calendar(saved, entry_cal, symbol=candidate_symbol, signal=signal_date):
+                    continue
         has_suspension = (outcome.get("skip_reason") == "target_session_suspended"
                           or existing is not None and existing.skip_reason == "target_session_suspended")
         expected_day = None
@@ -1133,6 +1154,10 @@ def exclude_persisted_daily_radar_windows(
     prior_present = (payload['historical_repair'].has_key('prior_evidence') if dialect == 'postgresql'
                      else func.json_type(payload, '$.historical_repair.prior_evidence').is_not(None))
     def complete_window(row):
+        if row["skip_reason"] in ENTRY_REASONS:
+            from ai_stock_sentinel.daily_radar.terminal_integrity import entry_matches_calendar
+            return validation_version == rights.RESEARCH_VERSION and entry_matches_calendar(
+                row, calendar, symbol=row["symbol"], signal=row["run_date"])
         if validation_version == FORWARD_VALIDATION_VERSION and row['skip_reason'] in corporate_actions.TERMINAL_REASONS:
             from ai_stock_sentinel.daily_radar.signal_action_evidence import matches_calendar
             return matches_calendar(row, calendar, symbol=row['symbol'], signal=row['run_date'], cutoff=row['evaluation_as_of_date'],

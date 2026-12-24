@@ -5,6 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import math
+import re
 from time import monotonic
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -29,6 +30,7 @@ TPEX = "https://www.tpex.org.tw"
 TPEX_STOCK_PATH = "/www/zh-tw/afterTrading/tradingStock"
 TPEX_CMODE_PATH = "/openapi/v1/tpex_cmode"
 OHLC_FIELDS = ("open", "high", "low", "close")
+DAILY_CHANGE = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 
 
 class ResearchSourceError(ValueError):
@@ -146,6 +148,7 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
         self.twse_price_reports = {}
         self._partial_stock_prices = set()
         self._no_trade_reports = {}
+        self._daily_changes = {}
         self.diagnostics = []
         self.budget_limit = None
         self.source_store = source_store if source_store is not None else store_for_session(session)
@@ -334,6 +337,8 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
         with self._cache_report_failure(key):
             if symbol.endswith(".TWO"):
                 rows, payload, source = self._tpex_stock_month(symbol, month)
+                table, day_field = payload["tables"][0], "日 期"
+                change_field = "漲跌" if "漲跌" in table["fields"] else "漲跌價差"
                 # TPEx retains placeholder prices as None.
                 inspect_raw = any(row[k] is None or row[k] <= 0 for row in rows for k in OHLC_FIELDS)
             else:
@@ -349,6 +354,7 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
                         or not isinstance(payload.get("data"), list) or payload["total"] != len(payload["data"])):
                     raise ValueError("official_research_incomplete_month_report")
                 rows = [row | {"official_price_report": source} for row in self._twse_month_rows(symbol, payload)]
+                table, day_field, change_field = payload, "日期", "漲跌價差"
                 if source and (source_url := source.get("source_url")):
                     self.twse_price_reports[source_url] = payload
                 # STOCK_DAY normalization drops rows with placeholder prices.
@@ -363,8 +369,20 @@ class RecoveringResearchPriceProvider(YFinanceResearchPriceProvider):
                     self._no_trade_reports.update({(symbol, day): (source, payload) for day in no_trade})
                 if symbol.endswith(".TWO") and no_trade:
                     rows = [row for row, day in zip(rows, days, strict=True) if day not in no_trade]
+            fields = table.get("fields") or []
+            if rows and symbol != "TAIEX" and fields.count(day_field) == fields.count(change_field) == 1:
+                d, c = fields.index(day_field), fields.index(change_field)
+                traded = {row["date"] for row in rows}
+                for raw in table["data"]:
+                    if len(raw) > max(d, c) and (day := str(_twse_trade_date(str(raw[d]).strip()))) in traded:
+                        text = str(raw[c]).strip()
+                        self._daily_changes[symbol, day] = _number(text) if DAILY_CHANGE.fullmatch(text) else None
         self.cache[key] = sorted(rows, key=lambda row: row["date"])
         return self.cache[key]
+
+    def official_daily_changes(self, symbol, *, start_date, end_date):
+        return {day: change for (ticker, day), change in self._daily_changes.items()
+                if ticker == symbol and start_date.isoformat() <= day <= end_date.isoformat()}
 
     def official_no_trade_evidence(self, symbol, *, start_date, end_date):
         """Return only already captured reports, detached from the provider cache."""

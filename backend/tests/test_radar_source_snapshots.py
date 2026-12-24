@@ -72,6 +72,72 @@ def test_expiry_creates_new_revision_and_preserves_old_payload(archive):
         assert db.get(RadarSourceSnapshot, first['snapshot_id']).payload == {'price': 100}
 
 
+@pytest.mark.parametrize('provider,path,params', [
+    ('twse', '/exchangeReport/STOCK_DAY', {'date': '20240201'}),
+    ('twse', '/indicesReport/MI_5MINS_HIST', {'date': '20240229'}),
+    ('tpex', '/www/zh-tw/afterTrading/tradingStock', {'date': '2024/02/01'}),
+])
+def test_official_report_ttl_uses_taipei_midnight_and_inclusive_five_day_cutoff(archive, provider, path, params):
+    midnight = datetime(2024, 3, 4, 16, tzinfo=timezone.utc)  # March 5 in Taipei
+    now = midnight - timedelta(seconds=1)
+    store = SourceSnapshotStore(archive, clock=lambda: now)
+    origin = 'https://www.twse.com.tw' if provider == 'twse' else 'https://www.tpex.org.tw'
+    request = dict(provider=provider, url=origin + path, params=params)
+    _, recent = store.capture(**request, fetch=lambda: {})
+    assert datetime.fromisoformat(recent['expires_at']) == now + timedelta(minutes=10)
+    now = midnight
+    historical = store.capture(**request, fetch=lambda: {'revision': 2}, reuse=False)
+    assert datetime.fromisoformat(historical[1]['expires_at']) == now + timedelta(hours=6)
+    now += timedelta(hours=6) - timedelta(seconds=1)
+    assert store.capture(**request, fetch=lambda: pytest.fail('premature refresh')) == historical
+    now += timedelta(seconds=1)
+    assert store.capture(**request, fetch=lambda: {'revision': 3})[0] == {'revision': 3}
+
+
+@pytest.mark.parametrize('path,params', [
+    ('/exchangeReport/STOCK_DAY', {'date': '20240301'}),
+    ('/exchangeReport/STOCK_DAY', {'date': '20240230'}),
+    ('/exchangeReport/STOCK_DAY', {'endDate': '20240101'}),
+    ('/rwd/zh/exRight/TWT49U', {'endDate': '20240229'}),
+    ('/exchangeReport/TWTAUU', {'endDate': '20240229'}),
+    ('/rwd/zh/change/TWTB8U', {'endDate': '20240229'}),
+    ('/www/zh-tw/bulletin/exDailyQ', {'endDate': '2024/02/29'}),
+    ('/www/zh-tw/bulletin/revivt', {'endDate': '2024/02/29'}),
+    ('/rwd/zh/exRight/TWT49U', {'endDate': '20240320'}),
+    ('/rwd/zh/exRight/TWT49U', {'endDate': '2024-01-01'}),
+    ('/rwd/zh/exRight/TWT49U', {'endDate': None}),
+    ('/rwd/zh/exRight/TWT49UDetail', {'endDate': '20240101'}),
+    ('/openapi/v1/tpex_cmode', {}),
+])
+def test_current_unknown_and_invalid_reports_keep_default_ttl(archive, path, params):
+    now = datetime(2024, 3, 24, tzinfo=timezone.utc)
+    provider, origin = ('tpex', 'https://www.tpex.org.tw') if path.startswith(('/www/', '/openapi/')) else (
+        'twse', 'https://www.twse.com.tw')
+    store = SourceSnapshotStore(archive, clock=lambda: now)
+    _, proof = store.capture(provider=provider, url=origin + path, params=params, fetch=lambda: {})
+    assert datetime.fromisoformat(proof['expires_at']) == now + timedelta(minutes=10)
+
+
+@pytest.mark.parametrize('ttl', [timedelta(seconds=3), timedelta(hours=12)])
+def test_historical_report_respects_explicit_store_ttl(archive, ttl):
+    now = datetime(2024, 3, 24, tzinfo=timezone.utc)
+    store = SourceSnapshotStore(archive, clock=lambda: now, ttl=ttl)
+    _, proof = store.capture(provider='twse', url='https://www.twse.com.tw/exchangeReport/STOCK_DAY',
+                             params={'date': '20240201'}, fetch=lambda: {})
+    assert datetime.fromisoformat(proof['expires_at']) == now + ttl
+
+
+def test_sdk_and_provider_chain_results_keep_default_ttl(archive):
+    now = datetime(2024, 3, 24, tzinfo=timezone.utc)
+    store = SourceSnapshotStore(archive, clock=lambda: now)
+    _, sdk = store.capture_sdk(operation='research-unadjusted-history', fetch=lambda: {},
+        params={'symbol': '2330.TW', 'start_date': '2024-01-01', 'end_date': '2024-01-31'})
+    _, chain = store.capture_operation(operation='avwap-history', fetch=lambda: {},
+        params={'symbol': '2330.TW', 'run_date': '2024-01-31'})
+    for proof in (sdk, chain):
+        assert datetime.fromisoformat(proof['expires_at']) == now + timedelta(minutes=10)
+
+
 def test_two_provider_instances_share_report_but_revalidate_bad_month(archive):
     store = SourceSnapshotStore(archive)
     calls = []

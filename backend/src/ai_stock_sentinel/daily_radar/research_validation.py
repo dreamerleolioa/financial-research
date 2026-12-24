@@ -29,9 +29,10 @@ from ai_stock_sentinel.daily_radar.forward_validation import (
 )
 from ai_stock_sentinel.daily_radar.price_acceptance import (
     AcceptedPrices, accept_next_open_prices, lock_reviewed_next_open, refused_prices,
+    _quote, quotes_match, vendor_missing_suffix_length,
 )
 from ai_stock_sentinel.daily_radar.source_work import SourceDependencyBusy
-from ai_stock_sentinel.daily_radar.trading_status import NO_TRADE_REASON
+from ai_stock_sentinel.daily_radar.trading_status import ENTRY_REASONS, NO_TRADE_REASON
 from ai_stock_sentinel.daily_radar.work_queue import LostLease
 
 
@@ -40,7 +41,7 @@ RESEARCH_PRICE_BASIS = "unadjusted_price"
 RESEARCH_COSTS = (0.0, 0.5, 1.0)
 RESEARCH_TERMINAL_REASONS = TERMINAL_FORWARD_VALIDATION_SKIP_REASONS | {
     "stock_split_in_window", "candidate_price_date_missing", "future_candidate_price", NO_TRADE_REASON,
-} | corporate_actions.TERMINAL_REASONS
+} | corporate_actions.TERMINAL_REASONS | ENTRY_REASONS
 RESEARCH_RESUME_BATCH_SIZE = 512
 RESEARCH_RESUME_VERSIONS = ("daily-radar-next-open-price-v1", RESEARCH_VALIDATION_VERSION)
 
@@ -715,8 +716,11 @@ def _evaluate_locked_next_open(candidate, days, *, yahoo, benchmark, official, p
         return delisted
     if suspended := suspended_outcome(base, candidate, days, official):
         return suspended
-    if no_trade := no_trade_outcome(base, candidate, days, official):
+    if no_trade := no_trade_outcome(base, candidate, days, official, check_entry=True):
         return no_trade
+    if error := official.entry_suspension_errors.get(entry_date):
+        return bind_validation_input(candidate, refused_prices(base | {"target_date": str(days[-1])},
+            "official_suspension_report_unavailable", replace(official, suspension_error=error)))
     if missing := historical_cmode_outcome(base, candidate, days, official, accepted.reason):
         return missing
     if (accepted.reason == "official_corporate_action_in_window"
@@ -784,10 +788,32 @@ def _fill_missing_vendor_prices(current, cached):
     return [*current, *(row for row in cached if row["date"] not in dates)]
 
 
+def _complete_index_tail(rows, days, official):
+    from ai_stock_sentinel.daily_radar.next_open_official_repair import _prices
+    missing = vendor_missing_suffix_length(rows, days)
+    if not missing:
+        return rows
+    dates = list(map(str, days))
+    if any((official.benchmark.get(d) or {}).get("date") != d for d in dates):
+        return rows
+    try:
+        index = _prices([official.benchmark[d] for d in dates], days, "TAIEX")
+    except (KeyError, ValueError):
+        return rows
+    for row in rows:
+        day = row["date"]
+        if day in index and (not _quote(row) or not quotes_match(row, index[day])
+                or row.get("dividends") != 0 or row.get("stock_splits") not in (0, 1)):
+            return rows
+    tail = [{"date": day, **_quote(index[day]), "price_source": index[day]["price_source"],
+             "source_capture": index[day]["official_price_report"]} for day in dates[-missing:]]
+    return [*rows, *rights._unadjusted_rows(tail, "index_not_applicable")]
+
+
 def _collect_locked_research_prices(candidates, pending, *, calendar, request, as_of_date,
                                     collector, provider, durable_window):
     from ai_stock_sentinel.daily_radar.price_acceptance import OfficialPriceEvidence
-    from ai_stock_sentinel.daily_radar.trading_status import vendor_price_targets
+    from ai_stock_sentinel.daily_radar.trading_status import entry_event, vendor_price_targets
 
     by_symbol = defaultdict(list)
     for candidate in candidates:
@@ -802,27 +828,31 @@ def _collect_locked_research_prices(candidates, pending, *, calendar, request, a
         start = min(days[0] for _, days in windows)
         targets = sorted({days[-1] for _, days in windows})
         try:
-            official = collector.collect_targets(symbol, start, targets)
+            entry_days = {days[1] for _, days in windows if len(days) > 2}
+            next_open = getattr(collector, "return_basis", None) == "next_open"
+            options = {"entry_days": entry_days} if next_open and entry_days else {}
+            official = collector.collect_targets(symbol, start, targets, **options)
         except SourceDependencyBusy:
             if durable_window:
                 raise
             official = dict.fromkeys(targets, OfficialPriceEvidence({}, {}, None,
                 suspension_error="research_source_dependency_waiting"))
-        tradable = vendor_price_targets(windows, official, symbol, accept_next_open_prices)
+        open_windows = [(c, days) for c, days in windows
+                        if not entry_event(official[days[-1]], symbol, days[1])]
+        tradable = vendor_price_targets(open_windows, official, symbol, accept_next_open_prices)
         diagnostics = getattr(provider, 'diagnostics', [])
         before_fetch = len(diagnostics)
         yahoo, benchmark = [], []
         unavailable = False
+        benchmark_targets = {target for target in tradable if not official[target].stock.get(str(target))
+            or any(e["effective_date"] <= str(target) and (e["family"] != "rights" or not e.get("cash_dividend"))
+                   for e in official[target].events or ())}
         if tradable:
             try:
                 yahoo = provider.fetch([symbol], start_date=start, end_date=as_of_date).get(symbol, [])
                 # Ordinary next-open calculations use official benchmark bars.
                 # Vendor benchmark history is needed by the corporate-action recovery rules.
-                if any(not official[target].stock.get(str(target))
-                       or any(e["effective_date"] <= str(target) and
-                              (e["family"] != "rights" or not e.get("cash_dividend"))
-                              for e in official[target].events or ())
-                       for target in tradable):
+                if benchmark_targets:
                     benchmark = provider.fetch([request.benchmark_symbol], start_date=start,
                                                end_date=as_of_date).get(request.benchmark_symbol, [])
             except (SourceDependencyBusy, OSError):
@@ -842,6 +872,8 @@ def _collect_locked_research_prices(candidates, pending, *, calendar, request, a
                         saved = cached([request.benchmark_symbol], start_date=days[0],
                                        end_date=days[-1]).get(request.benchmark_symbol, [])
                         window_benchmark = _fill_missing_vendor_prices(benchmark, saved)
+            if request.benchmark_symbol == "TAIEX" and days[-1] in benchmark_targets:
+                window_benchmark = _complete_index_tail(window_benchmark, days, official[days[-1]])
             try:
                 outcomes.append(_evaluate_locked_next_open(candidate, days, yahoo=window_yahoo, benchmark=window_benchmark,
                     official=official[days[-1]], provider=provider, as_of_date=as_of_date,

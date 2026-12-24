@@ -60,6 +60,9 @@ class OfficialPriceEvidence:
     no_trade_dates: Mapping[str, Mapping] = field(default_factory=dict)
     no_trade_reports: Mapping[str, dict] = field(default_factory=dict)
     cmode_historical_unavailable: bool = False
+    entry_suspensions: Mapping[str, dict] = field(default_factory=dict)
+    entry_suspension_errors: Mapping[str, str] = field(default_factory=dict)
+    daily_changes: Mapping[str, float | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -323,6 +326,26 @@ def _rounded_dividend_evidence(event, dividend, previous_close, before, after, e
     return {"date": event["effective_date"], "implied_dividend": implied, "official_dividend": dividend}
 
 
+def _cash_reference_matches(event, close):
+    return (event.get("notice") in {"息", "除息"} and (previous := number(event.get("previous_close"))) is not None
+            and isclose(previous, close, abs_tol=PRICE_ABS_TOL, rel_tol=PRICE_REL_TOL))
+
+
+def _continuous_changes(official, stock, cash, events):
+    for prev, curr in zip(stock, stock[1:]):
+        day, reference = curr["date"], prev["close"]
+        if day not in official.daily_changes or (day in cash and not _cash_reference_matches(events.get(day, {}), reference)):
+            return False
+        change = official.daily_changes[day]
+        if day in cash and change is None:  # e.g. X0.00
+            continue
+        reference -= cash.get(day, 0.)
+        if (type(change) not in (int, float) or number(change) is None
+                or not isclose(reference + change, curr["close"], abs_tol=PRICE_ABS_TOL, rel_tol=PRICE_REL_TOL)):
+            return False
+    return True
+
+
 def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor_evidence):
     dates = [str(day) for day in sessions]
     adjusted = _provider_index(adjusted_rows, set(dates).difference(getattr(official, "no_trade_dates", {})))
@@ -352,11 +375,9 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
     source = [adjusted.get(day, {}) for day in active_dates]
     ratios = [_proportional_factor(row, raw) for row, raw in zip(source, stock, strict=True)]
     versions = {row["source_capture"].get("snapshot_sha256") for row in source if row.get("source_capture")}
-    if (any(ratio is None for ratio in ratios) or len(versions) > 1
-            or versions and any(not row.get("source_capture") for row in source)):
-        return AcceptedPrices(reason="adjustment_factor_unverified")
+    verified = None not in ratios and len(versions) <= 1 and (not versions or all(r.get("source_capture") for r in source))
     if not _events_cover_window(official, dates[1:]):
-        return AcceptedPrices(reason="official_validation_events_unverified")
+        return AcceptedPrices(reason="official_validation_events_unverified" if verified else "adjustment_factor_unverified")
     cash = _cash_dividends(official.events, set(dates[1:]))
     if cash is None:
         return AcceptedPrices(reason="official_corporate_action_in_window")
@@ -375,9 +396,7 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
         covered_calendar
         and all(_observed_forward_open(row) and quotes_match(row, raw)
                 for row, raw in zip(source, stock, strict=True))
-        and all(event.get("notice") in {"息", "除息"}
-                and (previous := number(event.get("previous_close"))) is not None
-                and isclose(previous, prior_closes[event["effective_date"]], abs_tol=PRICE_ABS_TOL, rel_tol=PRICE_REL_TOL)
+        and all(_cash_reference_matches(event, prior_closes[event["effective_date"]])
                 for event in official.events if event["effective_date"] in prior_closes)
     )
     rounding = []
@@ -387,14 +406,13 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
         if dividend >= prev["close"]:
             return AcceptedPrices(reason="adjustment_factor_unverified")
         expected = prev["close"] / (prev["close"] - dividend)
-        observed = after / before
-        if not isclose(observed, expected, rel_tol=FACTOR_TOL) and not (dividend > 0 and verified_raw):
+        if verified and not isclose(after / before, expected, rel_tol=FACTOR_TOL) and not (dividend > 0 and verified_raw):
             if not dividend or not covered_calendar or not events.keys() <= prior_closes.keys():
-                return AcceptedPrices(reason="adjustment_factor_unverified")
-            difference = _rounded_dividend_evidence(events[day], dividend, prev["close"], before, after, expected)
-            if difference is None:
-                return AcceptedPrices(reason="adjustment_factor_unverified")
-            rounding.append(difference)
+                verified = False
+            elif difference := _rounded_dividend_evidence(events[day], dividend, prev["close"], before, after, expected):
+                rounding.append(difference)
+            else:
+                verified = False
         factor *= expected
         factors.append(factor)
     # Keep the original entry and resistance/support scale. Transform every
@@ -403,7 +421,14 @@ def _signal_close_prices(candidate, sessions, adjusted_rows, official, *, anchor
     prices = [row | {key: row[key] * factor * anchor_factor for key in OHLC_PRICE_FIELDS}
               for row, factor in zip(stock, factors, strict=True)]
     basis_evidence = anchor_evidence
-    if rounding:
+    if not verified:
+        if (None in (ratios[0], ratios[-1]) or not isclose(ratios[-1] / ratios[0], factors[-1], rel_tol=FACTOR_TOL)
+                or official.event_coverage is None or not _quotes_follow_calendar(official, dates)
+                or not events.keys() <= prior_closes.keys() or not _continuous_changes(official, stock, cash, events)):
+            return AcceptedPrices(reason="adjustment_factor_unverified")
+        source = ()
+        basis_evidence = {**(anchor_evidence or {}), "official_continuous_change_verified": True}
+    elif rounding:
         basis_evidence = {**(anchor_evidence or {}), "dividend_rounding": rounding}
     return _price_lock(candidate, "signal_close", prices, benchmark, official, vendor=source, factors=factors, basis_evidence=basis_evidence)
 
@@ -721,15 +746,35 @@ class OfficialPriceCollector:
             return result
         return self._for_target(symbol, start, end, evidence)
 
-    def collect_targets(self, symbol, start, targets):
-        # Range receipts establish coverage for all the enclosed windows. Only
-        # dates lacking a target quote need an additional suspension lookup.
+    def collect_targets(self, symbol, start, targets, *, entry_days=()):
         targets = sorted(set(targets))
         if len(targets) == 1:
             target, = targets
-            return {target: self.collect(symbol, start, target)}
+            return {target: self._collect_entries(symbol, entry_days, self.collect(symbol, start, target))}
         evidence = self._collect_range(symbol, start, targets[-1])
+        evidence = self._collect_entries(symbol, entry_days, evidence)
         return {target: self._for_target(symbol, start, target, evidence) for target in targets}
+
+    def _collect_entries(self, symbol, entry_days, evidence):
+        from ai_stock_sentinel.daily_radar.trading_status import HistoricalCmodeUnavailable, collect_target_suspension
+        from ai_stock_sentinel.daily_radar.work_queue import LostLease
+        if self.return_basis != "next_open" or not entry_days:
+            return evidence
+        # Signals sharing a target can enter on different days.
+        proofs, errors = {}, {}
+        for day in sorted(set(entry_days)):
+            if has_trade(evidence.stock, day) or str(day) in evidence.partial_stock_dates:
+                continue
+            try:
+                if proof := collect_target_suspension(self.provider, symbol, day):
+                    proofs[str(day)] = proof
+            except LostLease:
+                raise
+            except HistoricalCmodeUnavailable:
+                continue  # A later OTC snapshot cannot establish an earlier halt.
+            except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+                errors[str(day)] = type(exc).__name__
+        return replace(evidence, entry_suspensions=proofs, entry_suspension_errors=errors)
 
     def _collect_range(self, symbol, start, end):
         from ai_stock_sentinel.daily_radar.next_open_action_scope import _events
@@ -827,7 +872,9 @@ class OfficialPriceCollector:
         read_no_trade = getattr(self.provider, "official_no_trade_evidence", None)
         no_trade_dates, no_trade_reports = (read_no_trade(symbol, start_date=start, end_date=end)
                                              if read_no_trade else ({}, {}))
+        changes = getattr(self.provider, "official_daily_changes", None)
         return OfficialPriceEvidence(stock, benchmark, events, tuple(sources), frozenset(event_coverage),
+                                     daily_changes=changes(symbol, start_date=start, end_date=end) if changes else {},
                                      no_trade_dates=no_trade_dates, no_trade_reports=no_trade_reports,
                                      unavailable_dates=frozenset(unavailable), rights_terms=terms,
                                      unavailable_terms=frozenset(unavailable_terms), partial_stock_dates=partial_stock_dates,

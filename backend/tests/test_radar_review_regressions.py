@@ -63,9 +63,9 @@ def test_v5_reopens_only_recorded_pure_distribution_once(code, notice, case, mon
                              result={"review_rules_policy": "radar-review-rules-v4", "source_observations": observations})
     store = SimpleNamespace(get=lambda model, key: snapshots.get(key), scalar=lambda stmt: window)
     reopen_reviewed_action(store, window, NOW)
-    if case in ("pure", "next_session"):
+    if case in ("pure", "next_session", "other_reason"):
         assert window.state == "pending"
-        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v5"
+        assert window.scope["review_rules_policy_scheduled"] == "radar-review-rules-v6"
         window.scope["review_rules_policy"] = window.scope.pop("review_rules_policy_scheduled")
         window.state, window.reason, window.retry_at = "needs_review", "signal_price_anchor_mismatch", None
         reopen_reviewed_action(store, window, NOW)
