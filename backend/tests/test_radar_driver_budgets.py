@@ -109,32 +109,55 @@ def test_registration_is_checkpointed_when_no_work_request_fits(tmp_path):
     assert saved['job_refs'] == [{'job_id': 7, 'run_date': DAY}]
 
 
-@pytest.mark.parametrize('owner,schedule,step,lanes,limit,seconds,resume', [
-    ('radar', '*/30 * * * *', '', None, 150, 1200, True),
-    ('radar', '30 9 * * 1-5', '', None, 150, 1200, False),
-    ('radar', '30 13 * * 1-5', '', 'publication', 2000, 1200, False),
-    ('radar', '30 16 * * 1-5', '', 'publication', 2000, 1200, False),
-    ('radar', '0 23 * * 1-5', '', 'publication', 2000, 1200, False),
-    ('validation', '15 0-17,19-23 * * *', '', None, 300, 1200, True),
-    ('validation', '45 8,9,22 * * 0,6', '', None, 300, 1200, True),
-    ('validation', '15 18 * * 1-5', '', 'signal_close,next_open', 2000, 1500, False),
-    ('validation', '45 22 * * 1-5', '', 'signal_close,next_open', 2000, 1500, False),
-    ('validation', '', 'run-forward-validation', 'signal_close,next_open', 2000, 1500, False),
-])
-def test_actual_workflow_assigns_capacity(tmp_path, owner, schedule, step, lanes, limit, seconds, resume):
+def _durable_workflow(owner):
     filename = 'daily-radar-validation.yml' if owner == 'validation' else 'daily-radar.yml'
     workflow = yaml.load((Path(__file__).parents[2]/'.github/workflows'/filename).read_text(), Loader=yaml.BaseLoader)
+    job = workflow['jobs']['durable-' + owner]
+    registration = next(item for item in job['steps'] if item.get('name') == 'Register intent or resume stored dates')
+    return workflow, job, registration
+
+
+def test_validation_workflow_checks_market_for_durable_schedules():
+    workflow, _, registration = _durable_workflow('validation')
+    context = workflow['jobs']['resolve-run-context']
+    assert context['uses'] == './.github/workflows/daily-radar-context.yml'
+    assert context['if'] == "github.event_name != 'schedule' || endsWith(github.event.schedule, ' 1-5')"
+    assert context['with']['check_market'] == (
+        "${{ vars.DAILY_RADAR_RELIABILITY_ENABLED != 'true' || github.event_name == 'schedule' }}"
+    )
+    assert registration['env']['DAILY_RADAR_MARKET_OPEN'] == '${{ needs.resolve-run-context.outputs.market_open }}'
+
+
+@pytest.mark.parametrize('owner,schedule,step,market_open,lanes,limit,seconds,resume', [
+    ('radar', '*/30 * * * *', '', None, None, 150, 1200, True),
+    ('radar', '30 9 * * 1-5', '', None, None, 150, 1200, False),
+    ('radar', '30 13 * * 1-5', '', None, 'publication', 2000, 1200, False),
+    ('radar', '30 16 * * 1-5', '', None, 'publication', 2000, 1200, False),
+    ('radar', '0 23 * * 1-5', '', None, 'publication', 2000, 1200, False),
+    ('validation', '15 0-17,19-23 * * *', '', None, None, 300, 1200, True),
+    ('validation', '45 8,9,22 * * 0,6', '', None, None, 300, 1200, True),
+    ('validation', '15 18 * * 1-5', '', None, 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '45 22 * * 1-5', '', None, 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '15 18 * * 1-5', '', 'true', 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '45 22 * * 1-5', '', 'true', 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '15 18 * * 1-5', '', 'false', None, 300, 1200, True),
+    ('validation', '45 22 * * 1-5', '', 'false', None, 300, 1200, True),
+    ('validation', '', 'run-forward-validation', None, 'signal_close,next_open', 2000, 1500, False),
+    ('validation', '', 'run-forward-validation', 'false', 'signal_close,next_open', 2000, 1500, False),
+])
+def test_actual_workflow_assigns_capacity(tmp_path, owner, schedule, step, market_open, lanes, limit, seconds, resume):
+    workflow, job, registration = _durable_workflow(owner)
     if schedule:
         assert {'cron': schedule} in workflow['on']['schedule']
-    job = workflow['jobs']['durable-' + owner]
     assert job['timeout-minutes'] == ('30' if owner == 'validation' else '25')
-    script = next(item['run'] for item in job['steps'] if item.get('name') == 'Register intent or resume stored dates')
     stub = tmp_path/'python'
     stub.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
     stub.chmod(0o755)
-    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True,
-        env=dict(os.environ, PATH=str(tmp_path)+os.pathsep+os.environ['PATH'], RUNNER_TEMP=str(tmp_path),
-                 DAILY_RADAR_SCHEDULE=schedule, DAILY_RADAR_STEP=step, DAILY_RADAR_RUN_DATE=DAY))
+    env = dict(PATH=str(tmp_path)+os.pathsep+os.environ['PATH'], RUNNER_TEMP=str(tmp_path),
+               DAILY_RADAR_SCHEDULE=schedule, DAILY_RADAR_STEP=step, DAILY_RADAR_RUN_DATE=DAY)
+    if market_open is not None:
+        env['DAILY_RADAR_MARKET_OPEN'] = market_open
+    result = subprocess.run(['bash', '-c', registration['run']], capture_output=True, text=True, check=True, env=env)
     arguments = json.loads(result.stdout)
     assert arguments[0] == '.github/scripts/run_daily_radar_jobs.py'
     parser = argparse.ArgumentParser()

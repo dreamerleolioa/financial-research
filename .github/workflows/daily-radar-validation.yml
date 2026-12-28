@@ -34,7 +34,7 @@ jobs:
     uses: ./.github/workflows/daily-radar-context.yml
     with:
       run_date: ${{ inputs.run_date || '' }}
-      check_market: ${{ vars.DAILY_RADAR_RELIABILITY_ENABLED != 'true' }}
+      check_market: ${{ vars.DAILY_RADAR_RELIABILITY_ENABLED != 'true' || github.event_name == 'schedule' }}
     secrets:
       ZEABUR_BACKEND_URL: ${{ secrets.ZEABUR_BACKEND_URL }}
       DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
@@ -95,10 +95,11 @@ jobs:
           DAILY_RADAR_INTERNAL_TOKEN: ${{ secrets.DAILY_RADAR_INTERNAL_TOKEN }}
           DAILY_RADAR_RUN_DATE: ${{ needs.resolve-run-context.outputs.run_date }}
           DAILY_RADAR_SCHEDULE: ${{ github.event.schedule }}
+          DAILY_RADAR_MARKET_OPEN: ${{ needs.resolve-run-context.outputs.market_open }}
         run: |
           set -euo pipefail
           args=(--owner validation --output-dir "$RUNNER_TEMP/radar-validation")
-          if [[ -n "$DAILY_RADAR_SCHEDULE" && "$DAILY_RADAR_SCHEDULE" != *' 1-5' ]]; then
+          if [[ -n "$DAILY_RADAR_SCHEDULE" && ( "$DAILY_RADAR_SCHEDULE" != *' 1-5' || "${DAILY_RADAR_MARKET_OPEN:-}" == 'false' ) ]]; then
             args+=(--max-seconds 1200 --resume --max-work 300)
           else
             args+=(--max-seconds 1500 --run-date "$DAILY_RADAR_RUN_DATE" --max-work 2000 --require-lanes signal_close,next_open

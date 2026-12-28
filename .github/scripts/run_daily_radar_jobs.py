@@ -143,8 +143,16 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         jobs = [{'job_id': registered['job_id'], 'run_date': run_date}]
         if 'gap_baseline' in intent:
             report_refs = [dated_receipt(registered, intent)]
+
+    def report_checkpoint(ref):
+        saved = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
+        if ref.get('last_change'):
+            saved['last_change'] = ref['last_change']
+        report_progress[ref['id']] = saved
+        return saved
+
     for ref in report_refs:
-        report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
+        report_checkpoint(ref)
     overall_deadline = deadline
     if report_refs:
         deadline -= min(300, max_seconds / 3)
@@ -284,18 +292,16 @@ def run(*, endpoint, token, output_dir, run_date=None, resume=False, max_work=10
         deferred_dates = _unfinished_validation_dates(jobs, pending, live_summaries) if resume and not batch else set()
 
         def save_report(ref, alerts):
-            report_progress[ref['id']] = {k: ref[k] for k in ('run_date', 'step', 'state', 'baseline_digest')}
-            if ref.get('last_change'):
-                report_progress[ref['id']]['last_change'] = ref['last_change']
+            saved = report_checkpoint(ref)
             if alerts is not None:
-                report_progress[ref['id']]['alerts'] = alerts
+                saved['alerts'] = alerts
             elif ref.get('deferred') is True or ref['run_date'] in deferred_dates:
-                report_progress[ref['id']]['deferred'] = True
+                saved['deferred'] = True
             checkpoint()
 
         def report_error(ref, exc):
             details = readiness_error(exc)
-            saved = report_progress[ref['id']]
+            saved = report_checkpoint(ref)
             saved['error'] = details
             if ref.get('delivery_snapshot') and set(require_lanes or ('signal_close','next_open')) == {'signal_close','next_open'}:
                 saved['delivery_snapshot'] = True
