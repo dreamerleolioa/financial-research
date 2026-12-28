@@ -423,6 +423,7 @@ def test_resume_rechecks_cooldown_lease_and_planning_without_deferring_backgroun
                  'window_result_audit': {'state': 'planning'}, 'inherit_cursor': None}
     work.state, work.retry_at = 'waiting_provider', later
     db.flush()
+    assert not jobs.has_pending_validation_calendar(db, day)
     assert not jobs.has_runnable_validation_work(db, day, NOW)
     assert jobs.has_runnable_validation_work(db, day, later)
     work.not_before = later + timedelta(seconds=1)
@@ -441,6 +442,225 @@ def test_resume_rechecks_cooldown_lease_and_planning_without_deferring_backgroun
         db.flush()
         assert jobs.has_runnable_validation_work(db, day, NOW)
         assert not jobs.has_runnable_validation_work(db, day - timedelta(days=1), NOW)
+
+
+def _calendar_job(db, day, state='waiting_provider'):
+    from sqlalchemy import select
+    from ai_stock_sentinel.daily_radar import jobs
+    from ai_stock_sentinel.daily_radar.work_queue import utcnow
+    from ai_stock_sentinel.db.models import RadarWorkItem
+
+    job = jobs.create_job(db, run_date=day, lanes=['signal_close', 'next_open'], owner='validation')
+    work = db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'calendar', RadarWorkItem.run_date == day))
+    work.state = state
+    work.retry_at = utcnow() + timedelta(hours=1) if state in ('pending', 'waiting_provider') else None
+    if state == 'running':
+        work.lease_token, work.lease_expires_at = 'lease', utcnow() + timedelta(hours=1)
+    if state == 'needs_review':
+        work.reason = 'calendar_evidence_conflict'
+    db.commit()
+    return job, work
+
+
+@pytest.mark.parametrize('state', ['pending', 'waiting_provider', 'running'])
+def test_resume_defers_only_matching_pending_step_while_calendar_is_unavailable(db, state):
+    from ai_stock_sentinel.daily_radar import gap_reports, jobs
+    from ai_stock_sentinel.daily_radar.work_queue import utcnow
+
+    _calendar_job(db, DAY, state)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    ref = gap_reports.register(db, DAY, baseline)
+    assert not jobs.has_runnable_validation_work(db, DAY, utcnow())
+    assert gap_reports.advance(db, ref['id'], expected_step=ref['step'], defer_if_runnable=True) == (
+        ref | {'deferred': True})
+    assert gap_reports.advance(db, ref['id'], expected_step=ref['step'] + 1, defer_if_runnable=True) == ref
+    assert jobs.has_pending_validation_calendar(db, DAY)
+    assert not jobs.has_pending_validation_calendar(db, DAY - timedelta(days=1))
+
+
+@pytest.mark.parametrize('excluded', ['inactive', 'optional', 'split', 'ready', 'closed', 'publication'])
+def test_only_open_validation_jobs_with_required_calendar_work_can_defer(db, excluded):
+    from ai_stock_sentinel.daily_radar import jobs
+    from ai_stock_sentinel.db.models import RadarJobWork
+
+    job, work = _calendar_job(db, DAY)
+    link = db.get(RadarJobWork, (job.id, work.id))
+    if excluded == 'inactive':
+        link.active = False
+    elif excluded == 'optional':
+        link.required = False
+    elif excluded == 'split':
+        job.scope = {**job.scope, 'successors': {'validation': 2}}
+    elif excluded == 'publication':
+        job.scope, job.lanes = {'scheduler_owner': 'radar'}, ['publication']
+    else:
+        job.state = excluded
+    db.flush()
+    assert not jobs.has_pending_validation_calendar(db, DAY)
+
+
+@pytest.mark.parametrize('state', ['needs_review', 'failed_internal', 'orphan'])
+def test_resume_keeps_non_retryable_missing_calendar_errors_visible(db, state):
+    from ai_stock_sentinel.daily_radar import gap_reports, jobs
+    from run_daily_radar_jobs import comparison_alert
+
+    if state != 'orphan':
+        _calendar_job(db, DAY, state)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    ref = gap_reports.register(db, DAY, baseline)
+    assert not jobs.has_pending_validation_calendar(db, DAY)
+    sealed = gap_reports.advance(db, ref['id'], expected_step=ref['step'], defer_if_runnable=True)
+    assert sealed['state'] == 'complete' and 'deferred' not in sealed
+    assert gap_reports.resume_reports(db) == [sealed]
+    assert gap_reports.advance(db, ref['id'], expected_step=sealed['step'], defer_if_runnable=True) == sealed
+    with pytest.raises(ValueError, match='incomplete_validation_gap_comparison'):
+        comparison_alert(sealed['report']['validation']['signal_close'], True)
+
+
+def test_resume_scans_past_waiting_calendar_reports_and_keeps_delivery_snapshots(workflow_db):
+    from ai_stock_sentinel.daily_radar import gap_reports
+    from ai_stock_sentinel.db.models import RadarGapReport
+
+    db = workflow_db
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    for offset in range(3):
+        day = DAY + timedelta(days=offset)
+        _calendar_job(db, day)
+        ref = gap_reports.register(db, day, baseline)
+        sealed = gap_reports.advance(db, ref['id'], expected_step=0)
+        assert 'deferred' not in gap_reports.advance(db, ref['id'], expected_step=sealed['step'],
+                                                     defer_if_runnable=True)
+    row = db.get(RadarGapReport, ref['id'])
+    snapshot = gap_reports.receipt(gap_reports._preserve_delivery(db, row, row.last_change))
+    db.commit()
+    other = gap_reports.register(db, DAY + timedelta(days=3), baseline)
+    assert gap_reports.resume_reports(db, limit=2) == [snapshot, other]
+    assert gap_reports.resume_reports(db, limit=1) == [snapshot]
+
+
+def test_resume_reopens_when_report_day_is_covered_before_full_planning_range(db):
+    from ai_stock_sentinel.daily_radar import gap_reports, jobs
+    from radar_calendar_support import calendar
+    from test_radar_calendar_evidence import prepared_run
+
+    _calendar_job(db, DAY)
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    ref = gap_reports.register(db, DAY, baseline)
+    sealed = gap_reports.advance(db, ref['id'], expected_step=0)
+    assert not gap_reports.resume_reports(db)
+    db.add(prepared_run(DAY, {'validation-calendar': calendar(DAY, DAY).payload()}))
+    db.commit()
+    assert jobs.has_pending_validation_calendar(db, DAY)
+    assert gap_reports.resume_reports(db, limit=1) == [sealed]
+    assert sealed in gap_reports.resume_reports(db)
+    reopened = gap_reports.advance(db, ref['id'], expected_step=sealed['step'], defer_if_runnable=True)
+    assert reopened['state'] == 'pending' and reopened['step'] > sealed['step'] and 'deferred' not in reopened
+
+
+@pytest.mark.parametrize('short_calendar', [False, True], ids=['missing', 'short'])
+def test_dated_missing_calendar_fails_once_then_resume_delivers_both_versions(
+        workflow_db, monkeypatch, tmp_path, short_calendar):
+    import json
+    from sqlalchemy import select
+    from ai_stock_sentinel.daily_radar import gap_reports, jobs
+    from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
+    from ai_stock_sentinel.daily_radar.work_queue import aware, utcnow
+    from ai_stock_sentinel.db.models import RadarGapReport, RadarWorkItem
+    from radar_calendar_support import calendar
+    from radar_gap_driver import acknowledge_uploaded
+    from run_daily_radar_jobs import run
+    from test_radar_calendar_evidence import prepared_run, provider
+
+    db = workflow_db
+    provider(monkeypatch, {})  # TWSE has not published the requested months.
+    signal = DAY - timedelta(days=100 if short_calendar else 1)
+    # Keep the other report's proof outside the historical candidate's range.
+    earlier = signal - timedelta(days=1) if short_calendar else signal
+    add_candidate(db, add_run(db, signal))
+    db.add(prepared_run(earlier, {'validation-calendar': calendar(earlier - timedelta(days=364), earlier).payload()}))
+    if short_calendar:
+        short = calendar(DAY - timedelta(days=30), DAY, closed=[DAY])
+        db.add(prepared_run(DAY, {'validation-calendar': short.payload()}))
+    db.commit()
+    known = tmp_path / 'known.json'
+    known.write_text(json.dumps({'version': 'radar-known-validation-gaps-v1', 'as_of_date': str(earlier), 'gaps': []}))
+    with _workflow_client(db, monkeypatch) as client:
+        def read(url, token, **kwargs):
+            return client.get(url).raise_for_status().json()
+
+        def write(url, token, payload, **kwargs):
+            return client.post(url, json=payload).raise_for_status().json()
+
+        options = dict(endpoint='https://fixture', token='fixture', owner='validation', max_work=1,
+                       read=read, write=write)
+        dated = tmp_path / 'dated'
+        result = run(**options, run_date=str(DAY), require_lanes=('signal_close', 'next_open'),
+                     known_validation_gaps=known, output_dir=dated)
+        work = db.scalar(select(RadarWorkItem).where(RadarWorkItem.stage == 'calendar'))
+        assert (work.state, work.reason) == ('waiting_provider', 'official_trading_calendar_unavailable')
+        assert aware(work.retry_at) > utcnow()
+        assert result['status'] == 'failed' and result['readiness_deadline_passed'] is False
+        key, = result['gap_reports']
+        saved = json.loads((dated / 'jobs.json').read_text())['gap_reports'][key]
+        original = json.loads((dated / f'readiness-{key}.json').read_text())
+        assert saved['error']['code'] == 'incomplete_validation_gap_comparison'
+        assert all(lane['calendar_ready'] is False for lane in original['validation'].values())
+        assert original['validation']['signal_close']['unknown_maturity_count'] > 0
+        sealed = db.get(RadarGapReport, key)
+        assert saved['state'] == sealed.state == 'complete' and saved['step'] == sealed.step > 0
+        assert saved['baseline_digest'] == original['baseline_digest']
+        assert jobs.has_pending_validation_calendar(db, DAY)
+        if short_calendar:
+            assert load_calendar(db, start_date=DAY, as_of_date=DAY) == short
+            assert load_calendar(db, start_date=signal, as_of_date=DAY) is None
+        db.rollback()
+        acknowledge_uploaded('https://fixture', 'fixture', dated, write=write)
+
+        baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=earlier, hashes=[])
+        other = gap_reports.register(db, earlier, baseline)
+        waiting = run(**options, resume=True, output_dir=tmp_path / 'waiting')
+        assert waiting['status'] == 'recorded_or_advanced' and waiting['errors'] == []
+        assert set(waiting['gap_reports']) == {other['id']}
+        assert waiting['gap_reports'][other['id']]['state'] == 'complete'
+        assert not (tmp_path / 'waiting' / f'readiness-{key}.json').exists()
+        acknowledge_uploaded('https://fixture', 'fixture', tmp_path / 'waiting', write=write)
+
+        again = run(**options, resume=True, output_dir=tmp_path / 'waiting-again')
+        assert again['status'] == 'recorded_or_advanced' and again['errors'] == []
+        assert again['gap_reports'] == {}
+
+        full = calendar(DAY - timedelta(days=364), DAY, closed=[DAY])
+        if short_calendar:
+            # Prepared evidence still wins the same-through tie for DAY alone.
+            work.state, work.result = 'ready', {'calendar': full.payload()}
+            work.retry_at, work.reason = None, None
+        else:
+            db.add(prepared_run(DAY, {'validation-calendar': full.payload()}))
+        db.commit()
+        assert not jobs.has_pending_validation_calendar(db, DAY)
+        if short_calendar:
+            assert load_calendar(db, start_date=DAY, as_of_date=DAY) == short
+            assert load_calendar(db, start_date=signal, as_of_date=DAY) == full
+        db.rollback()
+        recovered = tmp_path / 'recovered'
+        resumed = run(**options, resume=True, output_dir=recovered)
+        current = resumed['gap_reports'][key]
+        assert current['state'] == 'complete' and current['step'] > saved['step']
+        assert 'calendar' in current['last_change']['sources']
+        assert set(current['alerts']) == {'signal_close', 'next_open'}
+        fresh = json.loads((recovered / f'readiness-{key}.json').read_text())
+        assert all(lane['calendar_ready'] and lane['unknown_maturity_count'] == 0
+                   for lane in fresh['validation'].values())
+        snapshot, = set(resumed['gap_reports']) - {key}
+        assert resumed['gap_reports'][snapshot]['delivery_snapshot'] is True
+        assert [(e['report_id'], e['code']) for e in resumed['errors']] == [
+            (snapshot, 'incomplete_validation_gap_comparison')]
+        assert json.loads((recovered / f'readiness-{snapshot}.json').read_text()) == original
+        acknowledge_uploaded('https://fixture', 'fixture', recovered, write=write)
+        assert db.get(RadarGapReport, snapshot).state == 'delivered'
+        assert db.get(RadarGapReport, key).state == 'reported'
+        db.rollback()
+        assert not gap_reports.resume_reports(db)
 
 
 def test_batch_api_and_driver_keep_dated_deadline_strict(workflow_db, monkeypatch, tmp_path):

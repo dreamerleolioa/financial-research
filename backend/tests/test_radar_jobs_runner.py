@@ -233,6 +233,45 @@ def test_resume_accepts_only_negotiated_matching_deferral_after_cooldown(tmp_pat
         assert saved['deferred'] and saved['step'] == 1 and 'alerts' not in saved
     else:
         assert result['status'] == 'failed' and result['errors'][0]['code'] == 'invalid_validation_gap_comparison'
+        saved = result['gap_reports'][pending['id']]
+        assert all(saved[k] == pending[k] for k in ('step', 'state', 'baseline_digest'))
+
+
+def test_report_error_checkpoints_latest_valid_receipt_and_acknowledges_snapshot(tmp_path):
+    from radar_gap_driver import acknowledge_uploaded
+
+    day = '2026-11-16'
+    pending = _gap_receipt(1, day)
+    complete = _gap_receipt(1, day, complete=True)
+    complete.update(delivery_snapshot=True, last_change={'signal_date': day, 'sources': ['calendar'], 'invalidations': 1})
+    complete['report']['validation']['next_open']['calendar_ready'] = False
+    acknowledgements = []
+
+    def read(*args, **kwargs):
+        return dict(version='radar-durable-v1', enabled=True, scoped_resume=True, gap_report_delivery_v1=True,
+                    gap_report_batch_advance=True)
+
+    def write(url, *args, **kwargs):
+        if '/jobs/resume?' in url:
+            return {'jobs': []}
+        if url.endswith('/gap-reports/resume'):
+            return {'reports': [pending]}
+        if '/ack?' in url:
+            acknowledgements.append(url)
+            return {'acknowledged': True}
+        assert '/advance?step=1' in url
+        return complete
+
+    result = run(endpoint='https://fixture', token='fixture', owner='validation', resume=True,
+                 read=read, write=write, output_dir=tmp_path)
+    assert result['status'] == 'failed'
+    key = pending['id']
+    saved = json.loads((tmp_path / 'jobs.json').read_text())['gap_reports'][key]
+    assert saved['error']['code'] == 'incomplete_validation_gap_comparison'
+    assert all(saved[k] == complete[k] for k in ('step', 'state', 'baseline_digest', 'last_change', 'delivery_snapshot'))
+    assert json.loads((tmp_path / f'readiness-{key}.json').read_text()) == complete['report']
+    acknowledge_uploaded('https://fixture', 'fixture', tmp_path, write=write)
+    assert acknowledgements == [f'https://fixture/internal/daily-radar/gap-reports/{key}/ack?step=2']
 
 
 def test_resume_validates_deferred_receipt_before_recording_success(tmp_path):

@@ -64,9 +64,11 @@ def run_reports(*, refs, call, write, until, clock, out, token, compare, save, o
     completed = {}
     while pending and max_steps and until - clock() >= 45:
         original = pending.popleft()
+        current = original
         max_steps -= 1
         try:
             ref = _step(validate_ref(original), call, write, until, max_pages, defer_if_runnable)
+            current = ref
             if ref['state'] == 'pending':
                 save(ref, None)
                 # A complete receipt may reopen when its inputs changed during validation.
@@ -83,7 +85,7 @@ def run_reports(*, refs, call, write, until, clock, out, token, compare, save, o
             save(ref, alerts)
             completed[ref['id']] = report
         except Exception as exc:
-            on_error(original, exc)
+            on_error(current, exc)
     return completed
 
 

@@ -3,13 +3,13 @@ from collections import Counter
 from time import monotonic
 
 from fastapi import HTTPException
-from sqlalchemy import case, select, update
+from sqlalchemy import case, select, tuple_, update
 from sqlalchemy.exc import DBAPIError
 
 from ai_stock_sentinel.db.models import RadarGapReport as Report, RadarGapReportPage as Page
 from ai_stock_sentinel.radar_gap_contract import baseline_digest, COMPARISON_VERSION
 from .gap_report_sources import source_pages
-from .jobs import has_runnable_validation_work
+from .jobs import has_pending_validation_calendar, has_runnable_validation_work
 from .readiness import _empty_inventory, _count_inventory, _finish_inventory, inventory_items
 from .forward_validation import FORWARD_VALIDATION_VERSION
 from .research_validation import RESEARCH_VALIDATION_VERSION
@@ -76,10 +76,14 @@ def _changed(report, signal, reasons):
                           'invalidations': previous.get('invalidations', 0) + 1}
 
 
+def _report_calendar(db, day, *, start_date=None):
+    proof = load_calendar(db, start_date=start_date or day, as_of_date=day)
+    return proof, fingerprint(proof.payload() if proof else None)
+
+
 def _sync(db, report, size):
     expected, _ = source_pages(db, report.run_date, size)
-    proof = load_calendar(db, start_date=report.run_date, as_of_date=report.run_date)
-    calendar_revision = fingerprint(proof.payload() if proof else None)
+    _, calendar_revision = _report_calendar(db, report.run_date)
     changed = report.calendar_revision != calendar_revision
     report.calendar_revision = calendar_revision
     for page in db.scalars(select(Page).where(Page.report_id == report.id)):
@@ -165,10 +169,53 @@ def pending(db, limit=10):
     return [receipt(r) for r in db.scalars(_due(limit))]
 
 
+def _has_new_calendar(db, report):
+    proof, revision = _report_calendar(db, report.run_date)
+    if proof is None:
+        return False
+    if revision != report.calendar_revision:
+        return True
+    # All sealed pages share the calendar chosen by source_pages for the earliest
+    # signal. A wider proof can change that choice without changing the day's proof.
+    first = db.execute(select(Page.signal_date, Page.revision).where(Page.report_id == report.id)
+                       .order_by(Page.signal_date, Page.page_number).limit(1)).first()
+    if first is None or first.signal_date == report.run_date:
+        return False
+    proof, revision = _report_calendar(db, report.run_date, start_date=first.signal_date)
+    return proof is not None and revision != first.revision.get('calendar')
+
+
+def _resume_candidates(db, limit):
+    # Finish the ordered scan before policy changes or new snapshots can move its cursor.
+    selected, recovering = [], []
+    cursor = None
+    while len(selected) < limit:
+        remaining = limit - len(selected)
+        query = _due(remaining)
+        if cursor is not None:
+            query = query.where(tuple_(Report.updated_at, Report.id) > cursor)
+        batch = db.scalars(query.with_for_update(skip_locked=True)).all()
+        for report in batch:
+            if report.state == 'complete' and any(
+                lane.get('calendar_ready') is not True
+                for lane in ((report.result or {}).get('validation') or {}).values()
+            ):
+                if _has_new_calendar(db, report):
+                    recovering.append(report)
+                elif has_pending_validation_calendar(db, report.run_date):
+                    continue
+            selected.append(report)
+        if len(batch) < remaining:
+            break
+        cursor = batch[-1].updated_at, batch[-1].id
+    return selected, recovering
+
+
 def resume_reports(db, limit=10):
     def resume():
         refs = {}
-        for report in db.scalars(_due(limit).with_for_update(skip_locked=True)).all():
+        selected, recovering = _resume_candidates(db, limit)
+        for report in selected:
             policy = report.baseline['policy']
             if report.state != 'delivery' and policy != _policy():
                 generation = policy[0] if type(policy[0]) is int else 0
@@ -183,6 +230,15 @@ def resume_reports(db, limit=10):
                 report = _insert_intent(db, report.run_date, {**report.baseline, 'policy': _policy()}, report.applicable)
             if report.state in ('new', 'pending', 'complete', 'delivery'):
                 refs[report.id] = receipt(report)
+        # The driver lists reports once. Include the immutable copy in this run when
+        # space permits. _refresh_registration preserves the same key on advance.
+        for report in recovering:
+            if len(refs) >= limit:
+                break
+            if report.id in refs:
+                snapshot = _preserve_delivery(db, report, report.last_change)
+                if snapshot.state == 'delivery':
+                    refs[snapshot.id] = receipt(snapshot)
         return list(refs.values())
     return report_transaction(db, resume)
 
@@ -240,7 +296,8 @@ def _advance(db, key, expected_step, size, max_pages=1, max_seconds=None, defer_
     if report.state == 'superseded' or report.baseline['policy'] != _policy():
         raise HTTPException(409, detail='gap_report_policy_changed')
     if (defer_if_runnable and report.state in ('new', 'pending') and report.step == expected_step
-            and has_runnable_validation_work(db, report.run_date, database_now(db))):
+            and (has_runnable_validation_work(db, report.run_date, database_now(db))
+                 or has_pending_validation_calendar(db, report.run_date))):
         return receipt(report) | {'deferred': True}
     if report.state == 'new':
         _refresh_registration(db, report, size)

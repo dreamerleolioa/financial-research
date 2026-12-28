@@ -179,14 +179,23 @@ def plan_windows(db, job, scope, *, now, calendar_work=None):
         return finished_result_audit
 
 
-def _plan_window_page(db, job, scope, *, now, calendar_work):
+def _validation_start(run_date):
+    return run_date - timedelta(days=364)
+
+
+def _validation_calendar(db, run_date):
     from ai_stock_sentinel.daily_radar.trading_calendar import load_calendar
+    calendar = load_calendar(db, start_date=_validation_start(run_date), as_of_date=run_date)
+    return calendar if calendar is not None and calendar.through >= run_date else None
+
+
+def _plan_window_page(db, job, scope, *, now, calendar_work):
     from ai_stock_sentinel.daily_radar.readiness import inventory_items
     from ai_stock_sentinel.daily_radar.planning_inventory import inventory_input_revision, candidate_page, maturity_signal_dates, due_in_interval
     from ai_stock_sentinel.daily_radar.trading_status import CONFLICT
-    start = job.run_date - timedelta(days=364)
-    calendar = load_calendar(db, start_date=start, as_of_date=job.run_date)
-    if calendar is None or calendar.through < job.run_date:
+    start = _validation_start(job.run_date)
+    calendar = _validation_calendar(db, job.run_date)
+    if calendar is None:
         scope.pop('window_result_audit', None)
         scope.pop('window_plan', None)
         scope['window_planning'] = {'state': 'waiting_calendar', 'complete': False}
@@ -375,7 +384,7 @@ def _plan_window_page(db, job, scope, *, now, calendar_work):
             RadarJobWork.active.is_(True), RadarJobWork.work_id.in_(select(RadarWorkItem.id).where(
                 RadarWorkItem.id.in_(idle_ids), RadarWorkItem.reason.is_distinct_from(CONFLICT))))
             .values(active=False))
-    latest_calendar = load_calendar(db, start_date=start, as_of_date=job.run_date)
+    latest_calendar = _validation_calendar(db, job.run_date)
     if (inventory_input_revision(db, as_of_date=origin_cutoff, **extra) != inputs or latest_calendar is None
             or latest_calendar.payload() != calendar.payload()):
         raise _WindowInputsChanged
@@ -680,7 +689,7 @@ def reconcile_job(db, job_id, *, now=None, audit=False, recheck_publication=Fals
                 _units(db, job, stages, generation=gen, deps=[prep], lane='auxiliary', required=False, now=now)
     if set(job.lanes) & {'signal_close', 'next_open'}:
         from ai_stock_sentinel.daily_radar.trading_calendar import VERSION as CALENDAR_VERSION
-        calendar_work = unit(db, job, 'calendar', scope={'start_date': str(job.run_date - timedelta(days=364)),
+        calendar_work = unit(db, job, 'calendar', scope={'start_date': str(_validation_start(job.run_date)),
             'calendar_version': CALENDAR_VERSION}, lane='validation', now=now)
         db.execute(update(RadarJobWork).where(RadarJobWork.job_id == job.id,
             RadarJobWork.work_id.in_(select(RadarWorkItem.id).where(RadarWorkItem.stage == 'calendar',
@@ -1004,12 +1013,16 @@ def _register_archived_validation_day(db, now):
     return day
 
 
+def _required_work(*conditions):
+    return select(RadarJobWork.work_id).join(RadarWorkItem).where(
+        RadarJobWork.job_id == RadarJob.id, RadarJobWork.active.is_(True),
+        RadarJobWork.required.is_(True), *conditions).exists()
+
+
 def _actionable_work(now, *conditions):
     due_work = or_(and_(RadarWorkItem.state.in_(CLAIMABLE), RadarWorkItem.retry_at <= now),
                    and_(RadarWorkItem.state == 'running', RadarWorkItem.lease_expires_at <= now))
-    return select(RadarJobWork.work_id).join(RadarWorkItem).where(
-        RadarJobWork.job_id == RadarJob.id, RadarJobWork.active.is_(True),
-        RadarJobWork.required.is_(True), RadarWorkItem.not_before <= now, due_work, *conditions).exists()
+    return _required_work(RadarWorkItem.not_before <= now, due_work, *conditions)
 
 
 def _publication_dates(db, query, now, limit):
@@ -1037,13 +1050,25 @@ def _initial_window_planning():
     return and_(planning['state'].as_string() == 'planning', planning['complete'].as_boolean().is_not(True))
 
 
-def has_runnable_validation_work(db, run_date, now):
-    """Check the report date independently of the bounded resume queue and background audits."""
+def _open_validation_jobs(db, run_date):
     validation = or_(RadarJob.scope['scheduler_owner'].as_string() == 'validation',
                      *(RadarJob.lanes[i].as_string().in_(OWNER_LANES['validation']) for i in range(len(LANES))))
+    return select(RadarJob.id).where(
+        RadarJob.run_date == run_date, unsplit_job(db), validation, RadarJob.state.not_in(('ready', 'closed')))
+
+
+def has_pending_validation_calendar(db, run_date):
+    """A missing calendar can still arrive during provider cooldown or an active lease."""
+    if _validation_calendar(db, run_date) is not None:
+        return False
+    pending = _required_work(RadarWorkItem.stage == 'calendar', RadarWorkItem.state.in_((*CLAIMABLE, 'running')))
+    return db.scalar(_open_validation_jobs(db, run_date).where(pending).limit(1)) is not None
+
+
+def has_runnable_validation_work(db, run_date, now):
+    """Check the report date independently of the bounded resume queue and background audits."""
     actionable = _actionable_work(now, RadarWorkItem.stage.in_(('window', 'calendar')))
-    return db.scalar(select(RadarJob.id).where(
-        RadarJob.run_date == run_date, unsplit_job(db), validation, RadarJob.state.not_in(('ready', 'closed')),
+    return db.scalar(_open_validation_jobs(db, run_date).where(
         or_(actionable, _initial_window_planning(), RadarJob.scope['inherit_cursor'].as_integer().is_not(None)),
     ).limit(1)) is not None
 
