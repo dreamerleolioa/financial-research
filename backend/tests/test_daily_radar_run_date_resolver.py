@@ -24,7 +24,7 @@ def test_scheduled_repair_uses_original_run_created_at_after_rerun() -> None:
             "--event-name",
             "schedule",
             "--schedule",
-            "0 23 * * 1-5",
+            "7 23 * * 1-5",
             "--run-created-at",
             "2026-07-11T00:03:11Z",
         )
@@ -38,7 +38,7 @@ def test_delayed_schedule_resolves_the_original_cron_slot_date() -> None:
             "--event-name",
             "schedule",
             "--schedule",
-            "0 23 * * 1-5",
+            "7 23 * * 1-5",
             "--run-created-at",
             "2026-07-13T05:37:53Z",
         )
@@ -52,7 +52,7 @@ def test_delayed_institutional_refresh_keeps_original_taiwan_trade_date() -> Non
             "--event-name",
             "schedule",
             "--schedule",
-            "30 9 * * 1-5",
+            "37 9 * * 1-5",
             "--run-created-at",
             "2026-08-26T17:15:00Z",
         )

@@ -1153,6 +1153,7 @@ def test_chip_context_workflow_uses_internal_endpoint_and_existing_secrets() -> 
     assert "- weekly" in text
     assert "- all" in text
     assert "0 23 * * 1-5" not in text
+    assert "7 23 * * 1-5" not in text
     assert "30 23 * * 6" in text
     assert "inputs.context_group == 'daily'" in text
     assert "inputs.context_group == 'weekly'" in text
@@ -1173,19 +1174,22 @@ def test_daily_radar_workflow_splits_data_fetching_steps_by_taipei_schedule() ->
     context = workflow.with_name('daily-radar-context.yml').read_text()
     validation = workflow.with_name('daily-radar-validation.yml').read_text()
     assert "GitHub cron uses UTC. Taiwan time = UTC+8." in text
-    assert 'cron: "45 8 * * 1-5"' in text  # 16:45 TWT early radar flash
-    assert 'cron: "0 10 * * 1-5"' in text  # 18:00 TWT prepare universe
-    assert 'cron: "45 9 * * 1-5"' in text  # 17:45 TWT market bar archive
-    assert 'cron: "0 11 * * 1-5"' in text  # 19:00 TWT AVWAP
-    assert 'cron: "0 12 * * 1-5"' in text  # 20:00 TWT lending
-    assert 'cron: "30 13 * * 1-5"' in text  # 21:30 TWT full margin
-    assert 'cron: "30 14 * * 1-5"' in text  # 22:30 TWT OHLCV
+    assert 'cron: "7,37 * * * *"' in text
+    assert "github.event.schedule != '7,37 * * * *'" in text
+    assert 'cron: "52 8 * * 1-5"' in text  # 16:52 TWT early radar flash
+    assert 'cron: "7 10 * * 1-5"' in text  # 18:07 TWT prepare universe
+    assert 'cron: "52 9 * * 1-5"' in text  # 17:52 TWT market bar archive
+    assert 'cron: "7 11 * * 1-5"' in text  # 19:07 TWT AVWAP
+    assert 'cron: "7 12 * * 1-5"' in text  # 20:07 TWT lending
+    assert 'cron: "37 13 * * 1-5"' in text  # 21:37 TWT full margin
+    assert 'cron: "37 14 * * 1-5"' in text  # 22:37 TWT OHLCV
     assert 'cron: "40 14 * * 1-5"' not in text  # managed raw is part of the ordered chain
     assert 'cron: "0 15 * * 1-5"' not in text  # evidence follows fundamental preparation
-    assert 'cron: "30 15 * * 1-5"' in text  # 23:30 TWT market context
-    assert 'cron: "15 18 * * 1-5"' in validation  # 02:15 TWT next day forward validation
-    assert 'cron: "30 16 * * 1-5"' in text  # 00:30 TWT next day scoring
-    assert 'cron: "0 23 * * 1-5"' in text  # 07:00 TWT next day AVWAP repair
+    assert 'cron: "37 15 * * 1-5"' in text  # 23:37 TWT market context
+    assert 'cron: "22 18 * * 1-5"' in validation  # 02:22 TWT next day forward validation
+    assert 'cron: "52 22 * * 1-5"' in validation  # 06:52 TWT next day validation repair
+    assert 'cron: "37 16 * * 1-5"' in text  # 00:37 TWT next day scoring
+    assert 'cron: "7 23 * * 1-5"' in text  # 07:07 TWT next day AVWAP repair
     assert "actions: read" in text
     assert "resolve-run-context:" in text
     assert "/actions/runs/${GITHUB_RUN_ID}" in context
@@ -1287,8 +1291,8 @@ def test_daily_radar_workflow_refreshes_institutional_archive_before_universe() 
     text = workflow.read_text(encoding="utf-8")
 
     assert "- refresh-institutional-flows" in text
-    assert 'cron: "30 9 * * 1-5"' in text
-    assert text.index('cron: "30 9 * * 1-5"') < text.index('cron: "0 10 * * 1-5"')
+    assert 'cron: "37 9 * * 1-5"' in text
+    assert text.index('cron: "37 9 * * 1-5"') < text.index('cron: "7 10 * * 1-5"')
     refresh_job = text.split("  refresh-institutional-flows:", 1)[1].split(
         "  prepare-universe:",
         1,
@@ -1297,7 +1301,7 @@ def test_daily_radar_workflow_refreshes_institutional_archive_before_universe() 
     assert "markets_completed" in refresh_job
     assert ".errors[]?" in refresh_job
     assert (
-        "market_open == 'true' && (github.event.schedule == '30 9 * * 1-5' || "
+        "market_open == 'true' && (github.event.schedule == '37 9 * * 1-5' || "
         "(github.event_name == 'workflow_dispatch' && "
         "inputs.step == 'refresh-institutional-flows')"
     ) in refresh_job

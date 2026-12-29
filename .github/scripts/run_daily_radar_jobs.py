@@ -433,8 +433,14 @@ def main():
         )
         if not args.resume or (result.get('settled_windows', 0) > 0 and not result.get('budget_exhausted')):
             lookbacks = RESUME_WARM_LOOKBACK_DAYS if args.resume else DEFAULT_WARM_LOOKBACK_DAYS
+            warm_deadline = overall_deadline
+            if not args.resume:
+                exhausted = result.get('budget_exhausted') or any(
+                    error.get('code') == 'gap_report_pending' for error in result.get('errors', ()))
+                if exhausted and overall_deadline - time.monotonic() < 60:
+                    warm_deadline = started
             warm_snapshots(os.environ['ZEABUR_BACKEND_URL'], os.environ['DAILY_RADAR_INTERNAL_TOKEN'],
-                           args.run_date, lookback_days_list=lookbacks, deadline=overall_deadline)
+                           args.run_date, lookback_days_list=lookbacks, deadline=warm_deadline)
     print(json.dumps({'run_date': result['run_date'], 'status': result['status'],
                       'advanced_requests': result['advanced_requests'], 'settled_windows': result['settled_windows'],
                       'validation_flow': result['validation_flow'],

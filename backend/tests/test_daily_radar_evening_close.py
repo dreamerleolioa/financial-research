@@ -20,7 +20,7 @@ def test_evening_chain_publishes_without_discord():
     jobs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]
     evening = jobs["evening-close-and-publish"]
     assert evening["needs"] == ["resolve-run-context", "refresh-full-margin"]
-    assert evening["if"] == "github.event.schedule == '30 13 * * 1-5'"
+    assert evening["if"] == "github.event.schedule == '37 13 * * 1-5'"
     _assert_no_discord(evening)
     stages = [s for s in evening["steps"] if "daily_radar_close.py" in s.get("run", "")]
     assert [s["run"].split()[-1] for s in stages] == [
@@ -48,22 +48,22 @@ def test_publication_notifications_only_on_final_repair_or_manual_dispatch(name)
     if name == "durable-radar":
         runner, = [s["run"] for s in before if "run_daily_radar_jobs.py" in s.get("run", "")]
         assert "--require-lanes publication" in runner
-        for schedule in ("30 13 * * 1-5", "30 16 * * 1-5", "0 23 * * 1-5"):
+        for schedule in ("37 13 * * 1-5", "37 16 * * 1-5", "7 23 * * 1-5"):
             assert schedule in runner
-        assert "30 13 * * 1-5" not in condition
-        assert "30 16 * * 1-5" not in condition
+        assert "37 13 * * 1-5" not in condition
+        assert "37 16 * * 1-5" not in condition
         assert condition == (
-            "success() && (github.event.schedule == '0 23 * * 1-5' || "
+            "success() && (github.event.schedule == '7 23 * * 1-5' || "
             "inputs.step == 'run-scoring' || inputs.step == 'repair-avwap-and-rescore')"
         )
     else:
         assert any("--scope publication" in s.get("run", "") for s in before)
         assert f"github.event_name == 'workflow_dispatch' && inputs.step == '{name}'" in job["if"]
         if name == "run-scoring":
-            assert "github.event.schedule == '30 16 * * 1-5'" in job["if"]
+            assert "github.event.schedule == '37 16 * * 1-5'" in job["if"]
             assert condition == "success() && github.event_name == 'workflow_dispatch' && inputs.step == 'run-scoring'"
         else:
-            assert "github.event.schedule == '0 23 * * 1-5'" in job["if"]
+            assert "github.event.schedule == '7 23 * * 1-5'" in job["if"]
             assert condition == "always() && steps.repair.outputs.scoring_repair_notifiable == 'true'"
 
 
@@ -154,14 +154,14 @@ def test_early_flash_waits_for_archive_jobs_and_refreshes_announcements_once():
     for step in ("refresh-market-events", "run-early-flash"):
         assert step in options
         assert f"inputs.step != '{step}'" in jobs["durable-radar"]["if"]
-    assert "github.event.schedule != '45 8 * * 1-5'" in jobs["durable-radar"]["if"]
+    assert "github.event.schedule != '52 8 * * 1-5'" in jobs["durable-radar"]["if"]
     early = jobs["early-radar-flash"]
     assert early["needs"] == ["resolve-run-context", "refresh-market-bars", "durable-radar"]
     assert "always()" in early["if"]
     assert "needs.resolve-run-context.result == 'success'" in early["if"]
     assert "needs.resolve-run-context.outputs.market_open != 'false'" in early["if"]
     assert "DAILY_RADAR_RELIABILITY_ENABLED" not in early["if"]
-    for trigger in ("45 8 * * 1-5", "45 9 * * 1-5", "run-early-flash"):
+    for trigger in ("52 8 * * 1-5", "52 9 * * 1-5", "run-early-flash"):
         assert trigger in early["if"]
     steps = [s for s in early["steps"] if "daily_radar_close.py" in s.get("run", "")]
     assert [s["run"].split("daily_radar_close.py ")[1].split()[0] for s in steps] == [
@@ -169,13 +169,13 @@ def test_early_flash_waits_for_archive_jobs_and_refreshes_announcements_once():
         "run-early-flash",
     ]
     for step in steps[:3]:
-        assert "45 8 * * 1-5" in step["if"] and "run-early-flash" in step["if"]
+        assert "52 8 * * 1-5" in step["if"] and "run-early-flash" in step["if"]
         assert step["continue-on-error"] == "true"
-    assert "github.event.schedule == '45 9 * * 1-5' && '--wait-for-archives'" in steps[-1]["run"]
+    assert "github.event.schedule == '52 9 * * 1-5' && '--wait-for-archives'" in steps[-1]["run"]
     _assert_no_discord(early)
     events = jobs["refresh-market-events"]
-    assert "45 8 * * 1-5" not in events["if"]
-    for trigger in ("30 13 * * 1-5", "refresh-market-events"):
+    assert "52 8 * * 1-5" not in events["if"]
+    for trigger in ("37 13 * * 1-5", "refresh-market-events"):
         assert trigger in events["if"]
     assert "github.event_name == 'schedule'" in events["steps"][-1]["continue-on-error"]
     for job in ("refresh-full-margin", "durable-radar"):

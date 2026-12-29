@@ -206,20 +206,98 @@ def test_batch_seals_at_page_limit_and_replays_only_once(db, monkeypatch):
     assert gap_reports.acknowledge(db, key, 3)['acknowledged']
 
 
+@pytest.mark.parametrize('with_calendar', [True, False])
+def test_batch_reuses_sources_and_matches_single_pages(workflow_db, monkeypatch, with_calendar):
+    from unittest.mock import Mock
+    from sqlalchemy import select
+    from ai_stock_sentinel.daily_radar import forward_validation, gap_report_sources, gap_reports, readiness
+    from ai_stock_sentinel.db.models import RadarGapReportPage as Page
+    from radar_calendar_support import calendar
+    from test_radar_calendar_evidence import prepared_run
+
+    db = workflow_db
+    monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 1)
+    for i in range(10):
+        run = add_run(db, SIGNAL + timedelta(days=i + 2 * (i // 5)), count=2)
+        add_candidate(db, run, '2317.TW')
+        row = add_candidate(db, run, '2330.TW', status='shadow' if i % 2 else 'selected')
+        if i % 2:
+            row.shadow_cohort = 'comparable'
+    # Keep the final source audit in a separate request from the measured batch.
+    add_candidate(db, add_run(db, SIGNAL + timedelta(days=14)), '2454.TW')
+    if with_calendar:
+        db.add(prepared_run(DAY, {'validation-calendar': calendar(SIGNAL, DAY).payload()}))
+    db.commit()
+    baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
+    expected = compare_validation_gaps(DAY, baseline, db)
+    db.rollback()
+
+    def pages(key):
+        rows = db.execute(select(Page.signal_date, Page.page_number, Page.candidate_ids, Page.revision, Page.summary)
+                          .where(Page.report_id == key).order_by(Page.signal_date, Page.page_number)).all()
+        db.rollback()
+        return rows
+
+    # Distinct registrations share the same empty baseline and underlying candidates.
+    single = gap_reports.register(db, DAY, baseline, applicable=False)
+    for _ in range(len(pages(single['id'])) + 1):
+        single = gap_reports.advance(db, single['id'], expected_step=single['step'])
+    assert single['report'] == expected
+    reference = pages(single['id'])
+    key = gap_reports.register(db, DAY, baseline)['id']
+    load_calendar = Mock(wraps=gap_report_sources.load_calendar)
+    load_origins = Mock(wraps=gap_report_sources.load_observation_origins)
+    candidates = []
+    read_candidates = readiness.forward_validation_candidates_from_runs
+
+    def capture_candidates(*args, **kwargs):
+        rows = read_candidates(*args, **kwargs)
+        candidates.extend(rows)
+        return rows
+
+    with monkeypatch.context() as patch:
+        for module in (gap_report_sources, gap_reports, readiness):
+            patch.setattr(module, 'load_calendar', load_calendar)
+        for module in (gap_report_sources, forward_validation):
+            patch.setattr(module, 'load_observation_origins', load_origins)
+        patch.setattr(readiness, 'forward_validation_candidates_from_runs', capture_candidates)
+        batch = gap_reports.advance(db, key, expected_step=0, max_pages=20)
+    assert batch['state'] == 'pending'
+    load_calendar.assert_called_once_with(db, start_date=SIGNAL, as_of_date=DAY)
+    load_origins.assert_called_once()
+    assert load_origins.call_args.kwargs == {'market': 'TW', 'through_date': DAY}
+    assert len(candidates) == 20
+    assert [c['daily_selected_pool_count'] for c in candidates] == [2, 2, 1, 1] * 5
+    shadows = [c for c in candidates if c['selection_status'] == 'shadow']
+    assert len(shadows) == 5 and all(c['observation_origin'] is None for c in shadows)
+    assert all(c['observation_origin']['first_seen_date'] == str(SIGNAL)
+               for c in candidates if c['selection_status'] == 'selected')
+    assert pages(key)[:20] == reference[:20]
+    sealed = gap_reports.advance(db, key, expected_step=batch['step'], max_pages=20)
+    assert sealed['report'] == single['report']
+    assert pages(key) == reference
+
+
 @pytest.mark.parametrize('seconds', [None, 0.25])
-def test_batch_time_limit_stops_before_next_page_or_seal(db, monkeypatch, seconds):
-    from ai_stock_sentinel.daily_radar import gap_reports
+@pytest.mark.parametrize('slow_stage', ['calendar', 'count'])
+def test_batch_time_limit_stops_before_next_page_or_seal(db, monkeypatch, seconds, slow_stage):
+    from ai_stock_sentinel.daily_radar import gap_report_sources, gap_reports
     monkeypatch.setattr(gap_reports, 'PAGE_SIZE', 2)
     seed(db, 4)
     baseline = ValidationGapBaseline(version=COMPARISON_VERSION, as_of_date=DAY, hashes=[])
     key = gap_reports.register(db, DAY, baseline)['id']
     now = [0.0]
-    count = gap_reports._count_inventory
-    def slow_page(*args):
-        count(*args)
+    module, name = ((gap_report_sources, 'load_calendar') if slow_stage == 'calendar'
+                    else (gap_reports, '_count_inventory'))
+    original = getattr(module, name)
+
+    def slow_page(*args, **kwargs):
+        result = original(*args, **kwargs)
         now[0] += 8.0 if seconds is None else seconds
+        return result
+
     monkeypatch.setattr(gap_reports, 'monotonic', lambda: now[0])
-    monkeypatch.setattr(gap_reports, '_count_inventory', slow_page)
+    monkeypatch.setattr(module, name, slow_page)
     for step in range(2):
         ref = gap_reports.advance(db, key, expected_step=step, max_pages=20, max_seconds=seconds)
         assert ref['state'] == 'pending' and ref['step'] == step + 1

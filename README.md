@@ -184,21 +184,21 @@ Daily Radar 另有 GitHub Actions workflow，可手動執行或於台灣市場�
 
 ### Daily Radar 盤後結算
 
-在「觀察名單」可先看 16:45 初版焦點，點選股票前往單股分析。21:30 融資覆核版發布後，展開摘要即可查看初版前五檔的續留、退榜原因與晚間新進前五檔。初版快報獨立保存，不列入正式前瞻驗證。處置股會被初篩排除，注意股與近 10 個日曆日除權息預告會顯示警示並扣分。
+在「觀察名單」可先看初版焦點，點選股票前往單股分析。融資覆核版發布後，展開摘要即可查看初版前五檔的續留、退榜原因與晚間新進前五檔。初版快報獨立保存，不列入正式前瞻驗證。處置股會被初篩排除，注意股與近 10 個日曆日除權息預告會顯示警示並扣分。
 
-以下均為台北時間。一般排程和持久化佇列依 `DAILY_RADAR_RELIABILITY_ENABLED` 擇一執行。
+畫面與 Discord 上的「16:45 初版」和「21:30 融資覆核」沿用原版次名稱。以下是台北時間的預定觸發時刻。一般排程和持久化佇列依 `DAILY_RADAR_RELIABILITY_ENABLED` 擇一執行。
 
 | 時間 | 一般排程 |
 | --- | --- |
-| 16:45 | Wave 3 先刷新市場事件並嘗試歸檔法人與行情。上市、上櫃當日資料都齊備時，建立法人＋量價初版快照供網頁顯示，17:45 再檢查是否需要補建。初版不推播 Discord。 |
-| 17:30、17:45 | 依序歸檔上市與上櫃法人日報、官方全市場行情。 |
-| 18:00、19:00、20:00 | 建立最多 250 檔的候選池、刷新 AVWAP、更新借券。 |
-| 21:30 | `refresh-full-margin` 成功後，同輪執行 `refresh-ohlcv` → `refresh-managed-raw-data` → `refresh-market-context` → `run-scoring` → 檢查發布就緒狀態。 |
-| 22:30、23:30、次日 00:30 | 保留原始資料、市場背景、評分三個補跑時段。週二至週六 07:00 另有前一交易日的補修與重評分。 |
+| 16:52 | Wave 3 先刷新市場事件並嘗試歸檔法人與行情。上市、上櫃當日資料都齊備時，建立法人＋量價初版快照供網頁顯示，17:52 再檢查是否需要補建。初版不推播 Discord。 |
+| 17:37、17:52 | 依序歸檔上市與上櫃法人日報、官方全市場行情。 |
+| 18:07、19:07、20:07 | 建立最多 250 檔的候選池、刷新 AVWAP、更新借券。 |
+| 21:37 | `refresh-full-margin` 成功後，同輪執行 `refresh-ohlcv` → `refresh-managed-raw-data` → `refresh-market-context` → `run-scoring` → 檢查發布就緒狀態。 |
+| 22:37、23:37、次日 00:37 | 保留原始資料、市場背景、評分三個補跑時段。週二至週六 07:07 另有前一交易日的補修與重評分。 |
 
 設為 `true` 時由佇列按階段門檻推進，21:30 起可評分，實際發布時間取決於資料是否齊備。兩條路徑都要核對相同 `run_date` 的法人、借券、融資融券、還原日線與市場背景。近期單股分析的 `refresh-managed-raw-data` 和 AVWAP 缺口不阻擋發布。詳見[雷達排程與運維](docs/specs/daily-stock-radar-spec.md#12-排程與運維)。
 
-兩種模式在 21:30 與次日 00:30 都照常更新並發布網頁資料，不發送 Discord 通知。排程只在次日表定 07:00 的最後一輪補修結案後嘗試呼叫一次 `POST /internal/daily-radar/notify-discord`，同輪處理正式摘要與釘選哨兵警報。手動執行 `run-scoring` 或 `repair-avwap-and-rescore` 仍可觸發通知。
+兩種模式在 21:37 與次日 00:37 都照常更新並發布網頁資料，不發送 Discord 通知。排程只在次日表定 07:07 的最後一輪補修結案後嘗試呼叫一次 `POST /internal/daily-radar/notify-discord`，同輪處理正式摘要與釘選哨兵警報。手動執行 `run-scoring` 或 `repair-avwap-and-rescore` 仍可觸發通知。
 
 只有最新公開版本為 `completed` 時，才推送大盤與廣度、當日 Top 5 焦點及前 5 個公開交易日 Top 10 的突破或失效異動。同一市場、同一交易日重跑後，摘要與上次送達的內容相同就不重發，除非指定 `force=true`。未設定 webhook 會略過，傳送失敗不回滾發布。
 
@@ -399,7 +399,7 @@ API lifespan 依 `DATABASE_MIGRATION_MODE` 執行 upgrade 或 verify；GCP 正�
 - `POST /internal/daily-radar/rule-review/monthly`：產生 Daily Radar 六個成熟月份 training / holdout 調權報表
 - `POST /internal/analysis-calibration/monthly`：產生一般分析 confidence 六個成熟月份 training / holdout 調權報表
 
-Daily Radar due validation 由 `.github/workflows/daily-radar-validation.yml` 在台北時間週二至週六 02:15 驗證、06:45 補修，沿用前一個交易日的排程日期。durable 模式下，Radar 每小時整點與半點續跑發布及輔助工作，validation 在 15 分與 45 分續跑歷史窗口，平日 17:45 留給行情歸檔。確認當日開市且上市、上櫃行情均已歸檔後，下一次 validation 續跑就會登記當日到期窗口。凌晨排程沿用同一份工作與進度。到期的舊混合待辦會把原工作與進度交給各自的排程；一般分析由 `.github/workflows/analysis-forward-validation.yml` 每日執行，月報則由 `.github/workflows/monthly-analysis-calibration.yml` 每月執行。一般分析第一版 calibration 只收 `.TW`／`.TWO` 的 final `/analyze` 樣本，統一使用 TW／TAIEX，其他市場分析不寫入台股校準 cohort。
+Daily Radar due validation 由 `.github/workflows/daily-radar-validation.yml` 在台北時間週二至週六 02:22 驗證、06:52 補修，沿用前一個交易日的排程日期。durable 模式下，Radar 每小時 07 分與 37 分續跑發布及輔助工作，validation 在每小時 22 分與 52 分續跑歷史窗口。平日 16:52 和 17:52 留給 Radar 初版快照與行情歸檔。確認當日開市且上市、上櫃行情均已歸檔後，下一次 validation 續跑就會登記當日到期窗口。凌晨排程沿用同一份工作與進度。到期的舊混合待辦會把原工作與進度交給各自的排程；一般分析由 `.github/workflows/analysis-forward-validation.yml` 每日執行，月報則由 `.github/workflows/monthly-analysis-calibration.yml` 每月執行。一般分析第一版 calibration 只收 `.TW`／`.TWO` 的 final `/analyze` 樣本，統一使用 TW／TAIEX，其他市場分析不寫入台股校準 cohort。
 
 候選池研究結果可在「盤後觀察雷達 → 驗證結果」查看次日開盤報酬、0／0.5／1 個百分點假設成本、下跌幅度與日期區塊可信度。在「模擬報酬與風險」可並列比較純價格持有到期、含現金股息總報酬與觸及防守停損對照。停損模擬使用訊號日支撐價，除息時同步下調，缺少可靠日線或股息日期時保留缺口。獨立的 validation 排程保存兩種口徑，歷史補算不會隨查看自動執行，詳見 [次日開盤候選池研究規格](docs/specs/daily-stock-radar-spec.md#124-次日開盤候選池研究)。
 

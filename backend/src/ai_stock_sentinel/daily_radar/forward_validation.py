@@ -405,6 +405,17 @@ def validation_candidate_order():
             DailyRadarCandidate.observation_score.desc(), DailyRadarCandidate.symbol.asc(), DailyRadarCandidate.id.asc())
 
 
+def shared_observation_origin(
+    origins: Mapping[tuple[str, tuple[str, ...]], Mapping[str, Any]],
+    *,
+    symbol: str,
+    cohort: tuple[str, ...],
+    selection_status: str,
+) -> Mapping[str, Any] | None:
+    """A shadow must not inherit a selection from another page in the batch."""
+    return origins.get((symbol, cohort)) if selection_status == "selected" else None
+
+
 def forward_validation_candidates_from_runs(
     session: Session,
     *,
@@ -416,6 +427,8 @@ def forward_validation_candidates_from_runs(
     symbols: Sequence[str] | None = None,
     candidate_ids: Sequence[int] | None = None,
     comparable_pool_only: bool = False,
+    origins: Mapping[tuple[str, tuple[str, ...]], Mapping[str, Any]] | None = None,
+    selected_counts: Mapping[date, int] | None = None,
 ) -> list[dict[str, Any]]:
     compact = session.get_bind().dialect.name == 'postgresql'
     run_filter = DailyRadarRun.id.in_(canonical_radar_run_ids(
@@ -446,7 +459,10 @@ def forward_validation_candidates_from_runs(
         query = query.execution_options(yield_per=128)
     rows = session.execute(query).mappings()
     snapshots = [_candidate_snapshot(row) for row in rows]
-    if market.upper() == "TW":
+    if market.upper() == "TW" and selected_counts is not None:
+        for item in snapshots:
+            item["daily_selected_pool_count"] = selected_counts.get(date.fromisoformat(item["record_date"]), 0)
+    elif market.upper() == "TW":
         counts = dict(session.execute(select(DailyRadarCandidate.run_id, func.count())
             .where(DailyRadarCandidate.run_id.in_({item["run_id"] for item in snapshots}),
                    DailyRadarCandidate.selection_status == "selected",
@@ -455,10 +471,19 @@ def forward_validation_candidates_from_runs(
         for item in snapshots:
             item["daily_selected_pool_count"] = counts.get(item["run_id"], 0)
     if snapshots:
-        through_date = max(_parse_date(candidate["record_date"]) for candidate in snapshots)
-        origins = load_observation_origins(session, snapshots, market=market, through_date=through_date)
+        shared_origins = origins is not None
+        if origins is None:
+            through_date = max(_parse_date(candidate["record_date"]) for candidate in snapshots)
+            origins = load_observation_origins(session, snapshots, market=market, through_date=through_date)
         for candidate in snapshots:
-            candidate["observation_origin"] = origins.get((candidate["symbol"], strategy_cohort(candidate)))
+            symbol = candidate["symbol"]
+            cohort = strategy_cohort(candidate)
+            candidate["observation_origin"] = (
+                shared_observation_origin(
+                    origins, symbol=symbol, cohort=cohort, selection_status=candidate["selection_status"],
+                )
+                if shared_origins else origins.get((symbol, cohort))
+            )
     return snapshots
 
 
@@ -1781,6 +1806,7 @@ __all__ = [
     "persisted_forward_validation_outcomes",
     "benchmark_requires_forward_price_refresh",
     "merge_price_series",
+    "shared_observation_origin",
     "symbols_requiring_forward_price_refresh",
     "upsert_forward_validation_results",
     "validate_forward_validation_benchmark",

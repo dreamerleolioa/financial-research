@@ -8,7 +8,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ai_stock_sentinel.db.models import RadarGapReport as Report, RadarGapReportPage as Page
 from ai_stock_sentinel.radar_gap_contract import baseline_digest, COMPARISON_VERSION
-from .gap_report_sources import source_pages
+from .gap_report_sources import load_page_inputs, source_pages
 from .jobs import has_pending_validation_calendar, has_runnable_validation_work
 from .readiness import _empty_inventory, _count_inventory, _finish_inventory, inventory_items
 from .forward_validation import FORWARD_VALIDATION_VERSION
@@ -266,17 +266,23 @@ def _fill_pages(db, report, pages, size, hashes, max_pages, deadline):
     # Single-page callers still seal on a separate request.
     limit = max_pages + 1 if max_pages > 1 else 1
     pending = db.scalars(pages.where(Page.summary.is_(None)).limit(limit)).all()
-    for page in pending[:max_pages]:
+    batch = pending[:max_pages]
+    inputs = None
+    for page in batch:
         if deadline is not None and monotonic() >= deadline:
             return False
-        subset, first = source_pages(db, day, size, ids=page.candidate_ids)
+        # Preloading belongs to the first page. A slow load must not starve every retry.
+        if inputs is None:
+            inputs = load_page_inputs(db, day, batch)
+        subset, _ = source_pages(db, day, size, ids=page.candidate_ids, inputs=inputs)
         current = subset.get((page.signal_date, 0))
         if current is None or current[0] != page.candidate_ids:
             _sync(db, report, size)
             return False
         summary = _empty_inventory(day, None, hashes)
         items = inventory_items(db, as_of_date=day, candidate_ids=page.candidate_ids,
-                                calendar_start=first, include_gap_revision=True)
+                                calendar=inputs.calendar, origins=inputs.origins, selected_counts=inputs.counts,
+                                include_gap_revision=True)
         _count_inventory(summary, items, day, 5, hashes, None)
         if current[1] != page.revision:
             _changed(report, page.signal_date, [k for k in current[1] if current[1][k] != page.revision.get(k)])
