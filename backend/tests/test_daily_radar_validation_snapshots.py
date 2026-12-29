@@ -643,14 +643,16 @@ def test_warm_snapshots_uses_requested_lookbacks_and_timeout(monkeypatch):
     deadline.assert_called_once_with(45)
 
 
-@pytest.mark.parametrize("run_date,settled_windows,budget_exhausted,lookbacks", [
-    (str(AS_OF), 0, False, (90, 180, 365, 1095)),
-    (None, 1, False, (90,)),
-    (None, 0, False, None),
-    (None, 5, True, None),
+@pytest.mark.parametrize("run_date,settled_windows,budget_exhausted,remaining,lookbacks", [
+    (str(AS_OF), 0, False, 1100, (90, 180, 365, 1095)),
+    (str(AS_OF), 0, False, 37, (90, 180, 365, 1095)),
+    (str(AS_OF), 0, True, 60, (90, 180, 365, 1095)),
+    (None, 1, False, 1100, (90,)),
+    (None, 0, False, 1100, None),
+    (None, 5, True, 1100, None),
 ])
 def test_jobs_validation_warms_dated_or_newly_settled_windows(
-        run_date, settled_windows, budget_exhausted, lookbacks, monkeypatch, tmp_path):
+        run_date, settled_windows, budget_exhausted, remaining, lookbacks, monkeypatch, tmp_path):
     import run_daily_radar_jobs as durable
     import run_daily_radar_validation as legacy
 
@@ -668,7 +670,7 @@ def test_jobs_validation_warms_dated_or_newly_settled_windows(
 
     def run(**kwargs):
         assert kwargs["max_seconds"] == 1200
-        clock.return_value += 100
+        clock.return_value += kwargs["max_seconds"] - remaining
         return result
 
     monkeypatch.setattr(durable, "run", run)
@@ -683,24 +685,33 @@ def test_jobs_validation_warms_dated_or_newly_settled_windows(
         warm.assert_not_called()
 
 
-@pytest.mark.parametrize("exit_code", [0, 1])
-def test_jobs_dated_validation_skips_warm_http_when_run_uses_budget(exit_code, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("exit_code,budget,elapsed,exhausted,errors", [
+    (0, 60, 60, True, []),
+    (1, 60, 60, True, []),
+    (0, 1500, 1463, True, []),
+    (0, 1500, 1441, True, []),
+    (1, 1500, 1463, False, [{"code": "gap_report_pending"}]),
+])
+def test_jobs_dated_validation_skips_warm_http_when_run_uses_budget(
+        exit_code, budget, elapsed, exhausted, errors, monkeypatch, capsys, tmp_path):
     import run_daily_radar_jobs as durable
     import run_daily_radar_validation as legacy
 
     monkeypatch.setenv("ZEABUR_BACKEND_URL", "https://backend.invalid/")
     monkeypatch.setenv("DAILY_RADAR_INTERNAL_TOKEN", "fixture")
     monkeypatch.setattr(sys, "argv", ["runner", "--owner", "validation", "--output-dir", str(tmp_path),
-                                      "--max-seconds", "60", "--run-date", str(AS_OF)])
+                                      "--max-seconds", str(budget), "--run-date", str(AS_OF)])
     summary = dict(run_date=str(AS_OF), status="failed" if exit_code else "recorded_or_advanced",
-                   advanced_requests=1, settled_windows=5, validation_flow={}, stop_reason="time_budget",
+                   advanced_requests=1, settled_windows=5, validation_flow={},
+                   stop_reason="time_budget" if exhausted else "request_error",
                    validation_alerts={}, readiness_deadline_passed=not exit_code)
     clock = Mock(return_value=100)
     monkeypatch.setattr(durable, "time", Mock(monotonic=clock))
 
     def run(**kwargs):
-        clock.return_value += kwargs["max_seconds"]
-        return dict(summary, budget_exhausted=True)
+        assert kwargs["max_seconds"] == budget
+        clock.return_value += elapsed
+        return dict(summary, budget_exhausted=exhausted, errors=errors)
 
     monkeypatch.setattr(durable, "run", run)
     monkeypatch.setattr(legacy, "warm_snapshots", partial(legacy.warm_snapshots, clock=clock))

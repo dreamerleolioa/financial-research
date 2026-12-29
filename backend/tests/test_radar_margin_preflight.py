@@ -32,7 +32,7 @@ def invoke(report, result=None):
 def test_workflow_preflights_scheduled_and_manual_scoring():
     workflow = (Path(__file__).parents[2] / ".github/workflows/daily-radar.yml").read_text()
     job = workflow.split("\n  run-scoring:", 1)[1].split("\n  run-forward-validation:", 1)[0]
-    assert "workflow_dispatch" in job and "30 16 * * 1-5" in job
+    assert "workflow_dispatch" in job and "37 16 * * 1-5" in job
     assert job.index("ensure_daily_radar_margin.py") < job.index("- name: Trigger run-scoring")
 
 

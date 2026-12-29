@@ -37,6 +37,8 @@ from ai_stock_sentinel.daily_radar.validation_inputs import (
 from ai_stock_sentinel.db.models import DailyRadarRun, DailyRadarCandidate, RadarInputManifest
 from ai_stock_sentinel.radar_gap_contract import digest, validation_gap_key
 
+_UNSET = object()
+
 
 def recovery_action(reason):
     """Stable classes consumed by reports and the durable executor."""
@@ -124,7 +126,8 @@ def classify_window(candidate, row, *, basis, window, as_of_date, calendar, requ
 
 
 def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=None, include_gap_revision=False,
-                    settle_later_results=False, lock_later_results=False, calendar_start=None):
+                    settle_later_results=False, lock_later_results=False, calendar_start=None,
+                    calendar=_UNSET, origins=None, selected_counts=None):
     """Yield every expected window, including absent outcomes and diagnostics.
 
     Scope is explicit. No price-derived fallback can prove a missing window is
@@ -132,10 +135,11 @@ def inventory_items(session, *, as_of_date, lookback_days=365, candidate_ids=Non
     """
     start = as_of_date - timedelta(days=lookback_days - 1)
     candidates = forward_validation_candidates_from_runs(
-        session, market="TW", start_date=start, end_date=as_of_date, candidate_ids=candidate_ids)
-    first = min((date.fromisoformat(c["record_date"]) for c in candidates), default=as_of_date)
-    calendar = load_calendar(session, start_date=calendar_start or first, as_of_date=as_of_date)
-    calendar_ready = calendar is not None and calendar.through >= as_of_date
+        session, market="TW", start_date=start, end_date=as_of_date, candidate_ids=candidate_ids,
+        origins=origins, selected_counts=selected_counts)
+    if calendar is _UNSET:  # An explicit None is the batch's missing-calendar evidence.
+        first = min((date.fromisoformat(c["record_date"]) for c in candidates), default=as_of_date)
+        calendar = load_calendar(session, start_date=calendar_start or first, as_of_date=as_of_date)
     versions = {"signal_close": FORWARD_VALIDATION_VERSION, "next_open": RESEARCH_VALIDATION_VERSION}
 
     from ai_stock_sentinel.daily_radar.later_validation import later_window_evidence, later_results

@@ -85,7 +85,7 @@ flowchart TD
 
 價格衝突保留為 `needs_review`。有來源參照時，只在來源到期後重查來源 hash；相同內容不重跑完整窗口，hash 改變才喚醒 evaluator。日期錯誤、舊 validated 結果缺診斷、已審核 rights／history repair 仍由既有 manifest／CAS 流程處理。內部程式錯誤列為 `failed_internal`，不藉由無限重試或放寬檢查取得成功。未完成窗口和 optional 工作在後續觸發續跑。
 
-台北時間隔日 00:30 評分、07:00 補修發布資料，02:15 驗證成熟窗口、06:45 補修驗證。durable 模式在整點與半點續跑 Radar，在每小時 15 分與 45 分續跑 validation，兩者各自使用 `--owner`、佇列和 readiness。到期的舊混合意圖首次續跑時在同一交易記下發布與驗證的接手者，之後每頁最多接回 1,000 筆原有工作，保留規劃進度，既有租約、行情退避時間與提交結果均依原工作 ID 接續。日期沿用儲存的交易日。切換時先將後端流量移到支援 `scoped_resume=true` 的版本，再啟用兩個排程。仍接收新請求的舊後端無法辨識工作歸屬。已領取的工作可依原租約提交，交接標記可辨識上一版 worker 的最後一次 reconcile。平日 17:45 的續跑時段留給 Radar 行情歸檔。
+以台北時間計，隔日 00:37 評分、02:22 驗證成熟窗口、06:52 補修驗證、07:07 補修發布資料。durable 模式每小時 07 分與 37 分續跑 Radar，22 分與 52 分續跑 validation。平日 16:52 和 17:52 留給 Radar 初版快照與行情歸檔。兩者各自使用 `--owner`、佇列和 readiness。到期的舊混合意圖首次續跑時在同一交易記下發布與驗證的接手者，之後每頁最多接回 1,000 筆原有工作，保留規劃進度，既有租約、行情退避時間與提交結果均依原工作 ID 接續。日期沿用儲存的交易日。切換時先將後端流量移到支援 `scoped_resume=true` 的版本，再啟用兩個排程。仍接收新請求的舊後端無法辨識工作歸屬。已領取的工作可依原租約提交，交接標記可辨識上一版 worker 的最後一次 reconcile。
 
 Durable driver 可用 `--known-validation-gaps` 讀取已審閱的 `radar-known-validation-gaps-v1` 檔案。檔案包含盤點截止日 `as_of_date` 及當日由唯讀 readiness 以 `include_all_validation_gaps=true` 回傳的 `gaps`。已知窗口依候選版本、日曆、目標日、原因及缺口結果版本精確比對。完整比對時，已知且相同的缺口仍列在 JSON 摘要，`readiness_deadline_passed` 仍為 false。新增、改變、無法完整比對的缺口，以及發布或內部工作失敗，仍讓 driver 非零退出。未傳入清單的執行保留嚴格告警。
 

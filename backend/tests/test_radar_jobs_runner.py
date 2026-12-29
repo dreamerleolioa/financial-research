@@ -446,12 +446,12 @@ def test_registered_history_stays_in_readiness_without_repeating_alert(tmp_path)
 
 
 @pytest.mark.parametrize('schedule, step, expected_lanes, use_baseline', [
-    ('15 18 * * 1-5', '', 'signal_close,next_open', True),
-    ('0 23 * * 1-5', '', 'publication', False),
-    ('30 16 * * 1-5', '', 'publication', False),
-    ('*/30 * * * *', '', None, False),
-    ('15 0-17,19-23 * * *', '', None, False),
-    ('45 22 * * 1-5', '', 'signal_close,next_open', True),
+    ('22 18 * * 1-5', '', 'signal_close,next_open', True),
+    ('7 23 * * 1-5', '', 'publication', False),
+    ('37 16 * * 1-5', '', 'publication', False),
+    ('7,37 * * * *', '', None, False),
+    ('22 0-17,19-23 * * *', '', None, False),
+    ('52 22 * * 1-5', '', 'signal_close,next_open', True),
     ('', 'run-forward-validation', 'signal_close,next_open', True),
     ('', 'run-scoring', 'publication', False),
     ('', 'repair-avwap-and-rescore', 'publication', False),
@@ -468,7 +468,7 @@ def test_durable_workflow_passes_reviewed_baseline_at_validation_deadlines(
     from run_daily_radar_jobs import validation_gap_key
 
     root = Path(__file__).parents[2]
-    owner = 'validation' if use_baseline or schedule == '15 0-17,19-23 * * *' else 'radar'
+    owner = 'validation' if use_baseline or schedule == '22 0-17,19-23 * * *' else 'radar'
     filename = 'daily-radar-validation.yml' if owner == 'validation' else 'daily-radar.yml'
     workflow = yaml.load((root / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
     if schedule:

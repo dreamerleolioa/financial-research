@@ -1317,7 +1317,7 @@ def test_forward_validation_and_monthly_workflows_fail_on_gaps_and_encrypt_artif
     )
 
     validation = (root / '.github/workflows/daily-radar-validation.yml').read_text()
-    assert 'cron: "15 18 * * 1-5"' in validation
+    assert 'cron: "22 18 * * 1-5"' in validation
     assert "run-forward-validation" in daily_radar
     runner = (root / ".github/scripts/run_daily_radar_validation.py").read_text()
     assert "run_daily_radar_validation.py" in validation

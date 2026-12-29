@@ -120,12 +120,16 @@ def test_validation_crons_are_disjoint_from_radar_and_keep_friday_cutoff():
     validation_slots = cron_slots('daily-radar-validation.yml')
     radar_slots = cron_slots('daily-radar.yml')
     assert validation_slots.isdisjoint(radar_slots)
+    assert validation_slots | radar_slots == {
+        (day, hour, minute)
+        for day in range(7) for hour in range(24) for minute in (7, 22, 37, 52)
+    }
     for day in range(7):
         owner_slots = validation_slots if day in (0, 6) else radar_slots
-        assert {(day, 8, 45), (day, 9, 45)} <= owner_slots
-    assert resolve_run_date(event_name='schedule', schedule='45 8 * * 1-5',
+        assert {(day, 8, 52), (day, 9, 52)} <= owner_slots
+    assert resolve_run_date(event_name='schedule', schedule='52 8 * * 1-5',
                             run_created_at='2026-11-14T00:10:00Z') == date(2026, 11, 13)
-    for schedule in ('15 18 * * 1-5', '45 22 * * 1-5'):
+    for schedule in ('22 18 * * 1-5', '52 22 * * 1-5'):
         assert resolve_run_date(event_name='schedule', schedule=schedule,
             run_created_at='2026-11-14T00:10:00Z') == date(2026, 11, 13)
 

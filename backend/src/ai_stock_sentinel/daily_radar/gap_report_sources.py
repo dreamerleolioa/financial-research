@@ -1,6 +1,7 @@
 """Identify the exact inputs used by each report page in the caller's DB snapshot."""
 from collections import defaultdict
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import date, timedelta
 
 from sqlalchemy import Text, cast, func, literal, literal_column, or_, select
 
@@ -8,20 +9,54 @@ from ai_stock_sentinel.db.models import DailyRadarCandidate as Candidate, DailyR
 from ai_stock_sentinel.db.models import DailyRadarForwardValidationResult as Result
 from ai_stock_sentinel.taiwan_symbols import taiwan_stock_symbol_predicate
 from .constants import DAILY_RADAR_VALIDATION_WINDOWS
-from .forward_validation import FORWARD_VALIDATION_VERSION, forward_validation_snapshot_columns
+from .forward_validation import (
+    FORWARD_VALIDATION_VERSION, forward_validation_snapshot_columns, shared_observation_origin,
+)
 from .observation_validation import canonical_radar_run_ids, load_observation_origins, strategy_cohort
 from .research_validation import RESEARCH_VALIDATION_VERSION
 from .source_snapshots import fingerprint
-from .trading_calendar import load_calendar
+from .trading_calendar import TradingCalendar, load_calendar
 
 
-def source_pages(db, day, size, *, ids=None):
-    pg = db.get_bind().dialect.name == 'postgresql'
+@dataclass(frozen=True)
+class PageInputs:
+    first: date
+    calendar: TradingCalendar | None
+    calendar_hash: str
+    counts: dict[date, int]
+    origins: dict[tuple[str, tuple[str, ...]], dict]
+
+
+def _members(day):
     runs = canonical_radar_run_ids(market='TW', start_date=day - timedelta(days=364), end_date=day)
-    members = select(Candidate.id).join(Run).where(Run.id.in_(runs), taiwan_stock_symbol_predicate(Candidate.symbol))
+    return select(Candidate.id).join(Run).where(Run.id.in_(runs), taiwan_stock_symbol_predicate(Candidate.symbol))
+
+
+def _page_inputs(db, day, candidates, dates):
+    # The calendar covers the whole report, even for a subset of candidates.
+    members = _members(day)
     first = db.scalar(members.with_only_columns(func.min(Run.run_date))) or day
     calendar = load_calendar(db, start_date=first, as_of_date=day)
     calendar_hash = fingerprint(calendar.payload() if calendar else None)
+    origins = load_observation_origins(db, candidates, market='TW', through_date=day)
+    # Count the entire canonical pool on each requested date, including other pages.
+    selected = members.where(Candidate.selection_status == 'selected')
+    if dates is not None:
+        selected = selected.where(Run.run_date.in_(dates))
+    counts = dict(db.execute(selected.with_only_columns(Run.run_date, func.count()).group_by(Run.run_date)).all())
+    return PageInputs(first, calendar, calendar_hash, counts, origins)
+
+
+def load_page_inputs(db, day, pages):
+    ids = [cid for page in pages for cid in page.candidate_ids]
+    candidates = db.execute(select(Candidate.symbol, Candidate.selection_status).where(
+        Candidate.id.in_(ids), Candidate.selection_status == 'selected')).mappings().all()
+    return _page_inputs(db, day, candidates, {page.signal_date for page in pages})
+
+
+def source_pages(db, day, size, *, ids=None, inputs=None):
+    pg = db.get_bind().dialect.name == 'postgresql'
+    members = _members(day)
     if ids is not None:
         members = members.where(Candidate.id.in_(ids))
     projection = Candidate.validation_projection if pg else Candidate.input_snapshot
@@ -33,12 +68,9 @@ def source_pages(db, day, size, *, ids=None):
         columns.extend(forward_validation_snapshot_columns())
     candidates = list(db.execute(members.with_only_columns(*columns).order_by(
         Run.run_date, Candidate.observation_score.desc(), Candidate.symbol, Candidate.id)))
-    origins = load_observation_origins(db, [dict(symbol=r[2], selection_status=r[3]) for r in candidates],
-                                      market='TW', through_date=day)
-    # Count selected symbols for the entire canonical date, even for a subset page.
-    counts = dict(db.execute(select(Run.run_date, func.count()).select_from(Run).join(Candidate).where(
-        Run.id.in_(runs), Candidate.selection_status == 'selected', taiwan_stock_symbol_predicate(Candidate.symbol))
-        .group_by(Run.run_date)).all())
+    if inputs is None:
+        inputs = _page_inputs(db, day, [dict(symbol=r[2], selection_status=r[3]) for r in candidates],
+                              {r[1] for r in candidates} if ids is not None else None)
     result_version = [cast(literal_column('xmin'), Text)] if pg else [
         Result.status, Result.signal_date, Result.target_date, Result.benchmark_symbol,
         Result.skip_reason, Result.outcome, Result.evaluation_as_of_date]
@@ -65,15 +97,15 @@ def source_pages(db, day, size, *, ids=None):
         if pg and len(revision[0] or '') != 32:
             raise ValueError('radar_validation_projection_unrecorded')
         cohort = strategy_cohort({'input_snapshot': {'versions': cohort_versions, 'selection_version': selection_version}})
-        origin = origins.get((symbol, cohort)) if selection == 'selected' else None
+        origin = shared_observation_origin(inputs.origins, symbol=symbol, cohort=cohort, selection_status=selection)
         by_date[signal].append((cid, revision, origin, versions[cid]))
     pages = {}
     for signal, rows in by_date.items():
         for start in range(0, len(rows), size):
             chunk = rows[start:start+size]
             ids_in_order = [entry[0] for entry in chunk]
-            revisions = {'candidates': fingerprint([counts.get(signal, 0), [(r[0], r[1]) for r in chunk]]),
-                         'origins': fingerprint([r[2] for r in chunk]), 'calendar': calendar_hash,
+            revisions = {'candidates': fingerprint([inputs.counts.get(signal, 0), [(r[0], r[1]) for r in chunk]]),
+                         'origins': fingerprint([r[2] for r in chunk]), 'calendar': inputs.calendar_hash,
                          'outcomes': fingerprint([r[3] for r in chunk])}
             pages[(signal, start // size)] = (ids_in_order, revisions)
-    return pages, first
+    return pages, inputs.first
